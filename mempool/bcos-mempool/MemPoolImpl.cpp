@@ -194,8 +194,7 @@ bcos::protocol::TransactionStatus bcos::txpool::MemPoolImpl::insertLocked(
 }
 
 bcos::u512 bcos::txpool::MemPoolImpl::pendingCost(std::string_view sender,
-    std::string_view excludeNonce, protocol::CostBasis basis,
-    std::optional<u256> const& fromNonce) const
+    std::string_view excludeNonce, protocol::CostBasis basis, std::optional<u256> const& fromNonce)
 {
     if (fromNonce && *fromNonce > std::numeric_limits<int64_t>::max())
     {
@@ -209,6 +208,9 @@ bcos::u512 bcos::txpool::MemPoolImpl::pendingCost(std::string_view sender,
     auto const excluded = parseNonce(excludeNonce);
     u512 total = 0;
     std::unique_lock lock(m_mutex);
+    // Expired transactions reserve nothing. The budget is read before insertion's own cleanup,
+    // and a non-building node has no seal to run it.
+    evictExpiredLocked();
     auto const& senderIndex = m_transactions.get<2>();
     auto [it, end] = senderIndex.equal_range(sender);
     for (; it != end; ++it)
