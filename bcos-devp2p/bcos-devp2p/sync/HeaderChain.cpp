@@ -55,8 +55,9 @@ namespace
 // Shared reply loop: wait for the BlockHeaders reply carrying `_requestId`,
 // answering Ping along the way (ignoring a Ping makes geth mark us "useless")
 // and discarding peer broadcasts (NewBlockHashes/Transactions/NewBlock/
-// NewPooledTransactionHashes) that arrive while we wait. Throws on any protocol
-// violation (request-id mismatch, more headers than requested, disconnect).
+// NewPooledTransactionHashes) and valid BlockRangeUpdate announcements that
+// arrive while we wait. Throws on any protocol violation (request-id mismatch,
+// more headers than requested, inverted block range, disconnect).
 // Returns the raw wire encodings of the replied headers (0.._amount).
 std::vector<bcos::bytes> recvBlockHeadersReply(
     rlpx::Session& _session, uint64_t _requestId, uint64_t _amount)
