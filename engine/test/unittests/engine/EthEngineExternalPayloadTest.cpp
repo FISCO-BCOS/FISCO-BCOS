@@ -73,8 +73,9 @@ public:
         lastBlock = block;
         co_return result;
     }
-    task::Task<engine_common::ExternalRollbackResult> rollbackToCommitted(
-        RealGlobalStateStorage&, bcos::protocol::BlockNumber targetNumber) override
+    task::Task<engine_common::ExternalRollbackResult> rollbackToCommitted(RealGlobalStateStorage&,
+        bcos::protocol::BlockNumber targetNumber,
+        std::optional<ledger::PersistedEngineMeta>) override
     {
         ++rollbackCalls;
         lastRollbackTarget = targetNumber;
@@ -715,6 +716,10 @@ BOOST_FIXTURE_TEST_CASE(fcuHeadBehindTipAcceptedThenJumpsToTip, ExternalPayloadF
 BOOST_FIXTURE_TEST_CASE(fcuAttributesOnBehindTipHeadRewindsAndBuilds, ExternalPayloadFixture)
 {
     seedHead();
+    ForkchoiceState tip{c_headHash, {}, {}};
+    auto initial = task::syncWait(service.updateForkchoice(tip, nullptr, 3));
+    BOOST_REQUIRE(initial.payloadStatus.status == PayloadValidationStatus::Valid);
+    BOOST_REQUIRE(service.getHeadBlockNumber() == c_headNumber);
     auto const olderHash = h256("3333333333333333333333333333333333333333333333333333333333333333");
     storageFixture.setCanonicalBlock(olderHash, c_headNumber - 2);
     // The EL build lane reads the parent's header row for the L1 context derivation.
@@ -725,6 +730,7 @@ BOOST_FIXTURE_TEST_CASE(fcuAttributesOnBehindTipHeadRewindsAndBuilds, ExternalPa
     auto result = task::syncWait(service.updateForkchoice(behind, &attributes, 3));
     BOOST_CHECK(result.payloadStatus.status == PayloadValidationStatus::Valid);
     BOOST_CHECK(result.payloadId.has_value());
+    BOOST_CHECK(service.getHeadBlockNumber() == c_headNumber - 2);
     BOOST_CHECK_EQUAL(mockVerifier->rollbackCalls, 1u);
     BOOST_REQUIRE(mockVerifier->lastRollbackTarget.has_value());
     BOOST_CHECK_EQUAL(*mockVerifier->lastRollbackTarget, c_headNumber - 2);

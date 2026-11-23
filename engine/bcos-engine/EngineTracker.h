@@ -71,10 +71,8 @@ struct ResolvedForkchoice
     bool safeCanonical = false;
     bool finalizedCanonical = false;
     /// EL-mode relaxation: the CL is the forkchoice authority, so a canonical head may
-    /// jump arbitrarily far ahead of the tracked head (the devp2p sync loop committed
-    /// the blocks in between without a per-block FCU). Default false keeps the strict
-    /// +1 rule the block-producing lanes rely on; the jump still requires
-    /// headCanonical, so a non-canonical head is rejected on every lane.
+    /// jump ahead after devp2p backfill or move backward after an on-disk rollback.
+    /// Default false keeps the strict +1 rule. The relaxation requires headCanonical.
     bool allowCanonicalHeadJump = false;
     /// Unfinalized-window lane (OP): the caller vouches the head EXISTS on its side — a block
     /// of its in-memory window or the finalized tip — and that safe/finalized were checked
@@ -89,8 +87,8 @@ enum class ForkchoiceApplyResult
 {
     Applied,
     /// The head number went BELOW the tracked head. With resolved.headKnown the tracker has
-    /// already moved to it (a real rewind); without it the tracker is untouched and the caller
-    /// decides (the L1 lane answers VALID without a payloadId — it has no window to rewind in).
+    /// already moved to it. Otherwise the tracker stayed at its previous head. Canonical L1
+    /// rollbacks authorized by allowCanonicalHeadJump return Applied.
     Rewind
 };
 
