@@ -32,6 +32,7 @@
 #include <evmc/evmc.h>
 #include <boost/exception/diagnostic_information.hpp>
 #include <limits>
+#include <ranges>
 
 namespace bcos::executor_v1
 {
@@ -227,7 +228,7 @@ struct EVMHostInterface
         translateHostFault(hostContext, [&]() {
             h256s hashTopics;
             hashTopics.reserve(numTopics);
-            for (auto i : ::ranges::views::iota(0LU, numTopics))
+            for (auto i : std::ranges::views::iota(0LU, numTopics))
             {
                 hashTopics.emplace_back(topics[i].bytes, sizeof(evmc_bytes32));
             }
