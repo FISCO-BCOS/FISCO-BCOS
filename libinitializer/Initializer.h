@@ -217,9 +217,10 @@ public:
     /// forkLatestStateView). Captures a shared_ptr to the GlobalStateStorageInitializer, so
     /// the returned provider stays valid independently of this Initializer's lifetime.
     /// Empty (default-constructed) before initNode() built the global state storage.
+    /// A pinned provider reads one committed backend version for multi-row ledger reads.
     std::function<std::shared_ptr<
         bcos::storage2::AnyStorage<executor_v1::StateKey, executor_v1::StateValue>>()>
-    stateStorageProvider();
+    stateStorageProvider(bool pinSnapshot = false);
     /// Resolved executor version (0 = legacy SchedulerManager, 1 = TransactionExecutorImpl,
     /// 2 = EthereumExecutor, >= 3 = OP mode). Valid after initNode resolved it; the RPC blob
     /// gate and eth_getStorageAt's prefix selection key on it through NodeService.
