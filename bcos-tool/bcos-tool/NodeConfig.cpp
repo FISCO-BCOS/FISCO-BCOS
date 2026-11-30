@@ -2983,6 +2983,14 @@ void bcos::tool::NodeConfig::loadGenesisFeatures(boost::property_tree::ptree con
             auto flag = it.first;
             auto enableNumber = it.second.get_value<bool>();
             auto const flagEnum = ledger::Features::string2Flag(flag);
+            if (enableNumber &&
+                flagEnum == ledger::Features::Flag::bugfix_v0_web3_receipt_gas_price &&
+                versionCompareTo(m_genesisConfig.m_compatibilityVersion,
+                    ledger::Features::c_v0Web3ReceiptGasPriceMinVersion) < 0)
+            {
+                BOOST_THROW_EXCEPTION(InvalidConfig{} << errinfo_comment(
+                                          flag + " requires compatibility_version 3.18.0"));
+            }
             // Warn, never throw: rejecting here would break config.genesis files written
             // before the deprecation, and the flag drives nothing either way.
             if (enableNumber && ledger::Features::isDeprecated(flagEnum))
