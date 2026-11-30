@@ -610,6 +610,11 @@ BOOST_AUTO_TEST_CASE(NonOpLaneIsMethodNotFound)
     // Asserted one by one so a failure names the method instead of leaving the reader to guess
     // which element of a brace list broke.
     setExecutorVersion(ledger::ETHEREUM_EXECUTOR_VERSION);
+    auto ethHeader = header(m_ledger->blockNumber());
+    auto const fixtureHash = ethHeader->hash();
+    ethHeader->setEthBlockVersion(protocol::EthBlockVersion::CANCUN);
+    ethHeader->setTimestamp(2'000'000'000'000);
+    ethHeader->setRLPHash(fixtureHash);
     for (auto const& [method, resp] : std::vector<std::pair<std::string, Json::Value>>{
              {"eth_feeHistory", call("eth_feeHistory", params({"0x1", "latest"}))},
              {"eth_getBlockReceipts", call("eth_getBlockReceipts", params({"latest"}))},
