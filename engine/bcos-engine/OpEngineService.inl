@@ -902,12 +902,6 @@ OpEngineService<MemPoolType, GlobalStateStorageType, SchedulerType>::runOpNewPay
         co_return makeStatus(PayloadValidationStatus::Syncing, std::nullopt, std::nullopt);
     }
 
-    auto validOrSyncing = [&]() -> task::Task<PayloadStatus> {
-        co_return (co_await resolveBlock(payload.blockHash)).has_value() ?
-            makeStatus(PayloadValidationStatus::Valid, payload.blockHash) :
-            makeStatus(PayloadValidationStatus::Syncing);
-    };
-
     {
         // Built here (FCU+attrs → getPayload → this newPayload): the canonical build pass
         // left the executed block STAGED in the delegate, so admit it as-is instead of
@@ -942,7 +936,9 @@ OpEngineService<MemPoolType, GlobalStateStorageType, SchedulerType>::runOpNewPay
             // staged block from a RocksDB or merge fault.
             if (commitError->errorCode() == bcos::scheduler::SchedulerError::InvalidBlockNumber)
             {
-                co_return co_await validOrSyncing();
+                auto const known = co_await resolveBlock(payload.blockHash);
+                co_return known ? makeStatus(PayloadValidationStatus::Valid, payload.blockHash) :
+                                  makeStatus(PayloadValidationStatus::Syncing);
             }
             if (!boost::get_error_info<bcos::engine::OpPendingDropped>(*commitError))
             {
@@ -1065,8 +1061,15 @@ OpEngineService<MemPoolType, GlobalStateStorageType, SchedulerType>::runOpNewPay
             {
                 co_return makeStatus(PayloadValidationStatus::Valid, payload.blockHash);
             }
-            if ((parent->inWindow && !m_delegate->unfinalizedBlock(parent->hash)) ||
-                (!parent->inWindow && parent->number < co_await finalizedTipNumber()))
+            // GCC 16 fails to lower the await inside the compound short-circuit condition.
+            bool parentUnavailable =
+                parent->inWindow && !m_delegate->unfinalizedBlock(parent->hash);
+            if (!parent->inWindow)
+            {
+                auto const currentFinalizedTip = co_await finalizedTipNumber();
+                parentUnavailable = parent->number < currentFinalizedTip;
+            }
+            if (parentUnavailable)
             {
                 co_return makeStatus(PayloadValidationStatus::Syncing);
             }
@@ -1091,7 +1094,9 @@ OpEngineService<MemPoolType, GlobalStateStorageType, SchedulerType>::runOpNewPay
         if (boost::get_error_info<bcos::engine::OpPendingDropped>(*commitError))
         {
             // A concurrent submission can finalize the block after our initial lookup.
-            co_return co_await validOrSyncing();
+            auto const known = co_await resolveBlock(payload.blockHash);
+            co_return known ? makeStatus(PayloadValidationStatus::Valid, payload.blockHash) :
+                              makeStatus(PayloadValidationStatus::Syncing);
         }
         co_return mapDelegateError(*commitError, latestValidHash);
     }
