@@ -284,11 +284,16 @@ std::string resolveBlockTagString(const Json::Value& tag)
 }
 }  // namespace
 
-task::Task<void> EthEndpoint::protocolVersion(const Json::Value&, Json::Value&)
+task::Task<void> EthEndpoint::protocolVersion(const Json::Value&, Json::Value& response)
 {
-    // TODO: impl this, this returns eth p2p protocol version
-    BOOST_THROW_EXCEPTION(
-        JsonRpcException(MethodNotFound, "This API has not been implemented yet!"));
+    auto const version = m_nodeService->devp2pProtocolVersion();
+    if (!version)
+    {
+        BOOST_THROW_EXCEPTION(
+            JsonRpcException(MethodNotFound, "This API has not been implemented yet!"));
+    }
+    Json::Value result(toQuantity(*version));
+    buildJsonContent(result, response);
     co_return;
 }
 task::Task<void> EthEndpoint::syncing(const Json::Value&, Json::Value& response)

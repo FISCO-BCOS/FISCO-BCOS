@@ -58,9 +58,9 @@ public:
     {
         auto sync = std::make_shared<FakeBlockSync>();
         // NodeService gained a trailing AnyEngineService argument; not exercised here.
-        auto fullNodeService = std::make_shared<rpc::NodeService>(
+        nodeService = std::make_shared<rpc::NodeService>(
             m_ledger, scheduler, txPool, nullptr, sync, m_blockFactory, nullptr);
-        rpc = factory->buildLocalRpc(groupInfo, fullNodeService);
+        rpc = factory->buildLocalRpc(groupInfo, nodeService);
         rpc->groupManager()->updateGroupInfo(groupInfo);
         web3JsonRpc = rpc->web3JsonRpc();
         BOOST_REQUIRE(web3JsonRpc);
@@ -131,12 +131,14 @@ BOOST_AUTO_TEST_CASE(maxPriorityFeePerGasIsConstant)
     BOOST_CHECK(resp.isMember("result") || resp.isMember("error"));
 }
 
-BOOST_AUTO_TEST_CASE(protocolVersionReportsNotImplemented)
+BOOST_AUTO_TEST_CASE(protocolVersionReportsTheConfiguredHelloVersion)
 {
-    // eth_protocolVersion deliberately throws MethodNotFound — must surface as
-    // a JSON-RPC error, not crash.
-    auto resp = call(req("eth_protocolVersion"));
-    BOOST_CHECK(resp.isMember("error") || resp.isMember("result"));
+    auto const absent = call(req("eth_protocolVersion"));
+    BOOST_CHECK_EQUAL(absent["error"]["code"].asInt(), MethodNotFound);
+
+    nodeService->setDevp2pProtocolVersion(7);
+    auto const configured = call(req("eth_protocolVersion"));
+    BOOST_CHECK_EQUAL(configured["result"].asString(), "0x7");
 }
 
 BOOST_AUTO_TEST_SUITE_END()
