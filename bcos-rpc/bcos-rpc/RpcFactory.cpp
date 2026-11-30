@@ -500,7 +500,8 @@ bcos::rpc::Web3JsonRpcImpl::Ptr RpcFactory::buildWeb3JsonRpc(int sendTxTimeout,
         _enableEngineRpc ? engineListener.batchRequestSizeLimit :
                            m_nodeConfig->web3BatchRequestSizeLimit(),
         std::move(_groupManager), std::move(filterSystem), m_nodeConfig->web3SyncTransaction(),
-        _enableEngineRpc, _enableMinerApi, _enableDebugApi, _enableTraceApi);
+        _enableEngineRpc, _enableMinerApi, _enableDebugApi, _enableTraceApi,
+        m_nodeConfig->web3GasCap());
 
     // if enable engine rpc, set jwt verifier and register engine json http request handler
     if (_enableEngineRpc)

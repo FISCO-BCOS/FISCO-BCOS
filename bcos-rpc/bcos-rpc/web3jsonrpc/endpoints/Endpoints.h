@@ -37,9 +37,10 @@ class Endpoints : public EngineEndpoint,
                   public DebugEndpoint
 {
 public:
-    Endpoints(NodeService::Ptr _nodeService, FilterSystem::Ptr filterSystem, bool syncTransaction)
+    Endpoints(NodeService::Ptr _nodeService, FilterSystem::Ptr filterSystem, bool syncTransaction,
+        uint64_t gasCap = tool::NodeConfig::DEFAULT_WEB3_RPC_GAS_CAP)
       : EngineEndpoint(_nodeService),
-        EthEndpoint(_nodeService, filterSystem, syncTransaction),
+        EthEndpoint(_nodeService, filterSystem, syncTransaction, gasCap),
         MinerEndpoint(_nodeService),
         NetEndpoint(_nodeService),
         Web3Endpoint(_nodeService),

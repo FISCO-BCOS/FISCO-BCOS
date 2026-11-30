@@ -76,6 +76,7 @@ public:
     constexpr static ssize_t DEFAULT_MIN_CONSENSUS_TIME_MS = 3000;
     constexpr static ssize_t DEFAULT_MAX_SEAL_TIME_MS = 600000;
     constexpr static ssize_t DEFAULT_PIPELINE_SIZE = 50;
+    constexpr static uint64_t DEFAULT_WEB3_RPC_GAS_CAP = 50'000'000;
     using Ptr = std::shared_ptr<NodeConfig>;
     NodeConfig();
 
@@ -243,6 +244,7 @@ public:
     uint32_t web3MaxBlockRange() const;
     uint32_t web3BatchRequestSizeLimit() const;
     uint32_t web3HttpBodySizeLimit() const;
+    uint64_t web3GasCap() const { return m_web3GasCap; }
     bool web3EnableCors() const;
     std::string web3CorsAllowedOrigins() const;
     std::string web3CorsAllowedMethods() const;
@@ -658,6 +660,7 @@ private:
     uint32_t m_web3MaxBlockRange{};
     uint32_t m_web3BatchRequestSizeLimit{};
     uint32_t m_web3HttpBodySizeLimit{};
+    uint64_t m_web3GasCap = DEFAULT_WEB3_RPC_GAS_CAP;
     // cors config for web3 rpc
     bool m_web3EnableCors = true;
     std::string m_web3CorsAllowedOrigins = "*";

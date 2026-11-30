@@ -1286,6 +1286,9 @@ void NodeConfig::loadWeb3RpcConfig(boost::property_tree::ptree const& _pt)
         batch_request_size_limit=8
         ;request body size limit for web3 rpc, default is 10MB
         request_body_size_limit=10240000
+        ; node-local gas budget for eth_call and eth_estimateGas simulated transactions
+        ; Eth and Op executors enforce this cap during execution
+        ; gas_cap=50000000
         ; cors config for web3 rpc
         enable_cors=true
         cors_allow_credentials=true
@@ -1327,6 +1330,20 @@ void NodeConfig::loadWeb3RpcConfig(boost::property_tree::ptree const& _pt)
     const bool enableWeb3Rpc = _pt.get<bool>("web3_rpc.enable", false);
     const int batchRequestSizeLimit = _pt.get<int>("web3_rpc.batch_request_size_limit", 8);
     const int requestBodySizeLimit = _pt.get<int>("web3_rpc.request_body_size_limit", 10240000);
+    auto gasCap = DEFAULT_WEB3_RPC_GAS_CAP;
+    if (auto configuredGasCap = _pt.get_optional<std::string>("web3_rpc.gas_cap"))
+    {
+        // RPC dry-run gas enters the executor and EVMC as a signed 64-bit value.
+        auto const parsed = ledger::parseConfigUint64(*configuredGasCap,
+            {.maxValue = static_cast<uint64_t>(std::numeric_limits<int64_t>::max())});
+        if (!parsed.value || *parsed.value == 0)
+        {
+            BOOST_THROW_EXCEPTION(InvalidConfig() << errinfo_comment(
+                                      "web3_rpc.gas_cap must be a positive decimal gas amount "
+                                      "no greater than 9223372036854775807"));
+        }
+        gasCap = *parsed.value;
+    }
     const bool enableCors = _pt.get<bool>("web3_rpc.enable_cors", true);
     const bool corsAllowCredentials = _pt.get<bool>("web3_rpc.cors_allow_credentials", true);
     const std::string corsAllowedOrigins =
@@ -1353,6 +1370,7 @@ void NodeConfig::loadWeb3RpcConfig(boost::property_tree::ptree const& _pt)
     m_web3MaxBlockRange = maxBlockRange;
     m_web3BatchRequestSizeLimit = batchRequestSizeLimit;
     m_web3HttpBodySizeLimit = requestBodySizeLimit;
+    m_web3GasCap = gasCap;
     m_web3EnableCors = enableCors;
     m_web3CorsAllowedOrigins = corsAllowedOrigins;
     m_web3CorsAllowedMethods = corsAllowedMethods;
@@ -1376,7 +1394,7 @@ void NodeConfig::loadWeb3RpcConfig(boost::property_tree::ptree const& _pt)
                          << LOG_KV("maxProcessBlock", maxProcessBlock)
                          << LOG_KV("maxBlockRange", maxBlockRange)
                          << LOG_KV("batchRequestSizeLimit", batchRequestSizeLimit)
-                         << LOG_KV("enableCors", enableCors)
+                         << LOG_KV("gasCap", m_web3GasCap) << LOG_KV("enableCors", enableCors)
                          << LOG_KV("corsAllowedOrigins", corsAllowedOrigins)
                          << LOG_KV("corsAllowedMethods", corsAllowedMethods)
                          << LOG_KV("corsAllowedHeaders", corsAllowedHeaders)
