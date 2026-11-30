@@ -2547,6 +2547,7 @@ std::unique_ptr<protocol::ExecutionMessage> TransactionExecutor::toExecutionResu
     message->setMaxFeePerGas(value2String(params->maxFeePerGas));
     message->setMaxPriorityFeePerGas(value2String(params->maxPriorityFeePerGas));
     message->setEffectiveGasPrice(value2String(params->effectiveGasPrice));
+    message->setGasCharged(params->gasCharged);
 
     message->setData(std::move(params->data));
     message->setStaticCall(params->staticCall);
