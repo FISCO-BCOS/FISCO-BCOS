@@ -122,7 +122,8 @@ private:
     task::Task<TagContext> tagContext();
 
     using HeadReadView = engine::OpCanonicalReader::HeadReadView;
-    task::Task<protocol::BlockNumber> ledgerBlockNumberByHash(crypto::HashType hash);
+    task::Task<protocol::BlockNumber> ledgerBlockNumberByHash(
+        crypto::HashType hash, int32_t notFoundCode);
     task::Task<protocol::BlockNumber> blockNumberInView(
         std::string_view blockTag, HeadReadView const& view);
 
@@ -143,6 +144,16 @@ private:
     };
     task::Task<StateReadContext> stateReadContext(
         protocol::BlockNumber blockNumber, std::optional<HeadReadView>* selected = nullptr);
+
+    struct SelectedStateBlock
+    {
+        protocol::BlockNumber number;
+        protocol::BlockNumber head;
+        StateReadContext state;
+    };
+    task::Task<SelectedStateBlock> selectStateBlock(Json::Value const& selector);
+    task::Task<SelectedStateBlock> selectStateBlockByHash(
+        crypto::HashType hash, bool requireCanonical);
 
     /// The flat state plane behind `latest`: the OP head chain's view, else the node's
     /// committed-plane provider (NodeService::stateStorageProvider); null when neither is
