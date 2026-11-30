@@ -95,6 +95,17 @@ bool isBlockNotFound(JsonRpcException const& e) noexcept
     return e.msg() == c_blockNotFoundMessage;
 }
 
+void requireExecutionStateBlock(
+    NodeService const& nodeService, protocol::BlockNumber blockNumber, protocol::BlockNumber head)
+{
+    if (nodeService.executorVersion() >= ledger::ETHEREUM_EXECUTOR_VERSION && blockNumber > head)
+    {
+        // A well-formed height beyond the head has the same contract as an unknown hash.
+        // Reject it before the ledger or scheduler can turn the missing block into an I/O error.
+        BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, std::string(c_blockNotFoundMessage)));
+    }
+}
+
 /// op-geth's default `--rpc.gascap`: the gas budget an `eth_call` uses when the request omits
 /// `gas`. geth / op-geth fall back to this cap (or MaxUint64/2 when the cap is disabled) and
 /// never execute a call with a zero budget — a raw `gas=0` is rejected as "intrinsic gas too
@@ -647,6 +658,7 @@ task::Task<void> EthEndpoint::getBalance(const Json::Value& request, Json::Value
     auto const blockTag = toView(request[1U]);
     std::optional<HeadReadView> selected;
     auto const [blockNumber, head] = co_await getBlockNumberAndHeadByTag(blockTag, &selected);
+    requireExecutionStateBlock(*m_nodeService, blockNumber, head);
     auto const isLatest = std::cmp_equal(head, blockNumber);
     if (c_fileLogLevel == TRACE)
     {
@@ -776,6 +788,7 @@ task::Task<void> EthEndpoint::getStorageAt(const Json::Value& request, Json::Val
     auto const blockTag = toView(request[2U]);
     std::optional<HeadReadView> selected;
     auto const [blockNumber, head] = co_await getBlockNumberAndHeadByTag(blockTag, &selected);
+    requireExecutionStateBlock(*m_nodeService, blockNumber, head);
     auto const isLatest = std::cmp_equal(head, blockNumber);
     if (c_fileLogLevel == TRACE)
     {
@@ -941,6 +954,7 @@ task::Task<void> EthEndpoint::getTransactionCount(const Json::Value& request, Js
     auto const blockTag = toView(request[1U]);
     std::optional<HeadReadView> selected;
     auto const [blockNumber, head] = co_await getBlockNumberAndHeadByTag(blockTag, &selected);
+    requireExecutionStateBlock(*m_nodeService, blockNumber, head);
     auto const isLatest = std::cmp_equal(head, blockNumber);
     if (c_fileLogLevel == TRACE)
     {
@@ -1126,6 +1140,7 @@ task::Task<void> EthEndpoint::getCode(const Json::Value& request, Json::Value& r
     auto const blockTag = toView(request[1u]);
     std::optional<HeadReadView> selected;
     auto const [blockNumber, head] = co_await getBlockNumberAndHeadByTag(blockTag, &selected);
+    requireExecutionStateBlock(*m_nodeService, blockNumber, head);
     auto const isLatest = std::cmp_equal(head, blockNumber);
     if (c_fileLogLevel == TRACE)
     {
@@ -1579,6 +1594,10 @@ task::Task<void> EthEndpoint::call(const Json::Value& request, Json::Value& resp
     }
     auto const blockTag = toView(request[1U]);
     auto const [blockNumber, head] = co_await getBlockNumberAndHeadByTag(blockTag);
+    if (!isEstimate)
+    {
+        requireExecutionStateBlock(*m_nodeService, blockNumber, head);
+    }
     auto const isLatest = std::cmp_equal(head, blockNumber);
     if (c_fileLogLevel == TRACE)
     {
@@ -3031,6 +3050,7 @@ task::Task<void> EthEndpoint::getProof(const Json::Value& request, Json::Value& 
     else
     {
         std::tie(blockNumber, head) = co_await getBlockNumberAndHeadByTag(blockTag);
+        requireExecutionStateBlock(*m_nodeService, blockNumber, head);
         context = co_await stateReadContext(blockNumber);
     }
     if (c_fileLogLevel == TRACE)
