@@ -98,6 +98,11 @@ std::vector<bcos::bytes> recvBlockHeadersReply(
                 unwrapOrThrow(eth::decodeBlockRangeUpdate(
                                   bytesConstRef(response.data.data(), response.data.size())),
                     "HeaderChain: malformed BlockRangeUpdate: ");
+                if (++ignoredBroadcasts > 64)
+                {
+                    throw std::runtime_error(
+                        "HeaderChain: too many broadcast messages before BlockHeaders");
+                }
                 continue;
             }
             // Peers freely broadcast transactions/new blocks while we are

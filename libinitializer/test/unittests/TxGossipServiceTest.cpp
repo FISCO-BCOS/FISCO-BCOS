@@ -360,6 +360,7 @@ BOOST_AUTO_TEST_CASE(pingAnsweredAndDisconnectCloses)
     BOOST_REQUIRE_EQUAL(peer.frames.size(), 1);
     BOOST_CHECK_EQUAL(
         peer.frames.front().first, static_cast<uint16_t>(devp2p::rlpx::baseMsg::Pong));
+    BOOST_CHECK(peer.frames.front().second == devp2p::rlpx::encodePong());
 
     BOOST_CHECK(service.handlePeerMessage(*peer.state, devp2p::rlpx::baseMsg::Disconnect, {}) ==
                 TxGossipService::PeerVerdict::Closed);

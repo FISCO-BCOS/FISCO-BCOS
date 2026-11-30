@@ -76,6 +76,11 @@ std::vector<Block> BodySequence::requestBodies(
                 unwrapOrThrow(eth::decodeBlockRangeUpdate(
                                   bytesConstRef(response.data.data(), response.data.size())),
                     "BodySequence: malformed BlockRangeUpdate: ");
+                if (++ignoredBroadcasts > 64)
+                {
+                    throw std::runtime_error(
+                        "BodySequence: too many broadcast messages before BlockBodies");
+                }
                 continue;
             }
             if (response.id == eth::frameId(eth::msg::NewBlockHashes) ||
