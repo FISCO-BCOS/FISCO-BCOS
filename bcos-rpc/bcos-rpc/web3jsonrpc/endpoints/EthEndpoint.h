@@ -139,7 +139,7 @@ private:
     struct StateReadContext
     {
         protocol::Block::Ptr block;
-        std::shared_ptr<NodeService::MPTNodeReader> mptReader;
+        std::shared_ptr<NodeService::MPTNodeReader> mptReader{};
         std::shared_ptr<NodeService::StateStorage> stateStorage{};
     };
     task::Task<StateReadContext> stateReadContext(
