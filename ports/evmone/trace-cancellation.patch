@@ -48,7 +48,7 @@ index 4de464e..a14c099 100644
          state_gas = {{.left = message.state_gas}};
          memory.clear();
 diff --git a/lib/evmone/instructions_calls.cpp b/lib/evmone/instructions_calls.cpp
-index 858eca9..2bed79d 100644
+index 858eca9..96c2338 100644
 --- a/lib/evmone/instructions_calls.cpp
 +++ b/lib/evmone/instructions_calls.cpp
 @@ -6,6 +6,7 @@
@@ -85,7 +85,7 @@ index 858eca9..2bed79d 100644
  
      const auto result = state.host.call(msg);
      state.return_data.assign(result.output_data, result.output_size);
-@@ -279,13 +291,6 @@ Result create_impl(StackTop stack, int64_t gas_left, ExecutionState& state) noex
+@@ -279,24 +291,41 @@ Result create_impl(StackTop stack, int64_t gas_left, ExecutionState& state) noex
      if ((gas_left -= init_code_cost) < 0)
          return {EVMC_OUT_OF_GAS, gas_left};
  
@@ -97,16 +97,16 @@ index 858eca9..2bed79d 100644
 -        return {EVMC_SUCCESS, gas_left};  // "Light" failure.
 -
      const auto& sender = state.msg->recipient;
-     const auto sender_nonce = state.host.get_nonce(sender);  // Pre-bump sender nonce.
+-    const auto sender_nonce = state.host.get_nonce(sender);  // Pre-bump sender nonce.
+-
+-    // Creation fails when the sender's nonce is at maximum (EIP-2681).
+-    if (sender_nonce == MAX_NONCE)
+-        return {EVMC_SUCCESS, gas_left};  // "Light" failure.
+-
+     const auto init_code =
+         bytes_view{init_code_size > 0 ? &state.memory[init_code_offset] : nullptr, init_code_size};
  
-@@ -306,6 +311,37 @@ Result create_impl(StackTop stack, int64_t gas_left, ExecutionState& state) noex
-                 reinterpret_cast<const evmc_bytes32*>(&salt), init_code.data(), init_code.size()) :
-             compute_create2_address(sender, salt, init_code));
- 
-+    // Shape the message before the light-failure checks so the tracer sees the
-+    // same forwarding context a real create would report. The checks stay ahead
-+    // of the EIP-2929 warm and the EIP-8037 charge so a light failure keeps its
-+    // no-side-effect semantics.
+     evmc_message msg{.kind = to_call_kind(Op)};
 +    msg.input_data = init_code.data();
 +    msg.input_size = init_code.size();
 +    msg.sender = sender;
@@ -118,26 +118,29 @@ index 858eca9..2bed79d 100644
 +            gas -= gas / 64;
 +        return gas;
 +    };
-+    msg.gas = forwarded_gas();
++    const auto light_failure = [&](std::string_view reason) noexcept -> Result {
++        if (state.tracer)
++        {
++            msg.gas = forwarded_gas();
++            state.tracer->notify_call_failure(msg, reason);
++        }
++        return {EVMC_SUCCESS, gas_left};
++    };
 +
 +    if (state.rev < EVMC_OSAKA && state.msg->depth >= 1024)
-+    {
-+        if (state.tracer)
-+            state.tracer->notify_call_failure(msg, "max call depth exceeded");
-+        return {EVMC_SUCCESS, gas_left};
-+    }
-+    if (endowment != 0 &&
-+        intx::be::load<uint256>(state.host.get_balance(state.msg->recipient)) < endowment)
-+    {
-+        if (state.tracer)
-+            state.tracer->notify_call_failure(msg, "insufficient balance for transfer");
-+        return {EVMC_SUCCESS, gas_left};
-+    }
++        return light_failure("max call depth exceeded");
++    if (endowment != 0 && intx::be::load<uint256>(state.host.get_balance(sender)) < endowment)
++        return light_failure("insufficient balance for transfer");
 +
-     // Access to the new address is warmed and never reverted (EIP-2929).
-     if (state.rev >= EVMC_BERLIN)
-         state.host.access_account(msg.recipient);
-@@ -318,16 +354,9 @@ Result create_impl(StackTop stack, int64_t gas_left, ExecutionState& state) noex
++    const auto sender_nonce = state.host.get_nonce(sender);  // Pre-bump sender nonce.
++    if (sender_nonce == MAX_NONCE)
++        return {EVMC_SUCCESS, gas_left};  // "Light" failure.
++
++    // A FISCO balance query can advance the sequence used by the host's CREATE address hook.
+     msg.recipient = (Op == OP_CREATE) ?
+         (state.create_address_fn != nullptr ?
+             state.create_address_fn(state.host_ctx_for_hash, &sender, sender_nonce) :
+@@ -318,16 +347,9 @@ Result create_impl(StackTop stack, int64_t gas_left, ExecutionState& state) noex
          new_account_charged = true;
      }
  
@@ -145,7 +148,7 @@ index 858eca9..2bed79d 100644
 -    if (state.rev >= EVMC_TANGERINE_WHISTLE)
 -        msg.gas -= msg.gas / 64;
 -
-+    // A state-gas spill may have reduced gas_left; recompute the forwarded gas.
++    // A state-gas spill may have reduced gas_left.
 +    msg.gas = forwarded_gas();
      msg.state_gas = state.state_gas.left;
 -    msg.input_data = init_code.data();
