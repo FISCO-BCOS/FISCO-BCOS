@@ -215,8 +215,7 @@ BOOST_AUTO_TEST_CASE(excessiveBlockRangeUpdatesRejected)
             rlpx::RlpxClient client(std::move(clientKey), clientConfig);
             auto established = client.connect();
             sync::BlockExchange exchange(0, h256{});
-            exchange.downloadRange(
-                established.session, chain.size(), [](sync::Block const&) {});
+            exchange.downloadRange(established.session, chain.size(), [](sync::Block const&) {});
         }
         catch (std::exception const& e)
         {
