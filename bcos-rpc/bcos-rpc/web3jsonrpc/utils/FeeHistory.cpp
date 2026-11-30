@@ -154,7 +154,7 @@ uint64_t bcos::rpc::blobBaseFeeUpdateFraction(
 
 task::Task<Json::Value> bcos::rpc::buildOpFeeHistory(FeeHistoryBlockSource const& blockSource,
     protocol::BlockNumber newest, protocol::BlockNumber head, std::uint64_t blockCount,
-    std::vector<double> const& percentiles, bool isOpStackLane,
+    std::optional<std::span<double const>> requestedPercentiles, bool isOpStackLane,
     protocol::BlobForkTimes const& blobForks,
     std::optional<protocol::BlobScheduleConfig> const& stampedSchedule,
     std::optional<evmc_revision> rev)
@@ -163,6 +163,10 @@ task::Task<Json::Value> bcos::rpc::buildOpFeeHistory(FeeHistoryBlockSource const
     result["oldestBlock"] = "0x0";
     if (blockCount == 0)
     {
+        if (isOpStackLane)
+        {
+            result["gasUsedRatio"] = Json::arrayValue;
+        }
         co_return result;
     }
     if (newest > head)
@@ -176,7 +180,9 @@ task::Task<Json::Value> bcos::rpc::buildOpFeeHistory(FeeHistoryBlockSource const
     auto const oldest = newest + 1 - static_cast<protocol::BlockNumber>(blocks);
     result["oldestBlock"] = toQuantity(oldest);
 
+    auto const percentiles = requestedPercentiles.value_or(std::span<double const>{});
     auto const wantRewards = !percentiles.empty();
+    auto const includeEmptyRewardRows = isOpStackLane && requestedPercentiles && !wantRewards;
     Json::Value baseFees(Json::arrayValue);
     Json::Value ratios(Json::arrayValue);
     Json::Value rewards(Json::arrayValue);
@@ -233,6 +239,10 @@ task::Task<Json::Value> bcos::rpc::buildOpFeeHistory(FeeHistoryBlockSource const
         }
         if (!wantRewards)
         {
+            if (includeEmptyRewardRows)
+            {
+                rewards.append(Json::Value(Json::arrayValue));
+            }
             continue;
         }
         std::vector<RewardSample> samples;
@@ -258,7 +268,7 @@ task::Task<Json::Value> bcos::rpc::buildOpFeeHistory(FeeHistoryBlockSource const
     baseFees.append(toQuantity(isOpStackLane ? nextOpBaseFee(*last) : nextEthBaseFee(*last)));
     result["baseFeePerGas"] = std::move(baseFees);
     result["gasUsedRatio"] = std::move(ratios);
-    if (wantRewards)
+    if (wantRewards || includeEmptyRewardRows)
     {
         result["reward"] = std::move(rewards);
     }
