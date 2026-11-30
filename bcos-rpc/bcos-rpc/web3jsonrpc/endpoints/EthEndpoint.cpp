@@ -95,6 +95,19 @@ bool isBlockNotFound(JsonRpcException const& e) noexcept
     return e.msg() == c_blockNotFoundMessage;
 }
 
+Json::Value pendingTransactionJson(protocol::Transaction const& transaction)
+{
+    Json::Value result(Json::objectValue);
+    combineTxResponse(result, transaction, 0, 0, crypto::HashType{});
+    result["blockHash"] = Json::nullValue;
+    result["blockNumber"] = Json::nullValue;
+    result["transactionIndex"] = Json::nullValue;
+    // With no inclusion block, geth exposes the signed fee cap for dynamic-fee transactions.
+    // The formatter already writes the signed gas price for legacy and access-list transactions.
+    result["gasPrice"] = toQuantity(txpool::feeCapKey(transaction));
+    return result;
+}
+
 /// op-geth's default `--rpc.gascap`: the gas budget an `eth_call` uses when the request omits
 /// `gas`. geth / op-geth fall back to this cap (or MaxUint64/2 when the cap is disabled) and
 /// never execute a call with a zero budget — a raw `gas=0` is rejected as "intrinsic gas too
@@ -2036,10 +2049,21 @@ task::Task<void> EthEndpoint::getTransactionByHash(
     Json::Value result = Json::objectValue;
     try
     {
+        const auto* pool = m_nodeService->memPool();
+        const auto candidate = pool && usesEthereumFeeSemantics(m_nodeService->executorVersion()) ?
+                                   pool->findTransaction(hash) :
+                                   std::nullopt;
+        // Capture the fallback before looking at the chain. A concurrently included transaction
+        // can disappear from the live pool during the ledger reads. Canonical inclusion wins
+        // whenever the ledger observes it, even if the copied pool entry still exists.
+        auto const pendingState = candidate ? co_await latestStateStorage() : nullptr;
         auto const found = co_await lookupTransaction(hash, ledger::TRANSACTIONS_HASH);
         if (!found)
         {
-            result = Json::nullValue;
+            result = candidate && pendingState &&
+                             txpool::MemPoolImpl::isUnconfirmed(*candidate, *pendingState) ?
+                         pendingTransactionJson(*candidate->m_transaction) :
+                         Json::nullValue;
             buildJsonContent(result, response);
             co_return;
         }
@@ -2898,16 +2922,17 @@ task::Task<void> EthEndpoint::getBlockReceipts(const Json::Value& request, Json:
     buildJsonContent(result, response);
 }
 
-task::Task<std::vector<txpool::PooledTransaction>> EthEndpoint::pooledTransactions()
+task::Task<std::vector<txpool::PooledTransaction>> EthEndpoint::pooledTransactions(
+    std::string_view method)
 {
-    co_await requireOpStackLane(*m_nodeService->ledger(), "txpool_*");
+    co_await requireEthereumLane(*m_nodeService->ledger(), method);
     auto* memPool = m_nodeService->memPool();
     if (memPool == nullptr)
     {
         co_return {};
     }
-    // The OP head's account nonce classifies sealable transactions and hides those kept
-    // only for rewind.
+    // Account nonces at the latest canonical state classify sealable transactions and hide
+    // those retained for rewind. On OP this includes the canonical unfinalized window.
     auto const state = co_await latestStateStorage();
     if (!state) [[unlikely]]
     {
@@ -2919,7 +2944,7 @@ task::Task<std::vector<txpool::PooledTransaction>> EthEndpoint::pooledTransactio
 task::Task<void> EthEndpoint::txpoolStatus(const Json::Value&, Json::Value& response)
 {
     // result: {pending: QTY, queued: QTY} (geth txpool_status)
-    auto const pooled = co_await pooledTransactions();
+    auto const pooled = co_await pooledTransactions("txpool_status");
     auto const pending = std::ranges::count_if(pooled, &txpool::PooledTransaction::pending);
     Json::Value result = Json::objectValue;
     result["pending"] = toQuantity(pending);
@@ -2934,14 +2959,10 @@ task::Task<void> EthEndpoint::txpoolContent(const Json::Value&, Json::Value& res
     Json::Value result = Json::objectValue;
     result["pending"] = Json::objectValue;
     result["queued"] = Json::objectValue;
-    auto const pooled = co_await pooledTransactions();
+    auto const pooled = co_await pooledTransactions("txpool_content");
     for (auto const& pooledTx : pooled)
     {
-        Json::Value tx = Json::objectValue;
-        combineTxResponse(tx, *pooledTx.transaction, 0, 0, crypto::HashType{});
-        tx["blockHash"] = Json::nullValue;
-        tx["blockNumber"] = Json::nullValue;
-        tx["transactionIndex"] = Json::nullValue;
+        auto tx = pendingTransactionJson(*pooledTx.transaction);
         auto const sender = tx["from"].asString();
         result[pooledTx.pending ? "pending" : "queued"][sender][std::to_string(pooledTx.nonce)] =
             std::move(tx);

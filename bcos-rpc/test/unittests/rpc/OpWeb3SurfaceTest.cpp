@@ -35,6 +35,7 @@
 #include <bcos-task/Wait.h>
 #include <bcos-utilities/DataConvertUtility.h>
 #include <boost/test/unit_test.hpp>
+#include <array>
 #include <future>
 #include <ranges>
 #include <string>
@@ -133,6 +134,7 @@ public:
     {
         m_ledger->setSystemConfig(
             magic_enum::enum_name(ledger::SystemConfig::executor_version), std::to_string(version));
+        nodeService->setExecutorVersion(version);
     }
 
     Json::Value call(std::string const& method, Json::Value params = Json::arrayValue)
@@ -415,32 +417,127 @@ BOOST_AUTO_TEST_CASE(TxpoolPendingQueuedSplit)
     for (auto [who, nonce] : std::vector<std::pair<Address, uint64_t>>{
              {alice, 0}, {alice, 1}, {alice, 2}, {alice, 4}, {bob, 0}, {bob, 2}})
     {
-        txs.push_back(makeTx(eip1559(nonce, 150, 20), h256(id++), who));
+        auto tx = eip1559(nonce, 150, 20);
+        if (who == bob && nonce == 0)
+        {
+            tx.type = rpc::TransactionType::Legacy;
+        }
+        txs.push_back(makeTx(std::move(tx), h256(id++), who));
     }
     memPool.add(std::ranges::views::all(txs));
     nodeService->setMemPool(memPool);
     nodeService->setStateStorageProvider(
         [&state]() { return std::make_shared<NodeService::StateStorage>(state); });
 
-    auto const status = call("txpool_status")["result"];
-    BOOST_CHECK_EQUAL(status["pending"].asString(), "0x3");  // alice 1, 2; bob 0
-    BOOST_CHECK_EQUAL(status["queued"].asString(), "0x2");   // alice 4; bob 2
-
-    auto const content = call("txpool_content")["result"];
     auto const aliceKey = "0x" + checksummedHexAddress(alice.hex());
     auto const bobKey = "0x" + checksummedHexAddress(bob.hex());
-    BOOST_CHECK(
-        content["pending"][aliceKey].getMemberNames() == (std::vector<std::string>{"1", "2"}));
-    BOOST_CHECK(content["pending"][bobKey].getMemberNames() == std::vector<std::string>{"0"});
-    BOOST_CHECK(content["queued"][aliceKey].getMemberNames() == std::vector<std::string>{"4"});
-    BOOST_CHECK(content["queued"][bobKey].getMemberNames() == std::vector<std::string>{"2"});
-    // eth_getTransactionByHash's shape, block fields null for a pooled tx.
-    auto const& tx = content["pending"][aliceKey]["1"];
-    BOOST_CHECK_EQUAL(tx["hash"].asString(), h256(0x101U).hexPrefixed());
-    BOOST_CHECK_EQUAL(tx["from"].asString(), aliceKey);
-    BOOST_CHECK_EQUAL(tx["nonce"].asString(), "0x1");
-    BOOST_CHECK(tx["blockHash"].isNull() && tx["blockNumber"].isNull());
-    BOOST_CHECK(tx["transactionIndex"].isNull());
+    for (auto version : {ledger::ETHEREUM_EXECUTOR_VERSION, ledger::OPSTACK_EXECUTOR_VERSION})
+    {
+        BOOST_TEST_CONTEXT("executor_version=" << version)
+        {
+            setExecutorVersion(version);
+            auto const status = call("txpool_status")["result"];
+            BOOST_CHECK_EQUAL(status["pending"].asString(), "0x3");  // alice 1, 2; bob 0
+            BOOST_CHECK_EQUAL(status["queued"].asString(), "0x2");   // alice 4; bob 2
+
+            auto const content = call("txpool_content")["result"];
+            BOOST_CHECK(content["pending"][aliceKey].getMemberNames() ==
+                        (std::vector<std::string>{"1", "2"}));
+            BOOST_CHECK(
+                content["pending"][bobKey].getMemberNames() == std::vector<std::string>{"0"});
+            BOOST_CHECK(
+                content["queued"][aliceKey].getMemberNames() == std::vector<std::string>{"4"});
+            BOOST_CHECK(
+                content["queued"][bobKey].getMemberNames() == std::vector<std::string>{"2"});
+            auto const& pending = content["pending"][aliceKey]["1"];
+            auto const& queued = content["queued"][aliceKey]["4"];
+            auto const& legacy = content["pending"][bobKey]["0"];
+            BOOST_CHECK_EQUAL(pending["hash"].asString(), h256(0x101U).hexPrefixed());
+            BOOST_CHECK_EQUAL(pending["from"].asString(), aliceKey);
+            BOOST_CHECK_EQUAL(pending["nonce"].asString(), "0x1");
+            BOOST_CHECK(pending["blockHash"].isNull() && pending["blockNumber"].isNull());
+            BOOST_CHECK(pending["transactionIndex"].isNull());
+            BOOST_CHECK_EQUAL(pending["gasPrice"].asString(), "0x96");
+            BOOST_CHECK_EQUAL(queued["gasPrice"].asString(), "0x96");
+            BOOST_CHECK_EQUAL(legacy["gasPrice"].asString(), "0x14");
+            for (auto const& pooled : {pending, queued, legacy})
+            {
+                auto request = params({pooled["hash"]});
+                BOOST_CHECK(call("eth_getTransactionByHash", request)["result"] == pooled);
+                BOOST_CHECK(call("eth_getTransactionReceipt", request)["result"].isNull());
+            }
+            for (auto hash : {h256(0x100U), h256(0x333U)})
+            {
+                BOOST_CHECK(call("eth_getTransactionByHash", params({hash.hexPrefixed()}))["result"]
+                        .isNull());
+            }
+        }
+    }
+
+    for (auto version : {0, 1})
+    {
+        setExecutorVersion(version);
+        BOOST_CHECK(call("eth_getTransactionByHash", params({h256(0x101U).hexPrefixed()}))["result"]
+                .isNull());
+    }
+
+    setExecutorVersion(ledger::OPSTACK_EXECUTOR_VERSION);
+    const std::array removed{h256(0x103U)};
+    memPool.removeByHash(removed);
+    BOOST_CHECK(call("eth_getTransactionByHash", params({removed.front().hexPrefixed()}))["result"]
+            .isNull());
+    BOOST_CHECK_EQUAL(call("txpool_status")["result"]["queued"].asString(), "0x1");
+}
+
+BOOST_AUTO_TEST_CASE(MinedTransactionTakesPrecedenceOverPool)
+{
+    txpool::MemPoolImpl pool;
+    StateStorage state;
+    auto const hash = blockWithDepositAndTx().back();
+    auto const sender = Address("0x00000000000000000000000000000000000000b1");
+    BOOST_REQUIRE(pool.tryAdd(makeTx(eip1559(0, 150, 20), hash, sender)) ==
+                  protocol::TransactionStatus::None);
+    nodeService->setMemPool(pool);
+    nodeService->setStateStorageProvider(
+        [&state]() { return std::make_shared<NodeService::StateStorage>(state); });
+
+    auto const mined = call("eth_getTransactionByHash", params({hash.hexPrefixed()}))["result"];
+    BOOST_CHECK_EQUAL(mined["hash"].asString(), hash.hexPrefixed());
+    BOOST_CHECK_EQUAL(mined["blockNumber"].asString(), "0x13");
+    BOOST_CHECK_EQUAL(mined["transactionIndex"].asString(), "0x1");
+}
+
+BOOST_AUTO_TEST_CASE(InclusionDuringPoolLookupReturnsMinedTransaction)
+{
+    constexpr auto version = ledger::ETHEREUM_EXECUTOR_VERSION;
+    setExecutorVersion(version);
+    const h256 hash(0xa1U);  // The second transaction installed by blockWithDepositAndTx().
+    const auto request = params({hash.hexPrefixed()});
+    BOOST_REQUIRE(call("eth_getTransactionByHash", request)["result"].isNull());
+
+    txpool::MemPoolImpl pool;
+    StateStorage state;
+    const Address sender("0x00000000000000000000000000000000000000b1");
+    BOOST_REQUIRE(pool.tryAdd(makeTx(eip1559(0, 150, 20), hash, sender)) ==
+                  protocol::TransactionStatus::None);
+    nodeService->setMemPool(pool);
+    nodeService->setStateStorageProvider([&]() {
+        // Publish inclusion and advance the nonce after the handler obtains the pool entry.
+        BOOST_REQUIRE(blockWithDepositAndTx().back() == hash);
+        pool.removeByHash(std::span(&hash, 1));
+        evmc_address address{};
+        std::copy_n(sender.begin(), sizeof(address.bytes), address.bytes);
+        ledger::account::EVMAccount account(
+            state, address, ledger::account::nodeAddressTableMode());
+        task::syncWait(account.setNonce("1"));
+        return std::make_shared<NodeService::StateStorage>(state);
+    });
+
+    auto const mined = call("eth_getTransactionByHash", request)["result"];
+    BOOST_CHECK_EQUAL(mined["hash"].asString(), hash.hexPrefixed());
+    BOOST_CHECK_EQUAL(mined["blockNumber"].asString(), "0x13");
+    BOOST_CHECK_EQUAL(mined["transactionIndex"].asString(), "0x1");
+    BOOST_CHECK(!pool.findTransaction(hash));
 }
 
 BOOST_AUTO_TEST_CASE(TxpoolWithoutMempoolIsEmpty)
@@ -450,12 +547,8 @@ BOOST_AUTO_TEST_CASE(TxpoolWithoutMempoolIsEmpty)
     BOOST_CHECK_EQUAL(status["queued"].asString(), "0x0");
 }
 
-// The OP-only methods answer what an unregistered method answers off their lane, and serve a
-// real result on it. eth_feeHistory / eth_getBlockReceipts / eth_blobBaseFee are gated on
-// executor_version >= 2 (RpcChainPolicy usesEthereumFeeSemantics), so the legacy lane (v1)
-// answers MethodNotFound while the Ethereum lane (v2) and the OP lane serve them; txpool_* stay
-// OP-only.
-BOOST_AUTO_TEST_CASE(NonOpLaneIsMethodNotFound)
+// These Ethereum/OP methods answer MethodNotFound on the legacy lane.
+BOOST_AUTO_TEST_CASE(LegacyLaneIsMethodNotFound)
 {
     // Self-contained: eth_getBlockReceipts needs a block whose receipts actually exist, and the
     // fixture's default block does not have any. Relying on a previous case to have installed
@@ -474,22 +567,16 @@ BOOST_AUTO_TEST_CASE(NonOpLaneIsMethodNotFound)
         BOOST_CHECK(!resp.isMember("result"));
     }
 
-    // Ethereum lane: the three fee/receipt methods are served, txpool_* still are not.
-    // Asserted one by one so a failure names the method instead of leaving the reader to guess
-    // which element of a brace list broke.
+    // Ethereum lane: the fee, receipt and txpool methods are served.
     setExecutorVersion(ledger::ETHEREUM_EXECUTOR_VERSION);
     for (auto const& [method, resp] : std::vector<std::pair<std::string, Json::Value>>{
              {"eth_feeHistory", call("eth_feeHistory", params({"0x1", "latest"}))},
              {"eth_getBlockReceipts", call("eth_getBlockReceipts", params({"latest"}))},
-             {"eth_blobBaseFee", call("eth_blobBaseFee")}})
+             {"eth_blobBaseFee", call("eth_blobBaseFee")}, {"txpool_status", call("txpool_status")},
+             {"txpool_content", call("txpool_content")}})
     {
         BOOST_CHECK_MESSAGE(!resp.isMember("error"), method << ": " << printJson(resp));
         BOOST_CHECK_MESSAGE(resp.isMember("result"), method << ": " << printJson(resp));
-    }
-    for (auto const& resp : {call("txpool_status"), call("txpool_content")})
-    {
-        BOOST_CHECK(resp["error"] == unregistered);
-        BOOST_CHECK(!resp.isMember("result"));
     }
 }
 

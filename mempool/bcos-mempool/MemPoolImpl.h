@@ -664,6 +664,21 @@ public:
         return nonce;
     }
 
+    /// Own a copy of the hash-index entry across subsequent state and ledger reads.
+    std::optional<TransactionData> findTransaction(crypto::HashType const& hash) const
+    {
+        std::lock_guard lock(m_mutex);
+        auto const& index = m_transactions.get<1>();
+        auto const it = index.find(hash);
+        return it == index.end() ? std::nullopt : std::optional{*it};
+    }
+
+    /// As in snapshotPendingQueued, hide transactions whose nonce @p state has consumed.
+    static bool isUnconfirmed(TransactionData const& transaction, auto& state)
+    {
+        return transaction.nonce() >= accountNonce(state, transaction.sender());
+    }
+
     /// The txpool RPC snapshot against @p state. Pending is the sender's gapless run from its
     /// account nonce, and queued contains the transactions beyond a gap. Executed transactions
     /// stay in the pool for rewind but are absent from this snapshot. State reads run after
