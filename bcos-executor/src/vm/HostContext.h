@@ -198,8 +198,7 @@ public:
 
     evmc_revision revision() const { return toRevision(m_executive->blockContext().vmSchedule()); }
 
-    // #5430 removed the FISCO-lane EIP-2929 layer: no access state, no warm/cold
-    // metering (FISCO revisions never reach Berlin). Cold unconditionally.
+    // Preserve the native executor's historical all-cold access policy.
     evmc_access_status accessAccount(const evmc_address&, evmc_revision)
     {
         return EVMC_ACCESS_COLD;

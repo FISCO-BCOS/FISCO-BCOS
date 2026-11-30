@@ -328,9 +328,8 @@ void log(evmc_host_context* _context, const evmc_address* _addr, uint8_t const* 
     });
 }
 
-// #5430 removed the FISCO-lane EIP-2929 layer: no access state, no warm/cold
-// metering (FISCO revisions never reach Berlin, so evmone never consults these
-// for gas). Answer cold unconditionally like upstream's stubs.
+// The native executor reports every access as cold. On Berlin and later
+// revisions evmone uses this answer when charging for the access.
 evmc_access_status access_account(evmc_host_context* _context, const evmc_address* _addr)
 {
     std::ignore = _context;

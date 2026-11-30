@@ -353,10 +353,8 @@ public:
             fromEvmC(salt)));
     }
 
-    // Same fault translation as the data callbacks: derivation and the legacy
-    // warm-state pin may allocate, so a throw is an allocation/crypto-level fault; the
-    // zero address is a fail-closed answer that never commits — throwIfHostFault()
-    // fails the whole frame right after the VM returns.
+    // Address derivation can allocate. Record the fault so throwIfHostFault()
+    // fails the frame after the VM returns.
     static evmc_address createAddressHook(
         evmc_host_context* context, const evmc_address* sender, uint64_t nonce)
     {
@@ -823,8 +821,7 @@ public:
 
     std::vector<protocol::LogEntry>& logs() & { return m_logs; }
 
-    // #5430 removed the FISCO-lane EIP-2929 layer: no access state, no warm/cold
-    // metering. Cold unconditionally, like the v1 lane's stubs.
+    // Preserve the native executor's historical all-cold access policy.
     evmc_access_status accessAccount(const evmc_address&) noexcept { return EVMC_ACCESS_COLD; }
 
     evmc_access_status accessStorage(const evmc_address&, const evmc_bytes32&) noexcept
