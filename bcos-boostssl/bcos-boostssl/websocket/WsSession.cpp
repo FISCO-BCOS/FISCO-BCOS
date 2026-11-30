@@ -402,7 +402,7 @@ void WsSession::onWritePacket()
         return;
     }
     m_writing = true;
-    auto msg = m_writeQueue.top();
+    auto msg = m_writeQueue.front();
     m_writeQueue.pop();
     asyncWrite(msg);
 }
@@ -453,13 +453,15 @@ void WsSession::asyncWrite(std::shared_ptr<Message> _message)
     }
 }
 
+void WsSession::enqueueWrite(std::shared_ptr<Message> message)
+{
+    Guard lock(x_writeQueue);
+    m_writeQueue.push(std::move(message));
+}
+
 void WsSession::send(std::shared_ptr<Message> message)
 {
-    {
-        Guard lock(x_writeQueue);
-        // data to be sent is always enqueue first
-        m_writeQueue.push(std::move(message));
-    }
+    enqueueWrite(std::move(message));
     onWritePacket();
 }
 
@@ -560,10 +562,18 @@ void WsSession::asyncSendMessage(const WsMessage& _msg, Options _options, RespCa
         addRespCallback(seq, callback);
     }
 
+    auto executor = m_wsStreamDelegate->tcpStream().get_executor();
+    if (m_rawMessage)
     {
-        boost::asio::post(m_wsStreamDelegate->tcpStream().get_executor(),
-            boost::beast::bind_front_handler(&WsSession::send, shared_from_this(), message));
+        // Web3 activates subscriptions once their reply is in the FIFO. Post only the
+        // write pump so posts from different threads cannot put a notification first.
+        enqueueWrite(std::move(message));
+        boost::asio::post(executor,
+            boost::beast::bind_front_handler(&WsSession::onWritePacket, shared_from_this()));
+        return;
     }
+    boost::asio::post(executor,
+        boost::beast::bind_front_handler(&WsSession::send, shared_from_this(), std::move(message)));
 }
 
 void WsSession::addRespCallback(const std::string& _seq, CallBack::Ptr _callback)

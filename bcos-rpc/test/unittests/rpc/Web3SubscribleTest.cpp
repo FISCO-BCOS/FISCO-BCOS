@@ -64,6 +64,52 @@ static WsSession::Ptr makeMockWsSession(IOServicePool::Ptr ioServicePool)
 
 BOOST_FIXTURE_TEST_SUITE(testWeb3Subscribe, RPCFixture)
 
+BOOST_AUTO_TEST_CASE(newHeadsSubscriptionsActivateAfterSendingTheirIds)
+{
+    auto rpc = std::make_shared<MockWeb3JsonRpcImpl>();
+    auto subscriptions = std::make_shared<Web3Subscribe>(rpc);
+    rpc->setWeb3Subscribe(subscriptions);
+    auto ioPool = std::make_shared<IOServicePool>(1, "web3sub");
+    auto session = makeMockWsSession(ioPool);
+
+    auto checkActivation = [&](std::string_view request, std::size_t count) {
+        std::vector<std::string> ids;
+        rpc->onRPCRequest(request, session, [&](bytes payload, boost::beast::http::status) {
+            Json::Value response;
+            Json::Reader reader;
+            BOOST_REQUIRE(reader.parse(std::string(payload.begin(), payload.end()), response));
+            auto checkPending = [&](Json::Value const& item) {
+                auto id = item["result"].asString();
+                BOOST_REQUIRE(!id.empty());
+                BOOST_CHECK_EQUAL(subscriptions->newHeads2Session().at(id).sequence, 0);
+                ids.push_back(std::move(id));
+            };
+            if (response.isArray())
+            {
+                for (const auto& item : response)
+                {
+                    checkPending(item);
+                }
+            }
+            else
+            {
+                checkPending(response);
+            }
+        });
+        BOOST_REQUIRE_EQUAL(ids.size(), count);
+        for (const auto& id : ids)
+        {
+            BOOST_CHECK_NE(subscriptions->newHeads2Session().at(id).sequence, 0);
+        }
+    };
+
+    checkActivation(
+        R"({"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]})", 1);
+    checkActivation(R"([{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]},
+                         {"jsonrpc":"2.0","id":3,"method":"eth_subscribe","params":["newHeads"]}])",
+        2);
+}
+
 BOOST_AUTO_TEST_CASE(testIsSubscribeRequest)
 {
     auto mockWeb3JsonRpcImpl = std::make_shared<MockWeb3JsonRpcImpl>();
