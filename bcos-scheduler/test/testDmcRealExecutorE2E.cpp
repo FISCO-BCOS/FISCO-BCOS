@@ -135,12 +135,12 @@ BOOST_FIXTURE_TEST_SUITE(DmcRealExecutorSuite, DmcRealExecutorFixture)
 BOOST_AUTO_TEST_CASE(nestedCreateAddressMatchesSchedulerCurrentSeq)
 {
     std::string const aHex =
-        "6022600c60003960226000f3"
-        "600c6016600039"
-        "600c60006000f0"
-        "600c60006000f0"
-        "00"
-        "60006000526001601f6000f3";
+        "602a600c600039602a6000f3"  // Deploy the 42-byte factory runtime below.
+        "600a6020600039"            // Copy the child initcode to memory at 0.
+        "600a60006000f0602052"      // Create a child and store its address at 32.
+        "600a60006000f0604052"      // Create a second child and store its address at 64.
+        "60406020f3"                // Return the two address words.
+        "600060005260016000f3";     // Child initcode deploys one STOP byte.
     bytes initCode;
     boost::algorithm::unhex(aHex, std::back_inserter(initCode));
 
@@ -220,10 +220,27 @@ BOOST_AUTO_TEST_CASE(nestedCreateAddressMatchesSchedulerCurrentSeq)
     }
     BOOST_REQUIRE_EQUAL(createRecords.size(), 2u);
     BOOST_CHECK_NE(createRecords[0].target, createRecords[1].target);
-    for (auto const& record : createRecords)
+    BOOST_REQUIRE_EQUAL(block->receiptsSize(), 1u);
+    auto receipt = block->receipts()[0];
+    BOOST_REQUIRE_EQUAL(receipt->status(), 0);
+    auto output = receipt->output();
+    BOOST_REQUIRE_EQUAL(output.size(), 64u);
+    for (size_t i = 0; i < createRecords.size(); ++i)
     {
+        auto const& record = createRecords[i];
         BOOST_CHECK_EQUAL(
             record.target, bcos::newEVMAddress(*hashImpl, 2, record.contextID, record.currentSeq));
+        BOOST_CHECK_EQUAL(
+            toHex(output.getCroppedData(i * 32, 32)), std::string(24, '0') + record.target);
+
+        std::promise<std::pair<Error::Ptr, bytes>> codePromise;
+        realExecutor->getCode(record.target, [&](Error::Ptr error, bytes code) {
+            codePromise.set_value({std::move(error), std::move(code)});
+        });
+        auto [codeError, code] = codePromise.get_future().get();
+        BOOST_REQUIRE(!codeError);
+        BOOST_REQUIRE_EQUAL(code.size(), 1u);
+        BOOST_CHECK_EQUAL(code.front(), 0u);
     }
 }
 
