@@ -146,6 +146,9 @@ public:
         bcos::bytes buffer;
     };
 
+private:
+    void enqueueWrite(std::shared_ptr<Message> message);
+
 protected:
     IOServicePool::Ptr m_ioServicePool;
 
@@ -183,7 +186,7 @@ protected:
 
     // send message queue
     mutable bcos::Mutex x_writeQueue;
-    std::priority_queue<std::shared_ptr<Message>> m_writeQueue;
+    std::queue<std::shared_ptr<Message>> m_writeQueue;
     std::atomic_bool m_writing = {false};
 };
 
