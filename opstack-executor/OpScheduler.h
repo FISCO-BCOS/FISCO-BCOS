@@ -192,8 +192,9 @@ public:
 
     /// FINALIZE: merge the window chain (finalized tip, @p blockHash] into the backend oldest
     /// first, one mergeToBackends(state, ledger) per block, then prune every window block not
-    /// descending from @p blockHash (D1 §12.2). Fires the block-number notifier once per batch
-    /// with the highest merged block. Idempotent on the current finalized tip.
+    /// descending from @p blockHash (D1 §12.2). Fires the block-number notifier for each merged
+    /// block in ascending order after releasing the commit lock. Idempotent on the current
+    /// finalized tip.
     void finalizeUpTo(
         bcos::crypto::HashType const& blockHash, std::function<void(Error::Ptr)> callback) override
     {
@@ -751,8 +752,9 @@ public:
         m_headProvider.swap(headProvider);
     }
 
-    /// Optional RPC block-number callback; finalizeUpTo invokes it once per finalize batch
-    /// (admit fires nothing: the ledger has not advanced). Head changes are the Engine tracker's.
+    /// Optional RPC block-number callback; finalizeUpTo invokes it for each finalized block
+    /// after releasing the commit lock (admit fires nothing: the ledger has not advanced). Head
+    /// changes are the Engine tracker's.
     void setBlockNumberNotifier(std::function<void(bcos::protocol::BlockNumber)> notifier)
     {
         if (notifier)  // symmetric with setTransactionNotifier: an empty std::function would
@@ -762,7 +764,7 @@ public:
         }
     }
 
-    /// Optional txpool eviction callback; finalizeUpTo invokes it per finalize batch.
+    /// Optional txpool eviction callback; finalizeUpTo invokes it for each finalized block.
     void setTransactionNotifier(std::function<void(bcos::protocol::BlockNumber,
             bcos::protocol::TransactionSubmitResultsPtr, std::function<void(bcos::Error::Ptr)>)>
             notifier)
@@ -1266,6 +1268,7 @@ private:
     /// next FCU(finalized=F) resumes from there.
     task::Task<Error::Ptr> coFinalizeUpTo(bcos::crypto::HashType target)
     {
+        protocol::BlockNumber baseHeight = 0;
         protocol::BlockNumber lastFinalized = -1;
         Error::Ptr error;
         auto captureError = [&](std::string_view prefix) {
@@ -1304,7 +1307,6 @@ private:
 
             std::vector<BlockLayer> chain;  // oldest first after the reverse below
             std::vector<std::size_t> entriesAtHeight;
-            protocol::BlockNumber baseHeight = 0;
             {
                 std::lock_guard<std::mutex> lock(m_windowMutex);
                 if (target != bcos::crypto::HashType{} && target == m_finalizedHash)
@@ -1413,13 +1415,17 @@ private:
             captureError("Finalize failed!");
         }
 
-        // Notify once per batch after m_commitMutex is released, including any prefix that landed
-        // before a mid-chain failure (republishLedgerConfig always reads the latest disk tip).
+        // Notify every merged block in ascending order after m_commitMutex is released, including
+        // any prefix that landed before a mid-chain failure, so per-block consumers (such as
+        // eth_subscribe("newHeads")) do not skip intermediate finalized blocks.
         if (lastFinalized >= 0)
         {
             try
             {
-                notifyBlockNumber(lastFinalized);
+                for (auto number = baseHeight; number <= lastFinalized; ++number)
+                {
+                    notifyBlockNumber(number);
+                }
             }
             catch (...)
             {

@@ -779,7 +779,7 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
 
         m_opScheduler = opDelegate;
         // Republish the full ledger configuration after every OP FINALIZE — the notifier fires
-        // once per finalize batch (highest merged block), never on admit into the window
+        // for each finalized block in ascending order, never on admit into the window
         // (see engine/OpLedgerConfigRepublish.h for why the engine must not publish the
         // scheduler's own LedgerConfig instead). On failure the previous snapshot stays, which
         // is strictly better than an empty one.

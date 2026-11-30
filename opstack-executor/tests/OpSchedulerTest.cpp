@@ -1596,14 +1596,46 @@ BOOST_AUTO_TEST_CASE(FinalizeMultiBlockPrunesPerBlockAndNotifiesUnlocked)
     // Retry succeeds cleanly once storage recovers.
     multiLayerStorage.failOnMergeCall = 0;
     multiLayerStorage.onBeforeMerge = nullptr;
+    multiLayerStorage.onAfterMerge = nullptr;
     finErr = nullptr;
     scheduler.finalizeUpTo(h3b, [&](bcos::Error::Ptr e) { finErr = std::move(e); });
     BOOST_REQUIRE(finErr == nullptr);
     BOOST_CHECK_EQUAL(scheduler.finalizedNumber(), 3);
     BOOST_CHECK_EQUAL(scheduler.finalizedHash().hex(), h3b.hex());
     BOOST_CHECK_EQUAL(scheduler.windowSize(), 0U);
-    BOOST_REQUIRE_EQUAL(notified.size(), 2U);
-    BOOST_CHECK_EQUAL(notified.back(), 3);
+    std::vector<bcos::protocol::BlockNumber> const expectedAfterRetry{2, 3};
+    BOOST_CHECK_EQUAL_COLLECTIONS(
+        notified.begin(), notified.end(), expectedAfterRetry.begin(), expectedAfterRetry.end());
+
+    // First-block failure (0 blocks merged) must emit no notification, and a multi-block prefix
+    // merged before a later failure must notify every merged block in ascending order.
+    auto dep4 = depositEnvWithSource(
+        0x4444444444444444444444444444444444444444444444444444444444444444_bytes32);
+    auto dep5 = depositEnvWithSource(
+        0x5555555555555555555555555555555555555555555555555555555555555555_bytes32);
+    auto dep6 = depositEnvWithSource(
+        0x6666666666666666666666666666666666666666666666666666666666666666_bytes32);
+    auto [h4, hdr4] = runBlock(makeHeaderAt(4, bcos::u256(4'000'000'000)), {dep4}, h3b);
+    auto [h5, hdr5] = runBlock(makeHeaderAt(5, bcos::u256(5'000'000'000)), {dep5}, h4);
+    auto [h6, hdr6] = runBlock(makeHeaderAt(6, bcos::u256(6'000'000'000)), {dep6}, h5);
+
+    multiLayerStorage.failOnMergeCall = multiLayerStorage.mergeCalls + 1;
+    finErr = nullptr;
+    scheduler.finalizeUpTo(h6, [&](bcos::Error::Ptr e) { finErr = std::move(e); });
+    BOOST_REQUIRE(finErr != nullptr);
+    BOOST_CHECK_EQUAL(finErr->errorCode(), (int)bcos::scheduler::SchedulerError::OpStorageFault);
+    BOOST_CHECK_EQUAL_COLLECTIONS(
+        notified.begin(), notified.end(), expectedAfterRetry.begin(), expectedAfterRetry.end());
+
+    // Merge B4 and B5, fail on B6: both 4 and 5 must be notified in ascending order.
+    multiLayerStorage.failOnMergeCall = multiLayerStorage.mergeCalls + 3;
+    finErr = nullptr;
+    scheduler.finalizeUpTo(h6, [&](bcos::Error::Ptr e) { finErr = std::move(e); });
+    BOOST_REQUIRE(finErr != nullptr);
+    BOOST_CHECK_EQUAL(finErr->errorCode(), (int)bcos::scheduler::SchedulerError::OpStorageFault);
+    std::vector<bcos::protocol::BlockNumber> const expectedAfterPrefix{2, 3, 4, 5};
+    BOOST_CHECK_EQUAL_COLLECTIONS(
+        notified.begin(), notified.end(), expectedAfterPrefix.begin(), expectedAfterPrefix.end());
 }
 /// execute-only construction (null ledger) must not deref; commit returns InvalidStatus.
 BOOST_AUTO_TEST_CASE(CommitWithoutLedgerReturnsInvalidStatus)
@@ -3680,7 +3712,8 @@ BOOST_AUTO_TEST_CASE(CommitAfterResetReportsOpPendingDroppedNotUnknownError)
 
 // Regression tests for PR #5659 review fixes:
 // - F4c: O(1) idempotent coAdmit via m_windowByExecutedHash + cleanup on finalize
-// - F4d: multi-block finalizeUpTo fires blockNumberNotifier once with the highest merged block
+// - F4d: multi-block finalizeUpTo fires blockNumberNotifier for each merged block in ascending
+// order
 // - F5: OpScheduler::stop() releases captured callback references
 // - F6: m_staged is capped at 16 even under default unfinalizedWindow=1024, and coAdmit cleans
 //   up m_staged on non-capacity errors
@@ -3748,16 +3781,24 @@ BOOST_AUTO_TEST_CASE(WindowHardeningStopStageCapBatchNotifyAndBounds)
     commitOpBlock(f, b4.header);
     auto const h4 = f.announcedHashAt.at(4);
 
-    // F4d: multi-block finalizeUpTo fires blockNumberNotifier once with the highest merged block
-    // (4) and drops orphan staged siblings at height 2.
+    // F4d: multi-block finalizeUpTo fires blockNumberNotifier for every merged block in ascending
+    // order (2, 3, 4) so per-block consumers (eth_subscribe("newHeads")) do not skip intermediate
+    // finalized blocks, and drops orphan staged siblings at height 2.
     std::vector<bcos::protocol::BlockNumber> batchNotified;
     f.scheduler->setBlockNumberNotifier(
         [&](bcos::protocol::BlockNumber n) { batchNotified.push_back(n); });
     bcos::Error::Ptr finErr;
     f.scheduler->finalizeUpTo(h4, [&](bcos::Error::Ptr e) { finErr = e; });
     BOOST_REQUIRE(finErr == nullptr);
-    BOOST_REQUIRE_EQUAL(batchNotified.size(), 1U);
-    BOOST_CHECK_EQUAL(batchNotified.front(), 4);
+    std::vector<bcos::protocol::BlockNumber> const expectedNotified{2, 3, 4};
+    BOOST_CHECK_EQUAL_COLLECTIONS(batchNotified.begin(), batchNotified.end(),
+        expectedNotified.begin(), expectedNotified.end());
+    // Idempotent finalizeUpTo on the finalized tip must emit no additional notification.
+    finErr = nullptr;
+    f.scheduler->finalizeUpTo(h4, [&](bcos::Error::Ptr e) { finErr = e; });
+    BOOST_REQUIRE(finErr == nullptr);
+    BOOST_CHECK_EQUAL_COLLECTIONS(batchNotified.begin(), batchNotified.end(),
+        expectedNotified.begin(), expectedNotified.end());
     BOOST_CHECK_EQUAL(f.scheduler->windowSize(), 0U);
     // F4c: finalized block is no longer reported as already-in-window on stale commitBlock.
     {
