@@ -543,6 +543,58 @@ BOOST_AUTO_TEST_CASE(combineReceiptResponseShapesReceipt)
     BOOST_CHECK(result["logs"].isArray());
 }
 
+BOOST_AUTO_TEST_CASE(combineReceiptResponseRecoversOnlyMissingEthCreationAddresses)
+{
+    const auto sender = bcos::fromHex("f6c3a9edc1afa0ad5b720e4d42e1437c43d3b3ff");
+    constexpr auto created = "0x081f85bbb63f960F83724898686620B3E01a5542";
+    constexpr auto stored = "0x1111111111111111111111111111111111111111";
+    struct Scenario
+    {
+        std::string_view recipient;
+        std::string_view nonce;
+        std::string_view persistedAddress;
+        bool enabled;
+        int32_t status;
+        const char* expected;
+        size_t senderSize = 20;
+        bcos::protocol::TransactionType transactionType =
+            bcos::protocol::TransactionType::Web3Transaction;
+    };
+    const Scenario cases[]{{"", "0", "", true, 0, created}, {"", "0", "", true, 1, created},
+        {"", "0", stored, true, 0, stored}, {stored, "0", "", true, 0, nullptr},
+        {"", "0", "", false, 0, nullptr}, {"", "10000000000000000", "", true, 0, nullptr},
+        {"", "0", "", true, 0, nullptr, 19},
+        {"", "0", "", true, 0, nullptr, 20, bcos::protocol::TransactionType::BCOSTransaction}};
+    const std::vector<bcos::protocol::LogEntry> logs;
+    for (const auto& scenario : cases)
+    {
+        bcostars::Transaction encoded;
+        encoded.type = static_cast<int8_t>(scenario.transactionType);
+        encoded.data.nonce = scenario.nonce;
+        encoded.data.to = scenario.recipient;
+        encoded.sender.assign(sender.begin(), sender.begin() + scenario.senderSize);
+        encoded.extraTransactionHash.assign(32, 0x42);
+        bcostars::protocol::TransactionImpl transaction(
+            [encoded = std::move(encoded)]() mutable { return &encoded; });
+
+        auto receipt = m_blockFactory->receiptFactory()->createReceipt(bcos::u256(21000),
+            std::string(scenario.persistedAddress), logs, scenario.status, bcos::bytesConstRef{},
+            12);
+        Json::Value result(Json::objectValue);
+        combineReceiptResponse(
+            result, *receipt, transaction, bcos::crypto::HashType{}, scenario.enabled);
+        if (scenario.expected)
+        {
+            BOOST_CHECK_EQUAL(result["contractAddress"].asString(), scenario.expected);
+        }
+        else
+        {
+            BOOST_CHECK(result["contractAddress"].isNull());
+        }
+        BOOST_CHECK_EQUAL(receipt->contractAddress(), scenario.persistedAddress);
+    }
+}
+
 /// The per-log branch needs a NON-EMPTY logs vector: log.address must be the EIP-55
 /// checksum of the raw 20 bytes and log.transactionIndex a hex quantity. The base emitted
 /// toQuantity(transactionIndex) on an already-hex string ("0x307833") and the raw-byte

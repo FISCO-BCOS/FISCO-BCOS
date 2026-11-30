@@ -2266,7 +2266,8 @@ task::Task<Json::Value> EthEndpoint::receiptJson(crypto::HashType const& hash)
     }
     protocol::applyReceiptBlockPosition(*receipt, *position);
     Json::Value result = Json::objectValue;
-    combineReceiptResponse(result, *receipt, *found->transaction, found->blockHash);
+    combineReceiptResponse(result, *receipt, *found->transaction, found->blockHash,
+        m_nodeService->executorVersion() == ledger::ETHEREUM_EXECUTOR_VERSION);
     co_return result;
 }
 
@@ -2890,7 +2891,8 @@ task::Task<void> EthEndpoint::getBlockReceipts(const Json::Value& request, Json:
         for (auto receipt : block->receipts())
         {
             Json::Value item = Json::objectValue;
-            combineReceiptResponse(item, *receipt, *txs->at(index), blockHash);
+            combineReceiptResponse(item, *receipt, *txs->at(index), blockHash,
+                m_nodeService->executorVersion() == ledger::ETHEREUM_EXECUTOR_VERSION);
             result.append(std::move(item));
             ++index;
         }
