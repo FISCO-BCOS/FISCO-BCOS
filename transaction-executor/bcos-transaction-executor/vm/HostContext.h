@@ -324,13 +324,8 @@ public:
     {
         if (!m_web3Tx)
         {
-            // Historical v2 derivation (pre-0.24 getMessage): bcos::newEVMAddress over
-            // "<blockNumber>_<contextID>_<seq>". externalCall increments m_seq BEFORE
-            // constructing the nested HostContext, so the child's seq — the value its own
-            // getMessage resolves with, and the one the eip2929 create pin uses — is
-            // m_seq + 1. The hook runs inside the creator's VM before that increment,
-            // hence the +1 here: replay-stable under the DMC per-hop frame replay, unlike
-            // evmone's nonce-derived compute_create_address.
+            // Historical v2 addresses use the child's sequence number. The hook runs
+            // in the parent before externalCall increments m_seq for the child.
             return bcos::unhexAddress(bcos::newEVMAddress(
                 m_hashImpl.get(), m_blockHeader.get().number(), m_contextID, m_seq + 1));
         }
