@@ -2609,7 +2609,8 @@ task::Task<EthEndpoint::TagContext> EthEndpoint::tagContext()
 }
 
 task::Task<EthEndpoint::StateReadContext> EthEndpoint::stateReadContext(
-    protocol::BlockNumber blockNumber, std::optional<HeadReadView>* selected)
+    protocol::BlockNumber blockNumber, std::optional<HeadReadView>* selected,
+    BlockReadPurpose purpose)
 {
     if (selected && *selected)
     {
@@ -2618,7 +2619,11 @@ task::Task<EthEndpoint::StateReadContext> EthEndpoint::stateReadContext(
         {
             co_return StateReadContext{};
         }
-        auto block = co_await blockInView(view, blockNumber, ledger::HEADER);
+        auto block = co_await blockInView(view, blockNumber, blockReadFlags(purpose));
+        if (purpose == BlockReadPurpose::Receipts)
+        {
+            co_return StateReadContext{.block = std::move(block)};
+        }
         std::shared_ptr<NodeService::StateStorage> state;
         auto mpt = view.window->takeMptNodeReader(&state);
         co_return StateReadContext{.block = std::move(block),
@@ -2626,12 +2631,13 @@ task::Task<EthEndpoint::StateReadContext> EthEndpoint::stateReadContext(
             .stateStorage = std::move(state)};
     }
     co_return StateReadContext{.block = co_await ledger::getBlockData(
-                                   *m_nodeService->ledger(), blockNumber, bcos::ledger::HEADER),
-        .mptReader = m_nodeService->mptNodeReader()};
+                                   *m_nodeService->ledger(), blockNumber, blockReadFlags(purpose)),
+        .mptReader = purpose == BlockReadPurpose::State ? m_nodeService->mptNodeReader() : nullptr};
 }
 
 task::Task<EthEndpoint::SelectedStateBlock> EthEndpoint::selectStateBlock(
-    Json::Value const& selector, std::optional<HeadReadView>* legacyLatest)
+    Json::Value const& selector, std::optional<HeadReadView>* legacyLatest,
+    BlockReadPurpose purpose)
 {
     std::optional<HeadReadView> selected;
     if (!selector.isObject())
@@ -2644,7 +2650,8 @@ task::Task<EthEndpoint::SelectedStateBlock> EthEndpoint::selectStateBlock(
             *legacyLatest = std::move(selected);
             co_return SelectedStateBlock{number, head, {}};
         }
-        co_return SelectedStateBlock{number, head, co_await stateReadContext(number, &selected)};
+        co_return SelectedStateBlock{
+            number, head, co_await stateReadContext(number, &selected, purpose)};
     }
 
     // Decode the two disjoint EIP-1898 branches. Unlike the legacy string form, the
@@ -2660,7 +2667,7 @@ task::Task<EthEndpoint::SelectedStateBlock> EthEndpoint::selectStateBlock(
             BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, "Invalid block hash selector"));
         }
         co_return co_await selectStateBlockByHash(crypto::HashType(hash, crypto::HashType::FromHex),
-            hasCanonical && selector["requireCanonical"].asBool());
+            hasCanonical && selector["requireCanonical"].asBool(), purpose);
     }
 
     auto const numberTag = toView(selector["blockNumber"]);
@@ -2682,12 +2689,16 @@ task::Task<EthEndpoint::SelectedStateBlock> EthEndpoint::selectStateBlock(
             JsonRpcException(Web3ResourceNotFound, std::string(c_blockNotFoundMessage)));
     }
     auto const blockNumber = static_cast<protocol::BlockNumber>(*number);
+    if (purpose == BlockReadPurpose::Receipts && m_nodeService->ethLogReorgDepth() > 0)
+    {
+        co_return co_await selectEthReceiptsInSnapshot(blockNumber);
+    }
     auto const [head, _] = co_await getBlockNumberAndHeadByTag("latest", &selected);
     if (blockNumber <= head)
     {
         try
         {
-            auto state = co_await stateReadContext(blockNumber, &selected);
+            auto state = co_await stateReadContext(blockNumber, &selected, purpose);
             if (state.block && state.block->blockHeader())
             {
                 co_return SelectedStateBlock{blockNumber, head, std::move(state)};
@@ -2701,8 +2712,12 @@ task::Task<EthEndpoint::SelectedStateBlock> EthEndpoint::selectStateBlock(
 }
 
 task::Task<EthEndpoint::SelectedStateBlock> EthEndpoint::selectStateBlockByHash(
-    crypto::HashType hash, bool requireCanonical)
+    crypto::HashType hash, bool requireCanonical, BlockReadPurpose purpose)
 {
+    if (purpose == BlockReadPurpose::Receipts && m_nodeService->ethLogReorgDepth() > 0)
+    {
+        co_return co_await selectEthReceiptsInSnapshot(std::move(hash));
+    }
     auto const matches = [&hash](protocol::Block::Ptr const& block) {
         return block && block->blockHeader() &&
                protocol::canonicalBlockHash(*block->blockHeader()) == hash;
@@ -2718,12 +2733,18 @@ task::Task<EthEndpoint::SelectedStateBlock> EthEndpoint::selectStateBlockByHash(
             {
                 try
                 {
-                    auto block = co_await retained->window->block(retained->number, ledger::HEADER);
+                    auto block =
+                        co_await retained->window->block(retained->number, blockReadFlags(purpose));
                     if (matches(block))
                     {
                         // This request can use the pinned branch without walking the head chain.
-                        auto const head = (co_await reader->head()).number;
                         StateReadContext state{.block = std::move(block)};
+                        if (purpose == BlockReadPurpose::Receipts)
+                        {
+                            co_return SelectedStateBlock{
+                                retained->number, retained->number, std::move(state)};
+                        }
+                        auto const head = (co_await reader->head()).number;
                         state.mptReader = retained->window->takeMptNodeReader(&state.stateStorage);
                         co_return SelectedStateBlock{retained->number, head, std::move(state)};
                     }
@@ -2737,7 +2758,7 @@ task::Task<EthEndpoint::SelectedStateBlock> EthEndpoint::selectStateBlockByHash(
             auto const head = selected->head;
             if (number && *number >= 0 && *number <= head)
             {
-                auto state = co_await stateReadContext(*number, &selected);
+                auto state = co_await stateReadContext(*number, &selected, purpose);
                 if (matches(state.block))
                 {
                     co_return SelectedStateBlock{*number, head, std::move(state)};
@@ -2755,7 +2776,7 @@ task::Task<EthEndpoint::SelectedStateBlock> EthEndpoint::selectStateBlockByHash(
             auto const head = co_await ledger::getCurrentBlockNumber(*m_nodeService->ledger());
             if (number >= 0 && number <= head)
             {
-                auto state = co_await stateReadContext(number);
+                auto state = co_await stateReadContext(number, nullptr, purpose);
                 // The Eth and Fisco ledger index only exposes canonical hashes, so either
                 // requireCanonical value has the same effect here. A reorg between the
                 // index and header reads must not substitute the replacement block.
@@ -2768,6 +2789,40 @@ task::Task<EthEndpoint::SelectedStateBlock> EthEndpoint::selectStateBlockByHash(
     }
     catch (ledger::NotFoundBlockHeader const&)
     {}
+    BOOST_THROW_EXCEPTION(
+        JsonRpcException(Web3ResourceNotFound, std::string(c_blockNotFoundMessage)));
+}
+
+task::Task<EthEndpoint::SelectedStateBlock> EthEndpoint::selectEthReceiptsInSnapshot(
+    std::variant<protocol::BlockNumber, crypto::HashType> selector)
+{
+    auto const& provider = m_nodeService->ethLogSnapshot();
+    auto snapshot = provider ? provider() : nullptr;
+    if (!snapshot)
+    {
+        BOOST_THROW_EXCEPTION(
+            JsonRpcException(InternalError, "No committed snapshot for block receipts"));
+    }
+    auto const head = co_await ledger::getCurrentBlockNumber(*snapshot, ledger::fromStorage);
+    auto const* hash = std::get_if<crypto::HashType>(&selector);
+    auto const number = hash ?
+                            co_await ledger::getBlockNumber(*snapshot, *hash, ledger::fromStorage) :
+                            std::optional(std::get<protocol::BlockNumber>(selector));
+    if (number && *number >= 0 && *number <= head)
+    {
+        try
+        {
+            auto block = co_await blockInView(
+                *snapshot, *number, c_receiptBlockFlags, *m_nodeService->blockFactory());
+            if (block && block->blockHeader() &&
+                (!hash || protocol::canonicalBlockHash(*block->blockHeader()) == *hash))
+            {
+                co_return SelectedStateBlock{*number, head, {.block = std::move(block)}};
+            }
+        }
+        catch (ledger::NotFoundBlockHeader const&)
+        {}
+    }
     BOOST_THROW_EXCEPTION(
         JsonRpcException(Web3ResourceNotFound, std::string(c_blockNotFoundMessage)));
 }
@@ -2983,34 +3038,43 @@ task::Task<void> EthEndpoint::feeHistory(const Json::Value& request, Json::Value
 
 task::Task<void> EthEndpoint::getBlockReceipts(const Json::Value& request, Json::Value& response)
 {
-    // params: block(QTY|TAG|DATA 32B hash); result: [RECEIPT] in block order, each exactly what
-    // eth_getTransactionReceipt answers for that tx; null for an unknown block.
+    // Result: receipts in block order, or null for an unknown block.
     auto const ledger = m_nodeService->ledger();
     auto const executorVersion = co_await requireEthereumLane(*ledger, "eth_getBlockReceipts");
     auto const isEthereum = executorVersion == ledger::ETHEREUM_EXECUTOR_VERSION;
-    auto const blockId = toView(request[0U]);
-    constexpr auto c_windowFlags = ledger::HEADER | ledger::TRANSACTIONS | ledger::RECEIPTS;
+    auto const& selector = request[0U];
+    auto const blockId = toView(selector);
     protocol::Block::Ptr window;
     protocol::BlockNumber number = 0;
     protocol::BlockNumber head = 0;
     try
     {
-        if (isBlockHashString(blockId) && bcos::isHexString(std::string(blockId)))
+        if (selector.isObject())
         {
-            auto const hash = crypto::HashType(blockId, crypto::HashType::FromHex);
-            window = co_await unfinalizedBlockByHash(hash, c_windowFlags);
-        }
-        if (window)
-        {
-            number = window->blockHeader()->number();
+            auto selected =
+                co_await selectStateBlock(selector, nullptr, BlockReadPurpose::Receipts);
+            window = std::move(selected.state.block);
+            number = selected.number;
         }
         else
         {
-            std::optional<HeadReadView> selected;
-            std::tie(number, head) = co_await getBlockNumberAndHeadByTag(blockId, &selected);
-            if (selected && number >= 0 && number <= head)
+            if (isBlockHashString(blockId) && bcos::isHexString(std::string(blockId)))
             {
-                window = co_await blockInView(*selected, number, c_windowFlags);
+                auto const hash = crypto::HashType(blockId, crypto::HashType::FromHex);
+                window = co_await unfinalizedBlockByHash(hash, c_receiptBlockFlags);
+            }
+            if (window)
+            {
+                number = window->blockHeader()->number();
+            }
+            else
+            {
+                std::optional<HeadReadView> selected;
+                std::tie(number, head) = co_await getBlockNumberAndHeadByTag(blockId, &selected);
+                if (selected && number >= 0 && number <= head)
+                {
+                    window = co_await blockInView(*selected, number, c_receiptBlockFlags);
+                }
             }
         }
     }
@@ -3026,10 +3090,14 @@ task::Task<void> EthEndpoint::getBlockReceipts(const Json::Value& request, Json:
     Json::Value result = Json::nullValue;
     if (window)
     {
-        // A window block by hash answers whatever the head is (eth_getBlockByHash does too);
-        // by number it was resolved on the head chain already.
+        // The hash and positions come from the same block as the transactions and receipts.
         result = Json::arrayValue;
         auto const blockHash = bcos::protocol::canonicalBlockHash(*window->blockHeader());
+        std::optional<u256> ethBlockBaseFee;
+        if (isEthereum)
+        {
+            ethBlockBaseFee = protocol::blockBaseFee(*window->blockHeader());
+        }
         protocol::stampReceiptBlockPositions(*window);
         auto transactions = window->transactions();
         auto receipts = window->receipts();
@@ -3045,7 +3113,8 @@ task::Task<void> EthEndpoint::getBlockReceipts(const Json::Value& request, Json:
             auto receipt = receipts[i];
             auto transaction = transactions[i];
             Json::Value entry = Json::objectValue;
-            combineReceiptResponse(entry, *receipt, *transaction, blockHash);
+            combineReceiptResponse(
+                entry, *receipt, *transaction, blockHash, isEthereum, ethBlockBaseFee);
             result.append(std::move(entry));
         }
     }

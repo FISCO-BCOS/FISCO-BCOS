@@ -127,22 +127,6 @@ task::Task<protocol::BlockNumber> pollingTip(NodeService& nodeService)
     co_return co_await ledger::getCurrentBlockNumber(*nodeService.ledger());
 }
 
-// Ledger reads use StateKeyView; the type-erased batch read owns its keys.
-struct LogSnapshotStorage
-{
-    using Value = executor_v1::StateValue;
-    NodeService::StateStorage& storage;
-
-    auto readOne(executor_v1::StateKeyView key) { return storage2::readOne(storage, key); }
-
-    auto readSome(std::ranges::input_range auto keys)
-    {
-        return storage2::readSome(storage, std::move(keys) | std::views::transform([](auto key) {
-            return executor_v1::StateKey(key);
-        }));
-    }
-};
-
 struct LogPollView
 {
     NodeService& node;
@@ -159,8 +143,7 @@ struct LogPollView
         }
         if (snapshot)
         {
-            LogSnapshotStorage storage{*snapshot};
-            co_return co_await ledger::getBlockData(storage, number, flags, *node.blockFactory());
+            co_return co_await blockInView(*snapshot, number, flags, *node.blockFactory());
         }
         co_return co_await ledger::getBlockData(*node.ledger(), number, flags);
     }

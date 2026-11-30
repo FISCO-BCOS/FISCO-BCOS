@@ -704,6 +704,118 @@ BOOST_AUTO_TEST_CASE(SideBranchByHashOnly)
         hashA.hexPrefixed());
 }
 
+BOOST_AUTO_TEST_CASE(BlockReceiptObjectsSelectOneBranch)
+{
+    auto get = [&](Json::Value const& selector) {
+        return call("eth_getBlockReceipts", params({selector}));
+    };
+    Json::Value number(Json::objectValue);
+    number["blockNumber"] = toQuantity(tip + 1);
+    auto const head = get(number)["result"];
+    BOOST_REQUIRE_EQUAL(head.size(), 1U);
+    BOOST_CHECK_EQUAL(head[0U]["blockHash"].asString(), hashB.hexPrefixed());
+    BOOST_CHECK_EQUAL(head[0U]["transactionHash"].asString(), txB.hexPrefixed());
+
+    Json::Value hash(Json::objectValue);
+    hash["blockHash"] = hashA.hexPrefixed();
+    auto const sibling = get(hash)["result"];
+    BOOST_REQUIRE_EQUAL(sibling.size(), 1U);
+    BOOST_CHECK_EQUAL(sibling[0U]["blockHash"].asString(), hashA.hexPrefixed());
+    BOOST_CHECK_EQUAL(sibling[0U]["transactionHash"].asString(), txA.hexPrefixed());
+    hash["requireCanonical"] = false;
+    BOOST_CHECK(get(hash)["result"] == sibling);
+    hash["requireCanonical"] = true;
+    BOOST_CHECK_EQUAL(get(hash)["error"]["code"].asInt(), Web3DefaultError);
+    setHead(a);
+    BOOST_CHECK(get(hash)["result"] == sibling);
+    finalize(a);
+    BOOST_CHECK(get(hash)["result"] == sibling);
+
+    hash["blockHash"] = hashB.hexPrefixed();
+    auto const removed = get(hash);
+    BOOST_CHECK(!removed.isMember("error"));
+    BOOST_CHECK(removed.isMember("result"));
+    BOOST_CHECK(removed["result"].isNull());
+
+    hash["blockHash"] = hashA.hexPrefixed();
+    a.block->clearReceipts();
+    auto const incomplete = get(hash);
+    BOOST_CHECK(!incomplete.isMember("result"));
+    BOOST_CHECK_EQUAL(incomplete["error"]["code"].asInt(), InternalError);
+}
+
+BOOST_AUTO_TEST_CASE(EthBlockReceiptObjectsKeepTheCapturedSnapshot)
+{
+    using StateKey = executor_v1::StateKey;
+    using StateValue = executor_v1::StateValue;
+    using State = storage2::memory_storage::MemoryStorage<StateKey, StateValue,
+        storage2::memory_storage::ORDERED>;
+
+    nodeService->setOpCanonicalReader(nullptr);
+    nodeService->setExecutorVersion(ledger::ETHEREUM_EXECUTOR_VERSION);
+    m_ledger->setSystemConfig(magic_enum::enum_name(ledger::SystemConfig::executor_version),
+        std::to_string(ledger::ETHEREUM_EXECUTOR_VERSION));
+    auto snapshot = [&](WindowBlock& candidate) {
+        auto header = candidate.block->blockHeader();
+        header->setEthBlockVersion(protocol::EthBlockVersion::CANCUN);
+        header->setParentBeaconBlockRoot(h256{});
+        header->setExtraData(bytes{});
+        candidate.hash = protocol::EthBlockHeader::computeHash(*header);
+        header->setRLPHash(candidate.hash);
+        State storage;
+        auto rows = ledger::buildPrewriteBlockRows(
+            candidate.block, nullptr, *m_blockFactory, candidate.hash, /*writeNonces=*/false);
+        for (auto& [key, value] : rows.rows)
+        {
+            task::syncWait(storage2::writeOne(storage, std::move(key), std::move(value)));
+        }
+        auto writePayload = [&](std::string_view table, auto const& payload) {
+            bytes encoded;
+            payload.encode(encoded);
+            StateValue value;
+            value.set(std::move(encoded));
+            task::syncWait(storage2::writeOne(storage,
+                StateKey{table, bcos::concepts::bytebuffer::toView(candidate.txHash)},
+                std::move(value)));
+        };
+        writePayload(ledger::SYS_HASH_2_TX, *candidate.tx);
+        writePayload(ledger::SYS_HASH_2_RECEIPT, *candidate.receipt);
+        return storage2::makeOwningAnyStorage<StateKey, StateValue>(std::move(storage));
+    };
+    auto const first = snapshot(a);
+    auto const replacement = snapshot(b);
+    auto canonical = first;
+    int captures = 0;
+    nodeService->setEthLogReorgPolicy(8, [&] {
+        ++captures;
+        return std::exchange(canonical, replacement);
+    });
+    auto get = [&](Json::Value const& selector) {
+        return call("eth_getBlockReceipts", params({selector}));
+    };
+    auto check = [&](Json::Value const& response, WindowBlock const& selected) {
+        auto const& result = response["result"];
+        BOOST_REQUIRE_EQUAL(result.size(), 1U);
+        BOOST_CHECK_EQUAL(result[0U]["blockHash"].asString(), selected.hash.hexPrefixed());
+        BOOST_CHECK_EQUAL(result[0U]["transactionHash"].asString(), selected.txHash.hexPrefixed());
+    };
+    Json::Value hash(Json::objectValue);
+    hash["blockHash"] = a.hash.hexPrefixed();
+    hash["requireCanonical"] = true;
+    check(get(hash), a);
+    BOOST_CHECK_EQUAL(captures, 1);
+    auto const removed = get(hash);
+    BOOST_CHECK(removed.isMember("result"));
+    BOOST_CHECK(removed["result"].isNull());
+
+    canonical = first;
+    Json::Value number(Json::objectValue);
+    number["blockNumber"] = toQuantity(tip + 1);
+    check(get(number), a);
+    check(get(number), b);
+    BOOST_CHECK_EQUAL(captures, 4);
+}
+
 // Both finalized and unfinalized transactions use the captured head's chain view.
 BOOST_AUTO_TEST_CASE(TransactionsUseTheCapturedHeadChain)
 {

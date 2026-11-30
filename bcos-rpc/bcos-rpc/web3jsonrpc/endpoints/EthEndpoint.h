@@ -25,6 +25,7 @@
 #include <bcos-rpc/jsonrpc/JsonRpcInterface.h>
 #include <bcos-rpc/web3jsonrpc/Web3FilterSystem.h>
 #include <json/json.h>
+#include <variant>
 
 namespace bcos::rpc
 {
@@ -142,8 +143,20 @@ private:
         std::shared_ptr<NodeService::MPTNodeReader> mptReader{};
         std::shared_ptr<NodeService::StateStorage> stateStorage{};
     };
-    task::Task<StateReadContext> stateReadContext(
-        protocol::BlockNumber blockNumber, std::optional<HeadReadView>* selected = nullptr);
+    enum class BlockReadPurpose
+    {
+        State,
+        Receipts
+    };
+    static constexpr auto c_receiptBlockFlags =
+        ledger::HEADER | ledger::TRANSACTIONS | ledger::RECEIPTS;
+    static constexpr int32_t blockReadFlags(BlockReadPurpose purpose)
+    {
+        return purpose == BlockReadPurpose::Receipts ? c_receiptBlockFlags : ledger::HEADER;
+    }
+    task::Task<StateReadContext> stateReadContext(protocol::BlockNumber blockNumber,
+        std::optional<HeadReadView>* selected = nullptr,
+        BlockReadPurpose purpose = BlockReadPurpose::State);
 
     struct SelectedStateBlock
     {
@@ -153,11 +166,14 @@ private:
     };
     /// When legacyLatest is supplied, let the caller handle a legacy selector that names
     /// the head. Preserve its captured OP view without loading a header or taking its readers.
-    /// Object selectors always load the state of the selected block.
-    task::Task<SelectedStateBlock> selectStateBlock(
-        Json::Value const& selector, std::optional<HeadReadView>* legacyLatest = nullptr);
+    /// Object selectors always load from the selected block.
+    task::Task<SelectedStateBlock> selectStateBlock(Json::Value const& selector,
+        std::optional<HeadReadView>* legacyLatest = nullptr,
+        BlockReadPurpose purpose = BlockReadPurpose::State);
     task::Task<SelectedStateBlock> selectStateBlockByHash(
-        crypto::HashType hash, bool requireCanonical);
+        crypto::HashType hash, bool requireCanonical, BlockReadPurpose purpose);
+    task::Task<SelectedStateBlock> selectEthReceiptsInSnapshot(
+        std::variant<protocol::BlockNumber, crypto::HashType> selector);
 
     /// The flat state plane behind `latest`: the OP head chain's view, else the node's
     /// committed-plane provider (NodeService::stateStorageProvider); null when neither is
