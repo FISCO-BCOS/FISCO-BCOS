@@ -20,6 +20,7 @@
  */
 
 #include <bcos-boostssl/websocket/WsConnector.h>
+#include <bcos-boostssl/websocket/WsSession.h>
 
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/test/unit_test.hpp>
@@ -109,6 +110,78 @@ BOOST_AUTO_TEST_CASE(test_connectToWsServerResolveFailure)
     }
     // the failed connect must erase the pending conns entry
     BOOST_CHECK(erased);
+}
+
+BOOST_AUTO_TEST_CASE(pendingWritesIncludePostedAndInFlightFrames)
+{
+    namespace asio = boost::asio;
+    namespace beast = boost::beast;
+    using asio::ip::tcp;
+
+    asio::io_context context(1);
+    tcp::acceptor acceptor(context, {asio::ip::address_v4::loopback(), 0});
+    beast::websocket::stream<beast::tcp_stream> peer(context);
+    peer.next_layer().connect(acceptor.local_endpoint());
+    auto stream =
+        std::make_shared<RawWsStream>(beast::websocket::stream<beast::tcp_stream>{context});
+    auto& server = stream->stream();
+    acceptor.accept(server.next_layer().socket());
+
+    auto session = std::make_shared<WsSession>(std::make_shared<IOServicePool>(1));
+    session->setWsStreamDelegate(std::make_shared<WsStreamDelegate>(std::move(stream)));
+    struct ClosePeer
+    {
+        tcp::socket& socket;
+        ~ClosePeer()
+        {
+            beast::error_code ignored;
+            socket.close(ignored);
+        }
+    } closePeer{peer.next_layer().socket()};
+
+    bool accepted = false;
+    bool handshaken = false;
+    server.async_accept([&](beast::error_code error) { accepted = !error; });
+    peer.async_handshake("localhost", "/", [&](beast::error_code error) { handshaken = !error; });
+    context.run_for(std::chrono::seconds(5));
+    BOOST_REQUIRE(accepted && handshaken);
+    context.restart();
+
+    session->setMaxWriteMsgSize(1024);
+    BOOST_CHECK(!session->hasPendingWrites());
+
+    const bytes payload{'r', 'e', 'p', 'l', 'y'};
+    WsMessage reply;
+    reply.setPayload(payload);
+    session->asyncSendMessage(reply);
+    BOOST_CHECK_EQUAL(session->writeQueueSize(), 0U);
+    BOOST_CHECK(session->hasPendingWrites());  // the executor has not run the queueing handler
+
+    BOOST_REQUIRE_EQUAL(context.poll_one(), 1U);
+    BOOST_CHECK_EQUAL(session->writeQueueSize(), 0U);
+    BOOST_CHECK(session->hasPendingWrites());  // the frame left the queue, but is still in flight
+
+    beast::flat_buffer received;
+    bool delivered = false;
+    peer.async_read(received, [&](beast::error_code error, std::size_t) { delivered = !error; });
+    context.run_for(std::chrono::seconds(5));
+    BOOST_REQUIRE(delivered);
+    BOOST_CHECK(!session->hasPendingWrites());
+
+    auto const buffer = beast::buffers_front(received.data());
+    WsMessage decoded;
+    BOOST_REQUIRE_GT(
+        decoded.decode(bytesConstRef(static_cast<const byte*>(buffer.data()), buffer.size())), 0);
+    BOOST_CHECK(decoded.payload().toBytes() == payload);
+
+    context.restart();
+    session->setDisconnectHandler([](Error::Ptr, WsSession::Ptr) {});
+    session->asyncSendMessage(reply);
+    BOOST_CHECK(session->hasPendingWrites());
+    peer.next_layer().socket().close();
+    session->drop(WsError::UserDisconnect);
+    BOOST_CHECK(!session->hasPendingWrites());
+    context.poll();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

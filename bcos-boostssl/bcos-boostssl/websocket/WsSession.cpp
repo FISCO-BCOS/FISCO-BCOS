@@ -143,8 +143,18 @@ std::size_t WsSession::writeQueueSize()
 
 bool WsSession::hasPendingWrites() const
 {
-    bcos::Guard lockGuard(x_writeQueue);
-    return m_writing.load() || !m_writeQueue.empty();
+    if (m_isDrop)
+    {
+        return false;
+    }
+    // A writer may be closing the stream while holding the queue lock.
+    std::unique_lock lock(x_writeQueue, std::try_to_lock);
+    if (!lock.owns_lock())
+    {
+        return !m_isDrop;
+    }
+    return !m_isDrop && (m_postedWrites.load(std::memory_order_relaxed) != 0 || m_writing ||
+                            !m_writeQueue.empty());
 }
 
 std::size_t WsSession::callbackQueueSize()
@@ -560,9 +570,21 @@ void WsSession::asyncSendMessage(const WsMessage& _msg, Options _options, RespCa
         addRespCallback(seq, callback);
     }
 
+    // Count the write before posting it. A caller draining the connection may run before the
+    // executor moves the frame into the queue, or after it starts the asynchronous write.
+    m_postedWrites.fetch_add(1, std::memory_order_relaxed);
+    try
     {
         boost::asio::post(m_wsStreamDelegate->tcpStream().get_executor(),
-            boost::beast::bind_front_handler(&WsSession::send, shared_from_this(), message));
+            [self = shared_from_this(), message = std::move(message)]() mutable {
+                self->send(std::move(message));
+                self->m_postedWrites.fetch_sub(1, std::memory_order_relaxed);
+            });
+    }
+    catch (...)
+    {
+        m_postedWrites.fetch_sub(1, std::memory_order_relaxed);
+        throw;
     }
 }
 
