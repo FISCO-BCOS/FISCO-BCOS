@@ -5,6 +5,7 @@
 #include "bcos-utilities/Common.h"
 #include "bcos-utilities/DataConvertUtility.h"
 #include <bcos-crypto/hash/Keccak256.h>
+#include <bcos-rpc/web3jsonrpc/utils/FeeHistory.h>
 #include <bcos-rpc/web3jsonrpc/utils/util.h>
 #include <cstdint>
 
@@ -15,7 +16,8 @@
 // degrade to an unchecked string, not fail the whole eth_getTransactionReceipt call.
 
 void bcos::rpc::combineReceiptResponse(Json::Value& result, protocol::TransactionReceipt& receipt,
-    const bcos::protocol::Transaction& tx, const crypto::HashType& blockHash)
+    const bcos::protocol::Transaction& tx, const crypto::HashType& blockHash,
+    std::optional<u256> const& ethBlockBaseFee)
 {
     if (!result.isObject())
     {
@@ -43,8 +45,21 @@ void bcos::rpc::combineReceiptResponse(Json::Value& result, protocol::Transactio
         result["to"] = "0x" + checksummedHexAddressFromHex(tx.to());
     }
     result["cumulativeGasUsed"] = toQuantity(cumulativeGasUsed);
-    result["effectiveGasPrice"] =
-        receipt.effectiveGasPrice().empty() ? "0x0" : std::string(receipt.effectiveGasPrice());
+    auto const storedGasPrice = receipt.effectiveGasPrice();
+    if (!storedGasPrice.empty())
+    {
+        result["effectiveGasPrice"] = std::string(storedGasPrice);
+    }
+    else if (ethBlockBaseFee && tx.type() == bcos::protocol::TransactionType::Web3Transaction)
+    {
+        // This is the execution gas charge per unit. Blob gas has its own price and charge.
+        result["effectiveGasPrice"] =
+            toQuantity(u256{*ethBlockBaseFee + effectivePriorityFee(tx, *ethBlockBaseFee)});
+    }
+    else
+    {
+        result["effectiveGasPrice"] = "0x0";
+    }
     result["gasUsed"] = toQuantity(receipt.gasUsed());
     if (receipt.contractAddress().empty())
     {

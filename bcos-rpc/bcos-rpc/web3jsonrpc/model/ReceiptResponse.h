@@ -23,9 +23,11 @@
 #include "bcos-framework/protocol/Transaction.h"
 #include "bcos-framework/protocol/TransactionReceipt.h"
 #include <json/value.h>
+#include <optional>
 
 namespace bcos::rpc
 {
 void combineReceiptResponse(Json::Value& result, protocol::TransactionReceipt& receipt,
-    const bcos::protocol::Transaction& tx, const crypto::HashType& blockHash);
+    const bcos::protocol::Transaction& tx, const crypto::HashType& blockHash,
+    std::optional<u256> const& ethBlockBaseFee = std::nullopt);
 }  // namespace bcos::rpc
