@@ -331,7 +331,7 @@ public:
             // m_seq + 1. The hook runs inside the creator's VM before that increment,
             // hence the +1 here: replay-stable under the DMC per-hop frame replay, unlike
             // evmone's nonce-derived compute_create_address.
-            return unhexAddress(bcos::newEVMAddress(
+            return bcos::unhexAddress(bcos::newEVMAddress(
                 m_hashImpl.get(), m_blockHeader.get().number(), m_contextID, m_seq + 1));
         }
         auto legacyAddr =
@@ -348,18 +348,9 @@ public:
         // hasher over 0xff || sender || salt || chainHasher(initcode), last 20 bytes —
         // bcos::newCreate2EVMAddress's formula. Upstream's compute_create2_address hashes
         // with keccak256, which forks SM-crypto chains.
-        return unhexAddress(bcos::newCreate2EVMAddress(m_hashImpl.get(),
+        return bcos::unhexAddress(bcos::newCreate2EVMAddress(m_hashImpl.get(),
             bcos::toHex(bytesConstRef(sender.bytes, sizeof(sender.bytes))), initCode,
             fromEvmC(salt)));
-    }
-
-    /// The shared helpers spell addresses as hex strings; the VM hooks need bytes.
-    static evmc_address unhexAddress(std::string const& hexAddress)
-    {
-        evmc_address out{};
-        auto bytes = bcos::fromHex(hexAddress);
-        std::copy_n(bytes.begin(), sizeof(out.bytes), out.bytes);
-        return out;
     }
 
     // Same fault translation as the data callbacks: derivation and the legacy
@@ -967,7 +958,7 @@ private:
             // precompiled的地址，是不是写到code_address里更合理？考虑delegate call
             // Is it more reasonable to write the address of precompiled in the code_address?
             // Consider Delegate Call
-            message.recipient = unhexAddress(codeParameters[1]);
+            message.recipient = bcos::unhexAddress(codeParameters[1]);
             codeParameters.erase(codeParameters.begin(), codeParameters.begin() + 2);
 
             codec::abi::ContractABICodec codec(m_hashImpl);

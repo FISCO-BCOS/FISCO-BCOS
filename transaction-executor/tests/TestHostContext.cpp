@@ -7,6 +7,7 @@
 #include "bcos-crypto/interfaces/crypto/CryptoSuite.h"
 #include "bcos-crypto/interfaces/crypto/Hash.h"
 #include "bcos-executor/src/Common.h"
+#include "bcos-executor/src/precompiled/common/Utilities.h"
 #include "bcos-framework/ledger/AccountTableName.h"
 #include "bcos-framework/ledger/EVMAccount.h"
 #include "bcos-framework/ledger/Features.h"
@@ -1463,6 +1464,30 @@ BOOST_AUTO_TEST_CASE(createTableOnBinaryNodeV1Lane)
             storage, StateKeyView{bcos::ledger::SYS_TABLES, "/apps/" + linkAddress}));
         co_return;
     }());
+}
+
+BOOST_AUTO_TEST_CASE(dynamicPrecompiledRequiresFullWidthAddress)
+{
+    auto callStub = [&](bcos::Address stubAddress, std::string_view target) {
+        auto code = bcos::precompiled::getDynamicPrecompiledCodeString(target, "table");
+        bcos::ledger::account::EVMAccount account(
+            storage, stubAddress, bcos::ledger::account::nodeAddressTableMode());
+        syncWait(account.create());
+        syncWait(account.setCode(bcos::asBytes(code), "", hashImpl->hash(code)));
+        return syncWait(call(stubAddress, "probe()", {}, false));
+    };
+
+    std::string const identity = "0000000000000000000000000000000000000004";
+    auto valid = callStub(bcos::Address(0xa001), "0X" + identity);
+    BOOST_REQUIRE_EQUAL(valid.status_code, EVMC_SUCCESS);
+    bcos::codec::abi::ContractABICodec abi(*hashImpl);
+    auto const input = abi.abiIn("probe()");
+    auto const expected = abi.abiIn("", std::vector<std::string>{"table"}, bcos::ref(input));
+    BOOST_CHECK_EQUAL_COLLECTIONS(
+        valid.output_data, valid.output_data + valid.output_size, expected.begin(), expected.end());
+
+    auto invalid = callStub(bcos::Address(0xa002), identity + "00");
+    BOOST_CHECK_EQUAL(invalid.status_code, EVMC_REVERT);
 }
 
 // The CREATE2 opcode hook must derive with the CHAIN hasher (0xff||sender||salt||
