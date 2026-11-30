@@ -1740,6 +1740,47 @@ BOOST_AUTO_TEST_CASE(negativeGasCallFailsClosedInsteadOfTerminating)
     BOOST_CHECK_EQUAL(result.gas_left, 0);
 }
 
+BOOST_AUTO_TEST_CASE(v30UnsupportedDelegateCallsPreserveFailureResult)
+{
+    auto storage = std::make_shared<LRUStateStorage>(backend, false);
+    auto ledgerCache = std::make_shared<LedgerCache>(ledger);
+    BlockContext blockContext(storage, ledgerCache, hashImpl, 1, h256(1), 0,
+        static_cast<uint32_t>(BlockVersion::V3_0_VERSION), false, backend);
+    auto executive = std::make_shared<TransactionExecutive>(blockContext, eoa, 1, 1);
+    auto params = std::make_unique<CallParameters>(CallParameters::MESSAGE);
+    params->senderAddress = params->receiveAddress = params->codeAddress = eoa;
+    HostContext host(std::move(params), std::move(executive), "/apps/" + eoa);
+
+    for (auto kind : {EVMC_DELEGATECALL, EVMC_CALLCODE})
+    {
+        // V3.0 supplies zero. A nonzero input checks the ABI 19 failure contract directly.
+        for (auto stateGas : {0, 37})
+        {
+            BOOST_TEST_CONTEXT("kind=" << kind << ", state_gas=" << stateGas)
+            {
+                evmc_message message{};
+                message.kind = kind;
+                message.depth = 1;
+                message.gas = 1000;
+                message.state_gas = stateGas;
+                message.sender = message.recipient = unhexAddress(eoa);
+                message.code_address.bytes[19] = 0xaa;
+                auto result =
+                    getHostInterface()->call(reinterpret_cast<evmc_host_context*>(&host), &message);
+                BOOST_CHECK_EQUAL(result.status_code, EVMC_INVALID_INSTRUCTION);
+                BOOST_CHECK_EQUAL(result.gas_left, 0);
+                BOOST_CHECK_EQUAL(result.gas_refund, 0);
+                BOOST_CHECK_EQUAL(result.state_gas.left, stateGas);
+                BOOST_CHECK_EQUAL(result.state_gas.spilled, 0);
+                BOOST_REQUIRE_EQUAL(result.output_size, 130u * 1024 * 1024);
+                BOOST_REQUIRE(result.output_data != nullptr);
+                BOOST_CHECK_EQUAL(result.output_data[0], 0);
+                BOOST_CHECK(result.release == nullptr);
+            }
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(performance)
 {
     size_t count = 100;

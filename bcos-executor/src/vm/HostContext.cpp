@@ -280,12 +280,12 @@ evmc_result HostContext::externalRequest(const evmc_message* _msg)
             break;
         }
 
-        // old logic
-        evmc_result result;
+        evmc_result result{};
         result.status_code = evmc_status_code(EVMC_INVALID_INSTRUCTION);
         result.release = nullptr;  // no output to release
         result.gas_left = 0;
         result.gas_refund = 0;
+        result.state_gas.left = _msg->state_gas;  // ABI 19 returns unused state gas on failure.
 
         // Bugfix:
         // To compat with lower version,
