@@ -142,6 +142,11 @@ void AirNodeInitializer::init(std::string const& _configFilePath, std::string co
     // keys on the executor version below instead.
     nodeService->setEthereumELMode(
         nodeConfig->executorVersion() == bcos::ledger::ETHEREUM_EXECUTOR_VERSION);
+    if (nodeConfig->ethereumELModeEnabled() && nodeConfig->ethereumReorgWindow() > 0)
+    {
+        nodeService->setEthLogReorgPolicy(
+            nodeConfig->ethereumReorgWindow(), m_nodeInitializer->stateStorageProvider(true));
+    }
 
     // The chain's executor_version, resolved from the ledger at boot: the RPC blob admission
     // gate keys on it (RpcChainPolicy admits blob transactions only on executor_version == 2).
