@@ -2788,6 +2788,11 @@ void NodeConfig::loadLedgerConfig(boost::property_tree::ptree const& _genesisCon
             InvalidConfig() << errinfo_comment("Please set consensus.leader_period to positive!"));
     }
     m_ledgerConfig->setLeaderSwitchPeriod(consensusLeaderPeriod);
+    // An older genesis must reproduce block 0 even on a new node joining the chain.
+    auto const usesConfiguredLeaderPeriod =
+        !isEthereumLaneGenesis(_genesisConfig) &&
+        m_genesisConfig.m_compatibilityVersion >= protocol::BlockVersion::V3_18_0_VERSION;
+    m_genesisConfig.m_leaderSwitchPeriod = usesConfiguredLeaderPeriod ? consensusLeaderPeriod : 1;
     NodeConfig_LOG(INFO)
         << LOG_DESC("loadLedgerConfig") << LOG_KV("consensus_type", m_genesisConfig.m_consensusType)
         << LOG_KV("block_tx_count_limit", m_ledgerConfig->blockTxCountLimit())
