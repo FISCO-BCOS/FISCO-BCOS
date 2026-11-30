@@ -2975,8 +2975,11 @@ task::Task<void> EthEndpoint::feeHistory(const Json::Value& request, Json::Value
     // ledgerConfig->blobSchedule() / evmcRevision()), so the two endpoints cannot disagree about
     // the blob base fee of the same block.
     auto const ledgerConfig = co_await ledger::getLedgerConfig(ledger);
+    auto const requestedPercentiles = percentileJson.isArray() ?
+                                          std::optional{std::span<double const>(percentiles)} :
+                                          std::nullopt;
     Json::Value result = co_await buildOpFeeHistory(blockSource, newest, head, *blockCount,
-        percentiles, isOpStackLane(executorVersion), m_nodeService->blobForkTimes(),
+        requestedPercentiles, isOpStackLane(executorVersion), m_nodeService->blobForkTimes(),
         ledgerConfig->blobSchedule(), ledgerConfig->evmcRevision());
     buildJsonContent(result, response);
 }
