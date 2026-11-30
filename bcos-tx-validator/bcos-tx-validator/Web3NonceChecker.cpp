@@ -19,6 +19,7 @@
  */
 
 #include "Web3NonceChecker.h"
+#include "bcos-framework/ledger/LedgerTypeDef.h"
 #include "bcos-framework/txpool/TxPoolTypeDef.h"
 #include "bcos-task/Wait.h"
 #include <bcos-framework/storage2/Storage.h>
@@ -59,9 +60,8 @@ task::Task<bcos::protocol::TransactionStatus> Web3NonceChecker::checkWeb3Nonce(
         co_return TransactionStatus::NonceCheckFail;
     }
 
-    // The committed window: the account's nonce through the FIB-59 cache, then the one rule the
-    // admission layer's Web3NonceWindow applies to the same read. An account with no on-chain
-    // state is not judged -- see committedNonce().
+    // Apply the same window as the admission layer's Web3NonceWindow check. An account without
+    // on-chain nonce state is not judged.
     auto const committed = co_await committedNonce(sender);
     if (committed.has_value() && !withinCommittedWindow(u256(nonce), *committed))
     {
@@ -120,6 +120,18 @@ task::Task<bool> Web3NonceChecker::insertMemoryNonce(std::string sender, std::st
 
 task::Task<std::optional<u256>> Web3NonceChecker::committedNonce(std::string_view sender)
 {
+    if (m_committedNonceSource == CommittedNonceSource::Ledger)
+    {
+        auto const senderHex = toHex(sender);
+        auto const nonce =
+            co_await m_ledger->getStorageAt(senderHex, ledger::ACCOUNT_TABLE_FIELDS::NONCE, 0);
+        if (!nonce)
+        {
+            co_return std::nullopt;
+        }
+        co_return u256(nonce->get());
+    }
+
     auto const senderView = std::string(sender);
     if (auto const cached = co_await bcos::storage2::readOne(m_ledgerStateNonces, senderView))
     {

@@ -91,11 +91,19 @@ class Web3NonceChecker
 {
 public:
     using Ptr = std::shared_ptr<Web3NonceChecker>;
-    explicit Web3NonceChecker(bcos::ledger::LedgerInterface::Ptr ledger)
+    enum class CommittedNonceSource
+    {
+        Cache,
+        Ledger
+    };
+
+    explicit Web3NonceChecker(bcos::ledger::LedgerInterface::Ptr ledger,
+        CommittedNonceSource committedNonceSource = CommittedNonceSource::Cache)
       : m_ledgerStateNonces(DefaultBucketSize),
         m_memoryNonces(DefaultBucketSize),
         m_maxNonces(DefaultBucketSize),
-        m_ledger(std::move(ledger))
+        m_ledger(std::move(ledger)),
+        m_committedNonceSource(committedNonceSource)
     {}
     virtual ~Web3NonceChecker() = default;
     Web3NonceChecker(const Web3NonceChecker&) = delete;
@@ -210,8 +218,8 @@ public:
 
     virtual task::Task<std::optional<u256>> getPendingNonce(std::string_view sender);
 
-    /// The account's nonce as of the last COMMITTED block: cache hit returns immediately, a miss
-    /// reads the ledger and back-fills the cache monotonically.
+    /// The account's nonce as of the last committed block. The PBFT pool maintains a monotonic
+    /// cache as blocks commit. A ledger reader follows the current nonce even after a rollback.
     ///
     /// @param sender RAW 20 bytes, as Transaction::sender() returns them -- not hex. Used
     /// verbatim as the m_ledgerStateNonces key and hex-encoded once for the ledger read, which
@@ -224,9 +232,8 @@ public:
     /// nonce this pool would accept" -- using that as a lower bound would reject every legitimate
     /// queued transaction. This deliberately consults neither m_maxNonces nor m_memoryNonces.
     ///
-    /// Split out of checkWeb3Nonce so the admission layer can apply the window itself while
-    /// keeping the m_ledgerStateNonces cache: reading through to storage on every transaction
-    /// would undo FIB-59.
+    /// Split out of checkWeb3Nonce so the admission layer can independently apply the same window
+    /// rule.
     virtual task::Task<std::optional<u256>> committedNonce(std::string_view sender);
 
     /// The committed-nonce window, stated once: a Web3 transaction may queue when its nonce is at
@@ -286,5 +293,6 @@ private:
         storage2::memory_storage::LRU | storage2::memory_storage::CONCURRENT>
         m_maxNonces;
     bcos::ledger::LedgerInterface::Ptr m_ledger;
+    CommittedNonceSource m_committedNonceSource;
 };
 }  // namespace bcos::txvalidator
