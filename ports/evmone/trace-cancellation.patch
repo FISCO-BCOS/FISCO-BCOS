@@ -48,7 +48,7 @@ index 4de464e..a14c099 100644
          state_gas = {{.left = message.state_gas}};
          memory.clear();
 diff --git a/lib/evmone/instructions_calls.cpp b/lib/evmone/instructions_calls.cpp
-index 858eca9..96c2338 100644
+index 858eca9..26cdcb2 100644
 --- a/lib/evmone/instructions_calls.cpp
 +++ b/lib/evmone/instructions_calls.cpp
 @@ -6,6 +6,7 @@
@@ -134,7 +134,7 @@ index 858eca9..96c2338 100644
 +
 +    const auto sender_nonce = state.host.get_nonce(sender);  // Pre-bump sender nonce.
 +    if (sender_nonce == MAX_NONCE)
-+        return {EVMC_SUCCESS, gas_left};  // "Light" failure.
++        return light_failure("nonce uint64 overflow");
 +
 +    // A FISCO balance query can advance the sequence used by the host's CREATE address hook.
      msg.recipient = (Op == OP_CREATE) ?
