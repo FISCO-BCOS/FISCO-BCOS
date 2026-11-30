@@ -56,6 +56,38 @@ namespace bcos::test
 {
 namespace
 {
+using LogSnapshotKey = executor_v1::StateKey;
+using LogSnapshotValue = executor_v1::StateValue;
+using LogSnapshotRows = storage2::memory_storage::MemoryStorage<LogSnapshotKey, LogSnapshotValue,
+    storage2::memory_storage::ORDERED>;
+
+struct ObservedLogSnapshot : LogSnapshotRows
+{
+    std::function<void(std::string_view)> onRead;
+
+    task::Task<std::optional<LogSnapshotValue>> readOne(LogSnapshotKey key)
+    {
+        auto row = co_await LogSnapshotRows::readOne(key);
+        if (onRead)
+        {
+            onRead(executor_v1::StateKeyView{key}.m_table);
+        }
+        co_return row;
+    }
+
+    auto readSome(std::ranges::input_range auto keys)
+        -> task::Task<std::vector<std::optional<LogSnapshotValue>>>
+    {
+        auto rows = co_await LogSnapshotRows::readSome(std::move(keys));
+        if (onRead)
+        {
+            // The log-block flags batch-read only receipts. Header and tx hashes use readOne.
+            onRead(ledger::SYS_HASH_2_RECEIPT);
+        }
+        co_return rows;
+    }
+};
+
 protocol::Block::Ptr copyBlock(protocol::BlockFactory& factory, protocol::Block const& block)
 {
     bytes encoded;
@@ -966,6 +998,69 @@ BOOST_AUTO_TEST_CASE(EthLedgerSnapshotLogPollRemovesObservedSibling)
     BOOST_CHECK(call("eth_getFilterChanges", params({logId}))["result"].empty());
 }
 
+BOOST_AUTO_TEST_CASE(EthLogsByHashKeepsOneSnapshotAcrossBlockRows)
+{
+    nodeService->setOpCanonicalReader(nullptr);
+    nodeService->setExecutorVersion(ledger::ETHEREUM_EXECUTOR_VERSION);
+    std::shared_ptr<rpc::NodeService::StateStorage> canonical;
+    nodeService->setEthLogReorgPolicy(8, [&] { return canonical; });
+
+    auto makeSnapshot = [&](WindowBlock const& tipBlock,
+                            std::function<void(std::string_view)> onRead) {
+        ObservedLogSnapshot storage;
+        auto rows = ledger::buildPrewriteBlockRows(
+            tipBlock.block, nullptr, *m_blockFactory, tipBlock.hash, /*writeNonces=*/false);
+        for (auto& [key, entry] : rows.rows)
+        {
+            task::syncWait(storage2::writeOne(storage, std::move(key), std::move(entry)));
+        }
+        bytes encodedReceipt;
+        tipBlock.receipt->encode(encodedReceipt);
+        LogSnapshotValue entry;
+        entry.set(std::move(encodedReceipt));
+        task::syncWait(storage2::writeOne(storage,
+            LogSnapshotKey{
+                ledger::SYS_HASH_2_RECEIPT, bcos::concepts::bytebuffer::toView(tipBlock.txHash)},
+            std::move(entry)));
+        storage.onRead = std::move(onRead);
+        return storage2::makeOwningAnyStorage<LogSnapshotKey, LogSnapshotValue>(std::move(storage));
+    };
+    auto const replacement = makeSnapshot(a, {});
+    Json::Value oldFilter(Json::objectValue);
+    oldFilter["blockHash"] = hashB.hexPrefixed();
+    Json::Value newFilter(Json::objectValue);
+    newFilter["blockHash"] = hashA.hexPrefixed();
+
+    canonical = makeSnapshot(b, {});
+    auto const before = call("eth_getLogs", params({oldFilter}))["result"];
+    BOOST_REQUIRE_EQUAL(before.size(), 1U);
+    BOOST_CHECK_EQUAL(before[0U]["transactionHash"].asString(), b.txHash.hexPrefixed());
+
+    for (auto table : {ledger::SYS_HASH_2_NUMBER, ledger::SYS_NUMBER_2_BLOCK_HEADER,
+             ledger::SYS_NUMBER_2_TXS, ledger::SYS_HASH_2_RECEIPT})
+    {
+        bool switched = false;
+        canonical = makeSnapshot(b, [&](std::string_view actual) {
+            if (!switched && actual == table)
+            {
+                switched = true;
+                canonical = replacement;
+            }
+        });
+        BOOST_TEST_CONTEXT("replace the canonical block after reading " << table)
+        {
+            auto const observed = call("eth_getLogs", params({oldFilter}));
+            BOOST_CHECK(switched);
+            BOOST_CHECK(observed["result"] == before);
+            auto const old = call("eth_getLogs", params({oldFilter}));
+            BOOST_CHECK_EQUAL(old["error"]["code"].asInt(), Web3DefaultError);
+            auto const current = call("eth_getLogs", params({newFilter}))["result"];
+            BOOST_REQUIRE_EQUAL(current.size(), 1U);
+            BOOST_CHECK_EQUAL(current[0U]["transactionHash"].asString(), a.txHash.hexPrefixed());
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(FailedLogPollKeepsItsCursor)
 {
     Json::Value filter(Json::objectValue);
@@ -999,6 +1094,41 @@ BOOST_AUTO_TEST_CASE(BlockHashFilterLogsStillReadTheNamedSibling)
     BOOST_CHECK_EQUAL(logs[0U]["blockHash"].asString(), hashB.hexPrefixed());
     BOOST_CHECK_EQUAL(logs[0U]["transactionHash"].asString(), txB.hexPrefixed());
     BOOST_CHECK(!logs[0U]["removed"].asBool());
+}
+
+BOOST_AUTO_TEST_CASE(FinalizedLogsByHashResolveInOneView)
+{
+    finalize(b);
+    Json::Value filter(Json::objectValue);
+    filter["blockHash"] = hashB.hexPrefixed();
+    auto const before = reader->headViewCaptures;
+    auto const logs = call("eth_getLogs", params({filter}))["result"];
+    BOOST_CHECK_EQUAL(reader->headViewCaptures, before + 1);
+    BOOST_REQUIRE_EQUAL(logs.size(), 1U);
+    BOOST_CHECK_EQUAL(logs[0U]["blockHash"].asString(), hashB.hexPrefixed());
+    BOOST_CHECK_EQUAL(logs[0U]["blockNumber"].asString(), toQuantity(tip + 1));
+    BOOST_CHECK_EQUAL(logs[0U]["transactionHash"].asString(), txB.hexPrefixed());
+    BOOST_CHECK_EQUAL(logs[0U]["transactionIndex"].asString(), "0x0");
+    BOOST_CHECK_EQUAL(logs[0U]["logIndex"].asString(), "0x0");
+    BOOST_CHECK(!logs[0U]["removed"].asBool());
+
+    auto const id = call("eth_newFilter", params({filter}))["result"].asString();
+    BOOST_REQUIRE(!id.empty());
+    auto const beforePoll = reader->headViewCaptures;
+    auto const polled = call("eth_getFilterLogs", params({id}))["result"];
+    BOOST_CHECK_EQUAL(reader->headViewCaptures, beforePoll + 1);
+    BOOST_CHECK(polled == logs);
+
+    auto noMatch = filter;
+    noMatch["topics"].append(h256(99U).hexPrefixed());
+    auto const empty = call("eth_getLogs", params({noMatch}))["result"];
+    BOOST_REQUIRE(empty.isArray());
+    BOOST_CHECK(empty.empty());
+
+    b.block->clearReceipts();
+    auto const unreadable = call("eth_getLogs", params({filter}));
+    BOOST_CHECK(!unreadable.isMember("result"));
+    BOOST_CHECK_EQUAL(unreadable["error"]["code"].asInt(), -32603);
 }
 
 BOOST_AUTO_TEST_CASE(ConcurrentLogPollReturnsThePageOnce)
