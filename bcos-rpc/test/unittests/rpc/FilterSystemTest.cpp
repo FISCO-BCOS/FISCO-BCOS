@@ -1,9 +1,13 @@
 #include "bcos-rpc/jsonrpc/JsonRpcInterface.h"
 #include "unittests/common/RPCFixture.h"
+#include <bcos-framework/testutils/faker/FakeTransaction.h>
+#include <bcos-mempool/MemPoolImpl.h>
 #include <bcos-rpc/filter/FilterSystem.h>
 
 #include <bcos-utilities/Common.h>
 #include <boost/test/unit_test.hpp>
+#include <barrier>
+#include <future>
 using namespace bcos;
 using namespace bcos::rpc;
 using namespace bcos::rpc::filter;
@@ -52,6 +56,31 @@ public:
         BOOST_CHECK(resp.isMember("jsonrpc"));
         BOOST_CHECK(resp["jsonrpc"].asString() == "2.0");
     };
+
+    Json::Value web3Call(std::string_view method, Json::Value params = Json::arrayValue)
+    {
+        Json::Value request(Json::objectValue);
+        request["jsonrpc"] = "2.0";
+        request["id"] = 1;
+        request["method"] = std::string(method);
+        request["params"] = std::move(params);
+        return onRPCRequestWrapper(request.toStyledString());
+    }
+
+    Json::Value pollPending(Json::Value const& filterId)
+    {
+        Json::Value params(Json::arrayValue);
+        params.append(filterId);
+        return web3Call("eth_getFilterChanges", std::move(params));
+    }
+
+    protocol::Transaction::Ptr signedPendingTx(
+        crypto::KeyPairInterface::UniquePtr const& key, size_t nonce)
+    {
+        auto tx = fakeWeb3Tx(cryptoSuite, std::to_string(nonce), key, "", 50'000, 20200);
+        tx->verify(*cryptoSuite->hashImpl(), *cryptoSuite->signatureImpl());
+        return tx;
+    }
 
     Rpc::Ptr rpc;
     Web3JsonRpcImpl::Ptr web3JsonRpc;
@@ -119,6 +148,116 @@ BOOST_AUTO_TEST_CASE(test_new_pending_tx_filter)
             BOOST_CHECK_EQUAL(transaction_hash.hexPrefixed(), changes[j++].asString());
         }
     }
+}
+
+BOOST_AUTO_TEST_CASE(ethereumPendingFiltersConsumeIndependentAdmissionCursors)
+{
+    txpool::MemPoolImpl pool;
+    nodeService->setMemPool(pool);
+    for (auto const version : {ledger::ETHEREUM_EXECUTOR_VERSION, ledger::OPSTACK_EXECUTOR_VERSION})
+    {
+        nodeService->setExecutorVersion(version);
+        auto const first = u256(task::syncWait(filterSystem->newPendingTxFilter()));
+        auto const a = fakeTransaction(cryptoSuite);
+        BOOST_REQUIRE(pool.tryAdd(a) == protocol::TransactionStatus::None);
+        auto const second = u256(task::syncWait(filterSystem->newPendingTxFilter()));
+        auto const b = fakeTransaction(cryptoSuite);
+        BOOST_REQUIRE(pool.tryAdd(b) == protocol::TransactionStatus::None);
+        BOOST_CHECK(pool.tryAdd(b) == protocol::TransactionStatus::AlreadyInTxPool);
+
+        auto const later = task::syncWait(filterSystem->getFilterChanges(second));
+        BOOST_REQUIRE_EQUAL(later.size(), 1U);
+        BOOST_CHECK_EQUAL(later[0U].asString(), b->hash().hexPrefixed());
+        auto const earlier = task::syncWait(filterSystem->getFilterChanges(first));
+        BOOST_REQUIRE_EQUAL(earlier.size(), 2U);
+        BOOST_CHECK_EQUAL(earlier[0U].asString(), a->hash().hexPrefixed());
+        BOOST_CHECK_EQUAL(earlier[1U].asString(), b->hash().hexPrefixed());
+
+        m_ledger->addNewBlock(nullptr, m_ledger->blockNumber() + 1, 3);
+        BOOST_CHECK(task::syncWait(filterSystem->getFilterChanges(first)).empty());
+        BOOST_CHECK(task::syncWait(filterSystem->getFilterChanges(second)).empty());
+        BOOST_CHECK(task::syncWait(filterSystem->uninstallFilter(first)));
+        BOOST_CHECK_THROW(task::syncWait(filterSystem->getFilterChanges(first)), JsonRpcException);
+        BOOST_CHECK(task::syncWait(filterSystem->uninstallFilter(second)));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(ethereumPendingFilterWithoutPoolDoesNotReadBlocks)
+{
+    nodeService->setExecutorVersion(ledger::ETHEREUM_EXECUTOR_VERSION);
+    auto const id = u256(task::syncWait(filterSystem->newPendingTxFilter()));
+    m_ledger->addNewBlock(nullptr, m_ledger->blockNumber() + 1, 3);
+    BOOST_CHECK(task::syncWait(filterSystem->getFilterChanges(id)).empty());
+}
+
+BOOST_AUTO_TEST_CASE(concurrentWeb3PendingPollsReturnOneOrderedPage)
+{
+    txpool::MemPoolImpl pool;
+    nodeService->setMemPool(pool);
+    nodeService->setExecutorVersion(ledger::ETHEREUM_EXECUTOR_VERSION);
+    auto const filterId = web3Call("eth_newPendingTransactionFilter")["result"];
+    BOOST_REQUIRE(filterId.isString());
+
+    Json::Value expected(Json::arrayValue);
+    auto const key = cryptoSuite->signatureImpl()->generateKeyPair();
+    for (size_t nonce = 0; nonce < 3; ++nonce)
+    {
+        auto tx = signedPendingTx(key, nonce);
+        expected.append(tx->hash().hexPrefixed());
+        BOOST_REQUIRE(pool.tryAdd(std::move(tx)) == protocol::TransactionStatus::None);
+    }
+
+    // Start both reads together against a fixed page; either request may claim it.
+    std::barrier start(2);
+    auto poll = [&] {
+        start.arrive_and_wait();
+        return pollPending(filterId);
+    };
+    auto peer = std::async(std::launch::async, poll);
+    auto const firstChanges = poll()["result"];
+    auto const secondChanges = peer.get()["result"];
+    BOOST_REQUIRE(firstChanges.isArray());
+    BOOST_REQUIRE(secondChanges.isArray());
+    BOOST_CHECK((firstChanges == expected && secondChanges.empty()) ||
+                (secondChanges == expected && firstChanges.empty()));
+    auto const remaining = pollPending(filterId)["result"];
+    BOOST_CHECK(remaining.isArray() && remaining.empty());
+}
+
+BOOST_AUTO_TEST_CASE(web3PendingFilterCanRecoverFromExpiredAdmissionHistory)
+{
+    txpool::MemPoolImpl pool;
+    nodeService->setMemPool(pool);
+    nodeService->setExecutorVersion(ledger::OPSTACK_EXECUTOR_VERSION);
+    auto const stale = web3Call("eth_newPendingTransactionFilter")["result"];
+    BOOST_REQUIRE(stale.isString());
+
+    auto const key = cryptoSuite->signatureImpl()->generateKeyPair();
+    auto constexpr capacity = txpool::MemPoolImpl::PENDING_ADMISSION_HISTORY_CAPACITY;
+    for (size_t nonce = 0; nonce <= capacity; ++nonce)
+    {
+        BOOST_REQUIRE(
+            pool.tryAdd(signedPendingTx(key, nonce)) == protocol::TransactionStatus::None);
+    }
+
+    auto const expired = pollPending(stale)["error"];
+    BOOST_REQUIRE(expired.isObject());
+    BOOST_CHECK_EQUAL(expired["code"].asInt(), -32000);
+    BOOST_CHECK_EQUAL(expired["message"].asString(), "pending transaction filter history expired");
+    Json::Value params(Json::arrayValue);
+    params.append(stale);
+    BOOST_CHECK(web3Call("eth_uninstallFilter", std::move(params))["result"].asBool());
+
+    auto const fresh = web3Call("eth_newPendingTransactionFilter")["result"];
+    BOOST_REQUIRE(fresh.isString());
+    auto const initial = pollPending(fresh)["result"];
+    BOOST_CHECK(initial.isArray() && initial.empty());
+    auto next = signedPendingTx(key, capacity + 1);
+    auto const hash = next->hash();
+    BOOST_REQUIRE(pool.tryAdd(std::move(next)) == protocol::TransactionStatus::None);
+    auto const changes = pollPending(fresh)["result"];
+    BOOST_REQUIRE_EQUAL(changes.size(), 1U);
+    BOOST_CHECK_EQUAL(changes[0U].asString(), hash.hexPrefixed());
 }
 
 BOOST_AUTO_TEST_CASE(test_new_log_filter)
