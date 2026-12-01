@@ -2230,20 +2230,22 @@ task::Task<Json::Value> EthEndpoint::receiptJson(crypto::HashType const& hash)
         BOOST_THROW_EXCEPTION(
             JsonRpcException(InvalidParams, "Invalid transaction hash: " + hash.hexPrefixed()));
     }
-    auto const& receipt = found->receipt;
+    auto receipt = found->receipt;
+    auto const ledger = m_nodeService->ledger();
+    auto const isEthereum = m_nodeService->executorVersion() == ledger::ETHEREUM_EXECUTOR_VERSION;
     // The stored rows are not repaired and their position field is not authoritative (it is
     // producer-dependent: BaselineScheduler writes real indices, the serial driver and a resync
     // write 0). Deriving from the block gives every node one answer for the same historical
     // block without rewriting a single stored row.
     //
     // RECEIPTS is what makes this the one endpoint that needs the whole receipt list: logIndex is
-    // the count of logs in every preceding receipt, so its predecessors cannot be skipped. HEADER
-    // is not needed because the lookup already resolved the block hash.
+    // the count of logs in every preceding receipt, so its predecessors cannot be skipped.
+    // An Ethereum receipt without a stored price also needs the block's base fee from HEADER.
     auto block = found->block;
     if (!block && !m_nodeService->opCanonicalReader())
     {
-        block =
-            co_await ledger::getBlockData(*m_nodeService->ledger(), receipt->blockNumber(), flags);
+        block = co_await ledger::getBlockData(
+            *ledger, receipt->blockNumber(), isEthereum ? flags | ledger::HEADER : flags);
     }
     if (!block) [[unlikely]]
     {
@@ -2264,9 +2266,25 @@ task::Task<Json::Value> EthEndpoint::receiptJson(crypto::HashType const& hash)
         BOOST_THROW_EXCEPTION(JsonRpcException(InternalError,
             "Transaction " + hash.hexPrefixed() + " is not in the block its receipt names"));
     }
+    std::optional<u256> ethBlockBaseFee;
+    if (isEthereum)
+    {
+        auto const header = block->blockHeader();
+        if (!header || protocol::canonicalBlockHash(*header) != found->blockHash ||
+            co_await ledger::getBlockHash(*ledger, receipt->blockNumber()) != found->blockHash)
+        {
+            BOOST_THROW_EXCEPTION(JsonRpcException(
+                InternalError, "Missing matching block header for a stored Ethereum receipt"));
+        }
+        ethBlockBaseFee = protocol::blockBaseFee(*header);
+        // A transaction can appear in the replacement block at the same height. Use the
+        // receipt from the block whose header supplied the base fee.
+        receipt = block->receipts()[position->transactionIndex].toShared();
+    }
     protocol::applyReceiptBlockPosition(*receipt, *position);
     Json::Value result = Json::objectValue;
-    combineReceiptResponse(result, *receipt, *found->transaction, found->blockHash);
+    combineReceiptResponse(result, *receipt, *found->transaction, found->blockHash,
+        m_nodeService->executorVersion() == ledger::ETHEREUM_EXECUTOR_VERSION, ethBlockBaseFee);
     co_return result;
 }
 
@@ -2784,7 +2802,8 @@ task::Task<void> EthEndpoint::getBlockReceipts(const Json::Value& request, Json:
     // params: block(QTY|TAG|DATA 32B hash); result: [RECEIPT] in block order, each exactly what
     // eth_getTransactionReceipt answers for that tx; null for an unknown block.
     auto const ledger = m_nodeService->ledger();
-    co_await requireEthereumLane(*ledger, "eth_getBlockReceipts");
+    auto const executorVersion = co_await requireEthereumLane(*ledger, "eth_getBlockReceipts");
+    auto const isEthereum = executorVersion == ledger::ETHEREUM_EXECUTOR_VERSION;
     auto const blockId = toView(request[0U]);
     constexpr auto c_windowFlags = ledger::HEADER | ledger::TRANSACTIONS | ledger::RECEIPTS;
     protocol::Block::Ptr window;
@@ -2853,10 +2872,11 @@ task::Task<void> EthEndpoint::getBlockReceipts(const Json::Value& request, Json:
         // the transaction bodies in one batch, instead of receiptJson per transaction (each of
         // which would reload the block). The per-transaction body is fetched by hash rather than
         // taken from the block's own transaction view, which is the contract every ledger
-        // implementation here satisfies. Positions are derived once, before the zip. No HEADER: the
-        // block hash comes from ledger::getBlockHash below.
+        // implementation here satisfies. Positions are derived once, before the zip. Ethereum
+        // also reads HEADER for the price of receipts without a stored price.
+        auto const flags = ledger::TRANSACTIONS_HASH | ledger::RECEIPTS;
         auto block = co_await ledger::getBlockData(
-            *ledger, number, ledger::TRANSACTIONS_HASH | ledger::RECEIPTS);
+            *ledger, number, isEthereum ? flags | ledger::HEADER : flags);
         if (!block) [[unlikely]]
         {
             buildJsonContent(result, response);
@@ -2885,12 +2905,37 @@ task::Task<void> EthEndpoint::getBlockReceipts(const Json::Value& request, Json:
                                    std::to_string(block->receiptsSize()) + " receipts but " +
                                    std::to_string(txs ? txs->size() : 0) + " transactions"));
         }
+        std::optional<u256> ethBlockBaseFee;
         auto const blockHash = co_await ledger::getBlockHash(*ledger, number);
+        if (isEthereum)
+        {
+            auto const header = block->blockHeader();
+            if (!header)
+            {
+                BOOST_THROW_EXCEPTION(
+                    JsonRpcException(InternalError, "Missing Ethereum receipt block header"));
+            }
+            if (isBlockHashString(blockId) &&
+                blockHash != crypto::HashType(blockId, crypto::HashType::FromHex))
+            {
+                result = Json::nullValue;
+                buildJsonContent(result, response);
+                co_return;
+            }
+            if (protocol::canonicalBlockHash(*header) != blockHash)
+            {
+                BOOST_THROW_EXCEPTION(JsonRpcException(
+                    InternalError, "Ethereum block changed while reading receipts"));
+            }
+            ethBlockBaseFee = protocol::blockBaseFee(*header);
+        }
         std::size_t index = 0;
         for (auto receipt : block->receipts())
         {
             Json::Value item = Json::objectValue;
-            combineReceiptResponse(item, *receipt, *txs->at(index), blockHash);
+            combineReceiptResponse(item, *receipt, *txs->at(index), blockHash,
+                m_nodeService->executorVersion() == ledger::ETHEREUM_EXECUTOR_VERSION,
+                ethBlockBaseFee);
             result.append(std::move(item));
             ++index;
         }

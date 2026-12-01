@@ -131,6 +131,7 @@ public:
 
     void setExecutorVersion(int version)
     {
+        nodeService->setExecutorVersion(version);
         m_ledger->setSystemConfig(
             magic_enum::enum_name(ledger::SystemConfig::executor_version), std::to_string(version));
     }
@@ -237,6 +238,137 @@ BOOST_AUTO_TEST_CASE(EffectivePriorityFee)
     legacyWeb3.type = rpc::TransactionType::Legacy;
     BOOST_CHECK_EQUAL(
         rpc::effectivePriorityFee(*makeTx(std::move(legacyWeb3), h256(2U), Address()), 60), 40);
+}
+
+BOOST_AUTO_TEST_CASE(EthReceiptPriceUsesTheMinedBlockAndSignedPrice)
+{
+    class SwitchingLedger : public FakeLedger
+    {
+    public:
+        using FakeLedger::FakeLedger;
+
+        task::Task<protocol::Block::Ptr> getBlockDataByNumber(
+            protocol::BlockNumber number, int32_t flags) override
+        {
+            auto block = co_await FakeLedger::getBlockDataByNumber(number, flags);
+            if (replacement && replacement->blockHeader()->number() == number)
+            {
+                replaceBlock(std::exchange(replacement, {}));
+            }
+            co_return block;
+        }
+
+        task::Task<ledger::TransactionReceiptResult> getTransactionReceiptByHash(
+            crypto::HashType hash, bool withProof) override
+        {
+            auto receipt = co_await FakeLedger::getTransactionReceiptByHash(hash, withProof);
+            if (replacementOnReceipt)
+            {
+                replaceBlock(std::exchange(replacementOnReceipt, {}));
+            }
+            co_return receipt;
+        }
+
+        protocol::Block::Ptr replacement;
+        protocol::Block::Ptr replacementOnReceipt;
+    };
+    auto switchingLedger = std::make_shared<SwitchingLedger>(m_blockFactory, 20, 10, 10);
+    m_ledger = switchingLedger;
+    nodeService = std::make_shared<bcos::rpc::NodeService>(
+        m_ledger, scheduler, txPool, nullptr, nullptr, m_blockFactory, nullptr);
+    rpc = factory->buildLocalRpc(groupInfo, nodeService);
+    web3JsonRpc = rpc->web3JsonRpc();
+
+    auto const number = m_ledger->blockNumber() - 1;
+    header(number)->setBaseFee(100);
+    header(number)->calculateHash(*cryptoSuite->hashImpl());
+    header(number + 1)->setBaseFee(200);
+    auto block = m_blockFactory->createBlock();
+    block->setBlockHeader(header(number));
+    for (std::size_t index = 0; index < 4; ++index)
+    {
+        h256 const hash(0xb0U + index);
+        auto signedTx = eip1559(index, index == 1 ? 110 : 160, index == 0 ? 160 : 20);
+        if (index == 0)
+        {
+            signedTx.type = rpc::TransactionType::Legacy;
+        }
+        if (index == 2)
+        {
+            signedTx.gasLimit = 60000;
+        }
+        auto tx = makeTx(std::move(signedTx), hash, Address());
+        auto receipt = m_blockFactory->receiptFactory()->createReceipt(
+            21000, {}, {}, index == 1 ? 1 : 0, bytesConstRef{}, number);
+        if (index == 3)
+        {
+            receipt->setEffectiveGasPrice("0x0");
+        }
+        block->appendTransaction(tx);
+        block->appendReceipt(receipt);
+        block->appendTransactionMetaData(
+            m_blockFactory->createTransactionMetaData(hash, std::string{}));
+        m_ledger->storeTxAndReceipt(tx, receipt);
+    }
+    m_ledger->replaceBlock(block);
+
+    setExecutorVersion(ledger::ETHEREUM_EXECUTOR_VERSION);
+    auto const byBlock = call("eth_getBlockReceipts", params({toQuantity(number)}))["result"];
+    std::array expectedPrice{"0xa0", "0x6e", "0x78", "0x0"};
+    BOOST_REQUIRE_EQUAL(byBlock.size(), expectedPrice.size());
+    for (Json::ArrayIndex index = 0; index < byBlock.size(); ++index)
+    {
+        auto const single =
+            call("eth_getTransactionReceipt", params({byBlock[index]["transactionHash"]}));
+        BOOST_REQUIRE_MESSAGE(single["result"].isObject(), printJson(single));
+        BOOST_CHECK(single["result"] == byBlock[index]);
+        BOOST_CHECK_EQUAL(byBlock[index]["effectiveGasPrice"].asString(), expectedPrice[index]);
+    }
+
+    for (auto const version : {1, ledger::OPSTACK_EXECUTOR_VERSION})
+    {
+        setExecutorVersion(version);
+        auto const legacy = call("eth_getTransactionReceipt", params({h256(0xb0U).hexPrefixed()}));
+        BOOST_REQUIRE(legacy["result"].isObject());
+        BOOST_CHECK_EQUAL(legacy["result"]["effectiveGasPrice"].asString(), "0x0");
+    }
+
+    setExecutorVersion(ledger::ETHEREUM_EXECUTOR_VERSION);
+    auto replacement = m_blockFactory->createBlock();
+    auto replacementHeader = m_blockFactory->blockHeaderFactory()->createBlockHeader();
+    replacementHeader->setNumber(number);
+    replacementHeader->setBaseFee(99);
+    replacementHeader->calculateHash(*cryptoSuite->hashImpl());
+    replacement->setBlockHeader(std::move(replacementHeader));
+
+    auto const oldHash = block->blockHeader()->hash().hexPrefixed();
+    switchingLedger->replacement = replacement;
+    auto const byNumberDuringSwitch = call("eth_getBlockReceipts", params({toQuantity(number)}));
+    BOOST_CHECK_EQUAL(byNumberDuringSwitch["error"]["code"].asInt(), InternalError);
+    m_ledger->replaceBlock(block);
+    switchingLedger->replacement = replacement;
+    auto const byHashDuringSwitch = call("eth_getBlockReceipts", params({oldHash}));
+    BOOST_REQUIRE(byHashDuringSwitch.isMember("result"));
+    BOOST_CHECK(byHashDuringSwitch["result"].isNull());
+
+    // The same dynamic-fee transaction lands in the replacement block with a different receipt.
+    auto const reIncluded = block->transactions()[2].toShared();
+    replacement->appendTransaction(reIncluded);
+    replacement->appendTransactionMetaData(
+        m_blockFactory->createTransactionMetaData(reIncluded->hash(), std::string{}));
+    replacement->appendReceipt(
+        m_blockFactory->receiptFactory()->createReceipt(45000, {}, {}, 1, bytesConstRef{}, number));
+    m_ledger->replaceBlock(block);
+    switchingLedger->replacementOnReceipt = replacement;
+    auto const reIncludedSingle =
+        call("eth_getTransactionReceipt", params({reIncluded->hash().hexPrefixed()}))["result"];
+    auto const reIncludedWhole =
+        call("eth_getBlockReceipts", params({toQuantity(number)}))["result"];
+    BOOST_REQUIRE_EQUAL(reIncludedWhole.size(), 1U);
+    BOOST_CHECK(reIncludedSingle == reIncludedWhole[0U]);
+    BOOST_CHECK_EQUAL(reIncludedSingle["effectiveGasPrice"].asString(), "0x77");
+    BOOST_CHECK_EQUAL(reIncludedSingle["status"].asString(), "0x0");
+    BOOST_CHECK_EQUAL(reIncludedSingle["gasUsed"].asString(), toQuantity(45000));
 }
 
 // Hand-computed: sorted (1, 21000) (3, 42000) (5, 21000); cumulative 21000 / 63000 / 84000.
@@ -478,6 +610,11 @@ BOOST_AUTO_TEST_CASE(NonOpLaneIsMethodNotFound)
     // Asserted one by one so a failure names the method instead of leaving the reader to guess
     // which element of a brace list broke.
     setExecutorVersion(ledger::ETHEREUM_EXECUTOR_VERSION);
+    auto ethHeader = header(m_ledger->blockNumber());
+    auto const fixtureHash = ethHeader->hash();
+    ethHeader->setEthBlockVersion(protocol::EthBlockVersion::CANCUN);
+    ethHeader->setTimestamp(2'000'000'000'000);
+    ethHeader->setRLPHash(fixtureHash);
     for (auto const& [method, resp] : std::vector<std::pair<std::string, Json::Value>>{
              {"eth_feeHistory", call("eth_feeHistory", params({"0x1", "latest"}))},
              {"eth_getBlockReceipts", call("eth_getBlockReceipts", params({"latest"}))},
