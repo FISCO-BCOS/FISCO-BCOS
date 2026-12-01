@@ -31,6 +31,7 @@
 #include <bcos-rpc/web3jsonrpc/utils/util.h>
 #include <bcos-task/Wait.h>
 #include <bcos-utilities/DataConvertUtility.h>
+#include <boost/algorithm/string/case_conv.hpp>
 #include <boost/test/unit_test.hpp>
 #include <future>
 #include <map>
@@ -445,7 +446,7 @@ BOOST_AUTO_TEST_CASE(ObjectBlockHashFormReturnsSameProofAsHash)
     params.append(address.hexPrefixed());
     params.append(Json::arrayValue);  // no storage keys
     Json::Value blockId(Json::objectValue);
-    blockId["blockHash"] = latestHash.hexPrefixed();
+    blockId["blockHash"] = "0x" + boost::algorithm::to_upper_copy(latestHash.hex());
     params.append(blockId);
     req["params"] = params;
 

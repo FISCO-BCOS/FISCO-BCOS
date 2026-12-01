@@ -170,6 +170,13 @@ bcos::protocol::TransactionStatus bcos::txpool::MemPoolImpl::insertLocked(
             m_blobSidecars.emplace(hash, std::move(*sidecar));
         }
         evictOverCapacityLocked();
+        // Capacity enforcement can evict the candidate before it becomes visible in the pool.
+        if (onTakenNonce == OnTakenNonce::Refuse && !m_pendingAdmissions.empty() &&
+            hashIndex.contains(hash))
+        {
+            m_pendingAdmissions[m_nextPendingAdmission % PENDING_ADMISSION_HISTORY_CAPACITY] = hash;
+            ++m_nextPendingAdmission;
+        }
     }
     catch (InvalidNonce const& e)
     {
@@ -221,6 +228,34 @@ bcos::protocol::TransactionStatus bcos::txpool::MemPoolImpl::tryAdd(
     }
     std::unique_lock lock(m_mutex);
     return insertLocked(std::move(transaction), OnTakenNonce::Refuse, std::move(sidecar));
+}
+
+uint64_t bcos::txpool::MemPoolImpl::pendingAdmissionCursor()
+{
+    std::scoped_lock lock(m_mutex);
+    if (m_pendingAdmissions.empty())
+    {
+        m_pendingAdmissions.resize(PENDING_ADMISSION_HISTORY_CAPACITY);
+    }
+    return m_nextPendingAdmission;
+}
+
+std::optional<std::vector<bcos::crypto::HashType>> bcos::txpool::MemPoolImpl::pendingAdmissions(
+    uint64_t cursor) const
+{
+    std::scoped_lock lock(m_mutex);
+    if (cursor > m_nextPendingAdmission ||
+        m_nextPendingAdmission - cursor > m_pendingAdmissions.size())
+    {
+        return std::nullopt;
+    }
+    std::vector<crypto::HashType> hashes;
+    hashes.reserve(m_nextPendingAdmission - cursor);
+    for (; cursor < m_nextPendingAdmission; ++cursor)
+    {
+        hashes.push_back(m_pendingAdmissions[cursor % PENDING_ADMISSION_HISTORY_CAPACITY]);
+    }
+    return hashes;
 }
 
 std::vector<std::optional<bcos::engine::BlobItem>>

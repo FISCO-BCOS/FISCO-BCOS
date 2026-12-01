@@ -984,10 +984,9 @@ BOOST_AUTO_TEST_CASE(PollingFiltersReportFinalizedReplacement)
     auto const transactions = changes(pendingId);
     auto const logs = changes(logId);
     BOOST_REQUIRE_EQUAL(blocks.size(), 1U);
-    BOOST_REQUIRE_EQUAL(transactions.size(), 1U);
+    BOOST_CHECK(transactions.empty());
     BOOST_REQUIRE_EQUAL(logs.size(), 1U);
     BOOST_CHECK_EQUAL(blocks[0U].asString(), hashA.hexPrefixed());
-    BOOST_CHECK_EQUAL(transactions[0U].asString(), txA.hexPrefixed());
     BOOST_CHECK_EQUAL(logs[0U]["blockHash"].asString(), hashA.hexPrefixed());
     BOOST_CHECK(changes(blockId).empty());
 }

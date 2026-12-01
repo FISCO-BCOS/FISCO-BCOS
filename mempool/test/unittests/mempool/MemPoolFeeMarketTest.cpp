@@ -427,6 +427,24 @@ BOOST_AUTO_TEST_CASE(capacity_evicts_cheapest_transaction)
     BOOST_CHECK(fetched[2]);
 }
 
+BOOST_AUTO_TEST_CASE(capacity_eviction_does_not_publish_a_pending_admission)
+{
+    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1, .capacity = 1}};
+    auto const cursor = pool.pendingAdmissionCursor();
+    auto const held = makeFeeTx("LLLLLLLLLLLLLLLLLLLL", 0, 2, 100);
+    auto const cheaper = makeFeeTx("MMMMMMMMMMMMMMMMMMMM", 0, 1, 100);
+    BOOST_REQUIRE(pool.tryAdd(held) == protocol::TransactionStatus::None);
+    // Keep the existing success status even when the candidate is the one evicted.
+    BOOST_REQUIRE(pool.tryAdd(cheaper) == protocol::TransactionStatus::None);
+
+    auto const fetched = pool.get(std::vector{held->hash(), cheaper->hash()});
+    BOOST_CHECK(fetched[0]);
+    BOOST_CHECK(!fetched[1]);
+    auto const events = pool.pendingAdmissions(cursor);
+    BOOST_REQUIRE(events.has_value());
+    BOOST_CHECK(*events == std::vector<crypto::HashType>{held->hash()});
+}
+
 BOOST_AUTO_TEST_CASE(lifetime_evicts_expired_transactions_on_seal)
 {
     MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1, .txLifetimeMs = 60 * 1000}};

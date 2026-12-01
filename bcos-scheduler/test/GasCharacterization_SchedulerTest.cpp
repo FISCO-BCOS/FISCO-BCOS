@@ -19,8 +19,8 @@
  *        executive. Pinned before the gas rules move into FiscoGasPolicy
  *        (docs/adr/0012-gas-metering-policy-per-lane.md, section "特征测试（PR 1）").
  *
- * The executor is a stub that charges every frame 1000 gas, so what the table shows is the
- * scheduler's own arithmetic. GasCharacterization_V0Test in bcos-executor pins the executor.
+ * The gas flag cases use a stub that charges each frame 1000 gas to isolate scheduler arithmetic.
+ * The native DMC case compares a block executed by the real scheduler and executor with serial.
  *
  * Regenerate the table only for an intended behaviour change:
  *   GAS_CHARACTERIZATION_RECORD=1 test-scheduler --run_test=GasCharacterization_SchedulerTest
@@ -30,13 +30,18 @@
 // clang-format off
 #include <bcos-framework/testutils/faker/FakeBlock.h>
 // clang-format on
+#include "bcos-crypto/ChecksumAddress.h"
+#include "bcos-executor/src/executor/SwitchExecutorManager.h"
+#include "bcos-executor/src/executor/TransactionExecutorFactory.h"
 #include "bcos-framework/executor/PrecompiledTypeDef.h"
+#include "bcos-framework/ledger/AccountTableName.h"
 #include "bcos-framework/testutils/GasCharacterization.h"
 #include "bcos-protocol/bcos-protocol/TransactionSubmitResultFactoryImpl.h"
 #include "bcos-scheduler/src/BlockExecutive.h"
 #include "bcos-scheduler/src/SchedulerImpl.h"
 #include "bcos-scheduler/src/SerialBlockExecutive.h"
 #include "mock/MockLedger3.h"
+#include "mock/MockTransactionalStorage.h"
 #include "mock/MockTxPool1.h"
 // clang-format off
 #include "mock/MockDmcExecutor.h"
@@ -51,6 +56,8 @@
 #include <bcos-tars-protocol/protocol/TransactionReceiptFactoryImpl.h>
 #include <bcos-utilities/IOServicePool.h>
 #include <boost/test/unit_test.hpp>
+#include <array>
+#include <atomic>
 #include <future>
 #include <mutex>
 
@@ -91,6 +98,13 @@ public:
     task::Task<ledger::Features> fetchAllFeatures(protocol::BlockNumber /*blockNumber*/) override
     {
         co_return m_features;
+    }
+
+    task::Task<protocol::Block::Ptr> getBlockDataByNumber(
+        protocol::BlockNumber number, int32_t /*flags*/) override
+    {
+        // The real executor reads the committed header during initialization.
+        return MockLedger3::getBlockDataByNumber(number, 0);
     }
 
 private:
@@ -164,6 +178,87 @@ public:
     }
 };
 
+class ObservedKeyLocks : public scheduler::GraphKeyLocks
+{
+public:
+    explicit ObservedKeyLocks(std::string counter) : m_counter(std::move(counter)) {}
+
+    bool acquireKeyLock(std::string_view contract, std::string_view key,
+        scheduler::ContextID contextID, scheduler::Seq seq) override
+    {
+        const auto acquired = GraphKeyLocks::acquireKeyLock(contract, key, contextID, seq);
+        if (!acquired && contract == m_counter)
+        {
+            blocked = true;
+        }
+        return acquired;
+    }
+
+    std::atomic_bool blocked = false;
+
+private:
+    std::string m_counter;
+};
+
+class ObservedBlockExecutive : public scheduler::BlockExecutive
+{
+public:
+    using BlockExecutive::BlockExecutive;
+
+    void observeLocks(std::shared_ptr<ObservedKeyLocks> locks) { m_keyLocks = std::move(locks); }
+};
+
+class DmcTestStorage : public MockTransactionalStorage
+{
+public:
+    DmcTestStorage() { m_storage = std::make_shared<storage::StateStorage>(nullptr, false); }
+
+    void asyncGetRows(std::string_view table,
+        ::ranges::any_view<std::string_view, ::ranges::category::input |
+                                                 ::ranges::category::random_access |
+                                                 ::ranges::category::sized>
+            keys,
+        std::function<void(Error::UniquePtr, std::vector<std::optional<storage::Entry>>)>
+            callback) noexcept override
+    {
+        m_storage->asyncGetRows(table, keys, std::move(callback));
+    }
+
+    void asyncPrepare(const protocol::TwoPCParams&, const storage::TraverseStorageInterface& state,
+        std::function<void(Error::Ptr, uint64_t, const std::string&)> callback) noexcept override
+    {
+        try
+        {
+            m_storage->merge(true, state);
+        }
+        catch (std::exception const& error)
+        {
+            callback(BCOS_ERROR_WITH_PREV_PTR(-1, "Could not merge test state", error), 0, "");
+            return;
+        }
+        callback(nullptr, 0, "");
+    }
+};
+
+template <class Result>
+class CallbackResult
+{
+public:
+    void complete(Result result)
+    {
+        if (!m_completed.exchange(true))
+        {
+            m_promise.set_value(std::move(result));
+        }
+    }
+
+    Result get() { return m_promise.get_future().get(); }
+
+private:
+    std::promise<Result> m_promise;
+    std::atomic_bool m_completed = false;
+};
+
 struct GasCharacterizationSchedulerFixture
 {
     crypto::Hash::Ptr hashImpl = std::make_shared<crypto::Keccak256>();
@@ -195,6 +290,177 @@ struct GasCharacterizationSchedulerFixture
         // signs for less than the chain's tx_gas_limit; this lane's budget ignores it
         {"capped", c_plainTarget, "call", c_cappedGasLimit},
     };
+
+    struct BlockResult
+    {
+        protocol::BlockHeader::Ptr header;
+        protocol::Block::Ptr block;
+    };
+
+    BlockResult executeNormalContracts(bool serial)
+    {
+        constexpr int64_t term = 1;
+        constexpr auto version = static_cast<uint32_t>(protocol::BlockVersion::V3_18_0_VERSION);
+        auto features = ledger::Features{};
+        features.set(Flag::bugfix_evm_create2_delegatecall_staticcall_codecopy);
+        auto ledger = std::make_shared<FeatureLedger>(features);
+        const auto setupNumber = task::syncWait(ledger->getBlockNumber()) + 1;
+        auto storage = std::make_shared<DmcTestStorage>();
+        task::syncWait(bcos::ledger::writeToStorage(features, *storage, setupNumber));
+        // The scheduler waits for code through the adapter during DELEGATECALL.
+        auto schedulerPool = std::make_shared<IOServicePool>(1, "dmc-scheduler");
+        auto executorPool = std::make_shared<IOServicePool>(2, "dmc-executor");
+        auto messages = std::make_shared<executor::NativeExecutionMessageFactory>();
+        auto factory = std::make_shared<executor::TransactionExecutorFactory>(ledger, txPool,
+            nullptr, storage, messages, std::make_shared<storage::StateStorageFactory>(0), hashImpl,
+            32, false, "executor1", executorPool);
+        auto executor = std::make_shared<executor::SwitchExecutorManager>(factory, schedulerPool);
+        boost::asio::io_context ioService;
+        auto manager = std::make_shared<scheduler::ExecutorManager>(ioService);
+        manager->addExecutor("executor1", executor);
+        auto scheduler = std::make_shared<scheduler::SchedulerImpl>(manager, ledger, storage,
+            messages, blockFactory, txPool, submitResultFactory, hashImpl, false, serial, term, 0,
+            schedulerPool);
+
+        const auto makeBlock = [&](protocol::BlockNumber number, const crypto::HashType& parent) {
+            auto block = blockFactory->createBlock();
+            auto header = block->blockHeader();
+            header->setNumber(number);
+            header->setVersion(version);
+            header->setParentInfo({.blockNumber = number - 1, .blockHash = parent});
+            header->calculateHash(*hashImpl);
+            return block;
+        };
+        const auto append = [&](protocol::Block& block, std::string to, bytes input) {
+            auto nonce = std::to_string(block.blockHeader()->number()) + "-" +
+                         std::to_string(block.transactionsSize());
+            block.appendTransaction(transactionFactory->createTransaction(0, std::move(to), input,
+                nonce, setupNumber + 10, "chainID", "groupID", 400, *keyPair));
+        };
+        const auto execute = [](scheduler::BlockExecutive& executive) {
+            auto completed = std::make_shared<
+                CallbackResult<std::pair<Error::UniquePtr, protocol::BlockHeader::Ptr>>>();
+            executive.asyncExecute(
+                [completed](Error::UniquePtr error, protocol::BlockHeader::Ptr header, bool) {
+                    completed->complete({std::move(error), std::move(header)});
+                });
+            auto [error, header] = completed->get();
+            BOOST_REQUIRE_MESSAGE(!error, (error ? error->errorMessage() : ""));
+            BOOST_REQUIRE(header);
+            return header;
+        };
+        const auto commit = [&](protocol::BlockNumber number) {
+            const protocol::TwoPCParams params{.number = number, .primaryKey = {}};
+            auto prepared = std::make_shared<CallbackResult<Error::Ptr>>();
+            executor->prepare(
+                params, [prepared](Error::Ptr error) { prepared->complete(std::move(error)); });
+            BOOST_REQUIRE(!prepared->get());
+            ledger->commitSuccess(true);
+            auto committed = std::make_shared<CallbackResult<Error::Ptr>>();
+            executor->commit(
+                params, [committed](Error::Ptr error) { committed->complete(std::move(error)); });
+            BOOST_REQUIRE(!committed->get());
+        };
+
+        // The counter writes slot zero before calling a helper, so its first context
+        // retains the slot lock when the second context arrives through the forwarding contract.
+        constexpr std::string_view counter =
+            "60005460010180600055600052"    // increment slot zero and save the result in memory
+            "60006000600060006000355afa50"  // STATICCALL to the address in calldata, pop success
+            "60206000f3";                   // return the counter
+        constexpr std::string_view forward =
+            "600060003660209003806020600037600060006000355af13d600060003e3d6000f3";
+        constexpr std::string_view increment = "6000546001018060005560005260206000f3";
+        constexpr std::string_view delegate =
+            "60006000366020900380602060003760006000355af43d600060003e3d6000f3";
+        constexpr std::string_view child = "602a60005260206000f3";
+        const auto childInit = initCodeFor(child);
+        // Copy the child's init code, CREATE2 with salt one, then return the address.
+        const auto create2Factory =
+            "601660186000396001601660006000f560005260206000f3" + toHex(childInit);
+
+        auto setup = makeBlock(setupNumber, h256(setupNumber - 1));
+        for (auto runtime : {counter, forward, std::string_view("00"), increment, delegate,
+                 std::string_view(create2Factory)})
+        {
+            append(*setup, "", initCodeFor(runtime));
+        }
+        std::string gasPrice = "0x0";
+        auto setupExecutive =
+            std::make_shared<scheduler::SerialBlockExecutive>(setup, scheduler.get(), term,
+                submitResultFactory, false, blockFactory, txPool, c_chainGasLimit, gasPrice, false);
+        auto setupHeader = execute(*setupExecutive);
+        auto setupReceipts = setup->receipts();
+        BOOST_REQUIRE_EQUAL(setupReceipts.size(), 6);
+        for (auto const& receipt : setupReceipts)
+        {
+            BOOST_REQUIRE_EQUAL(receipt->status(), 0);
+            BOOST_REQUIRE_EQUAL(receipt->contractAddress().size(), 40);
+        }
+        const auto address = [&](size_t index) {
+            return std::string(setupReceipts[index]->contractAddress());
+        };
+        commit(setupNumber);
+
+        auto block = makeBlock(setupNumber + 1, setupHeader->hash());
+        append(*block, address(0), addressWord(address(2)));
+        append(*block, address(1), concat({addressWord(address(0)), addressWord(address(2))}));
+        append(*block, address(4), addressWord(address(3)));
+        append(*block, address(5), {});
+
+        protocol::BlockHeader::Ptr header;
+        if (serial)
+        {
+            auto executive = std::make_shared<scheduler::SerialBlockExecutive>(block,
+                scheduler.get(), term, submitResultFactory, false, blockFactory, txPool,
+                c_chainGasLimit, gasPrice, false);
+            header = execute(*executive);
+        }
+        else
+        {
+            auto executive = std::make_shared<ObservedBlockExecutive>(block, scheduler.get(), term,
+                submitResultFactory, false, blockFactory, txPool, c_chainGasLimit, gasPrice, false);
+            auto locks = std::make_shared<ObservedKeyLocks>(address(0));
+            executive->observeLocks(locks);
+            header = execute(*executive);
+            BOOST_CHECK(locks->blocked.load());
+        }
+
+        auto receipts = block->receipts();
+        BOOST_REQUIRE_EQUAL(receipts.size(), 4);
+        for (auto const& receipt : receipts)
+        {
+            BOOST_REQUIRE_EQUAL(
+                receipt->status(), static_cast<int32_t>(protocol::TransactionStatus::None));
+        }
+        BOOST_CHECK(receipts[0]->output().toBytes() == uintWord(1));
+        BOOST_CHECK(receipts[1]->output().toBytes() == uintWord(2));
+        BOOST_CHECK(receipts[2]->output().toBytes() == uintWord(1));
+        const auto childAddress =
+            newCreate2EVMAddress(hashImpl, address(5), ref(childInit), u256{1});
+        BOOST_CHECK(receipts[3]->output().toBytes() == addressWord(childAddress));
+        auto childCode = std::make_shared<CallbackResult<std::pair<Error::Ptr, bytes>>>();
+        executor->getCode(childAddress, [childCode](Error::Ptr error, bytes code) {
+            childCode->complete({std::move(error), std::move(code)});
+        });
+        auto [codeError, code] = childCode->get();
+        BOOST_REQUIRE(!codeError);
+        BOOST_CHECK(code == fromHex(child));
+
+        commit(setupNumber + 1);
+        const std::string slotZero(32, '\0');
+        const auto accountTable = [&](size_t index) {
+            return ledger::account::hexAccountTableName(Address(address(index)));
+        };
+        auto [delegateError, delegateSlot] = storage->getRow(accountTable(4), slotZero);
+        BOOST_REQUIRE(!delegateError);
+        BOOST_REQUIRE(delegateSlot);
+        BOOST_CHECK(delegateSlot->get() == h256(1).toRawString());
+        auto [libraryError, librarySlot] = storage->getRow(accountTable(3), slotZero);
+        BOOST_REQUIRE(!libraryError);
+        BOOST_CHECK(!librarySlot);
+        return {std::move(header), std::move(block)};
+    }
 
     void run(std::string const& config, ledger::Features const& features, bool serial,
         Recorder& recorder)
@@ -484,6 +750,28 @@ BOOST_AUTO_TEST_CASE(serialBlockUnderEachConfiguration)
     Recorder recorder;
     runAll(true, recorder);
     recorder.check(c_expectedSerial);
+}
+
+BOOST_AUTO_TEST_CASE(nativeDmcMatchesSerial)
+{
+    // Direct counter update, forwarded update, DELEGATECALL, CREATE2.
+    constexpr std::array<uint64_t, 4> expectedGas = {9752, 12420, 9792, 32272};
+    const auto serial = executeNormalContracts(true);
+    const auto dmc = executeNormalContracts(false);
+
+    BOOST_CHECK_EQUAL(dmc.header->stateRoot(), serial.header->stateRoot());
+    BOOST_CHECK(dmc.header->stateRoot() != crypto::HashType{});
+    BOOST_CHECK_EQUAL(dmc.header->receiptsRoot(), serial.header->receiptsRoot());
+    BOOST_CHECK_EQUAL(dmc.header->gasUsed(), serial.header->gasUsed());
+    BOOST_CHECK_EQUAL(serial.header->gasUsed(), u256{64236});
+    for (size_t index = 0; index < expectedGas.size(); ++index)
+    {
+        const auto serialReceipt = serial.block->receipts()[index];
+        const auto dmcReceipt = dmc.block->receipts()[index];
+        BOOST_TEST_INFO_SCOPE("transaction " << index);
+        BOOST_CHECK_EQUAL(serialReceipt->gasUsed(), u256{expectedGas[index]});
+        BOOST_CHECK_EQUAL(dmcReceipt->gasUsed(), serialReceipt->gasUsed());
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
