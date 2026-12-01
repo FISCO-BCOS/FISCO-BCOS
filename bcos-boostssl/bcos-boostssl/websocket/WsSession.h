@@ -35,6 +35,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <shared_mutex>
 #include <unordered_map>
@@ -56,6 +57,8 @@ public:
     ~WsSession() noexcept;
 
     void drop(boostssl::ws::WsError _reason);
+    void asyncDrop(WsError reason);
+    bool isClosing() const noexcept { return m_isDrop || m_dropScheduled; }
 
 public:
     // start WsSession as client
@@ -75,6 +78,10 @@ public:
      */
     void asyncSendMessage(const WsMessage& _msg, Options _options = Options(),
         RespCallBack _respCallback = RespCallBack());
+    bool asyncSendRawResponse(bcos::bytes payload);
+    // Insert a raw notification into the bounded FIFO without scheduling any I/O.
+    bool enqueueRawNotification(bcos::bytes payload, std::size_t maxQueuedMessages);
+    void scheduleBoundedWritePump();
 
 
     std::string endPoint() const;
@@ -147,7 +154,10 @@ public:
     };
 
 private:
-    void enqueueWrite(std::shared_ptr<Message> message);
+    bool enqueueWrite(std::shared_ptr<Message> message,
+        std::optional<std::size_t> maxQueuedMessages = std::nullopt);
+    bool enqueueRawMessage(bcos::bytes payload, std::optional<std::size_t> maxQueuedMessages);
+    void postWritePump();
 
 protected:
     IOServicePool::Ptr m_ioServicePool;
@@ -156,6 +166,7 @@ protected:
     bool m_needCheckRspPacket = false;
     //
     std::atomic_bool m_isDrop = false;
+    std::atomic_bool m_dropScheduled = false;
     // websocket protocol version
     std::atomic<uint16_t> m_version = 0;
 
@@ -188,6 +199,7 @@ protected:
     mutable bcos::Mutex x_writeQueue;
     std::queue<std::shared_ptr<Message>> m_writeQueue;
     std::atomic_bool m_writing = {false};
+    std::atomic_bool m_boundedWritePumpScheduled = false;
 };
 
 }  // namespace bcos::boostssl::ws

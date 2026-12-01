@@ -23,7 +23,9 @@
 #include "bcos-rpc/jsonrpc/Common.h"
 #include <bcos-framework/protocol/BlockHeader.h>
 #include <boost/asio/any_io_executor.hpp>
+#include <atomic>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <span>
 #include <unordered_map>
@@ -55,8 +57,13 @@ public:
     static constexpr std::string_view SUBSCRIBE_LOGS = "logs";
 
 
-    Web3Subscribe(std::weak_ptr<Web3JsonRpcImpl> _web3JsonRpcImpl)
-      : m_web3JsonRpcImpl(std::move(_web3JsonRpcImpl))
+    explicit Web3Subscribe(std::weak_ptr<Web3JsonRpcImpl> web3JsonRpcImpl,
+        std::shared_ptr<std::atomic<std::uint64_t>> pendingAdmissionCutoff = nullptr,
+        std::size_t pendingDispatchLimit = 4096, std::size_t pendingWriteLimit = 256)
+      : m_web3JsonRpcImpl(std::move(web3JsonRpcImpl)),
+        m_pendingAdmissionCutoff(std::move(pendingAdmissionCutoff)),
+        m_pendingDispatchLimit(pendingDispatchLimit),
+        m_pendingWriteLimit(pendingWriteLimit)
     {
         WEB3_LOG(INFO) << LOG_KV("[NEWOBJ][Web3Subscribe]", this);
     }
@@ -64,7 +71,7 @@ public:
     Web3Subscribe& operator=(const Web3Subscribe&) = delete;
     Web3Subscribe(Web3Subscribe&&) = delete;
     Web3Subscribe& operator=(Web3Subscribe&&) = delete;
-    ~Web3Subscribe() { WEB3_LOG(INFO) << LOG_KV("[DELOBJ][Web3Subscribe]", this); }
+    ~Web3Subscribe();
 
     bool isSubscribeRequest(const std::string& method)
     {
@@ -82,20 +89,14 @@ public:
     bool onUnsubscribeRequest(
         Json::Value request, std::shared_ptr<bcos::boostssl::ws::WsSession> session);
 
-    // Activate pending subscriptions after their response has been queued for the socket.
-    void activateNewHeadSubscriptions(std::span<const std::string> subscriptionIds);
+    // Activate subscription IDs after their response has been queued for the socket.
+    void activateSubscriptions(std::span<const std::string> subscriptionIds);
+    void discardUnconfirmedSubscriptions(std::span<const std::string> subscriptionIds);
 
     /**
      * @brief onRemoveSubscribeBySession
      */
     void onRemoveSubscribeBySession(std::shared_ptr<bcos::boostssl::ws::WsSession> session);
-
-    /**
-     * @brief onSubscribeNewHeads
-     */
-    std::string onSubscribeNewHeads(
-        Json::Value request, std::shared_ptr<bcos::boostssl::ws::WsSession> session);
-
 
     /**
      * @brief generateSubscriptionId
@@ -108,39 +109,80 @@ public:
     void onNewBlock(int64_t blockNumber);
     void enqueueNewHead(
         bcos::protocol::BlockHeader::ConstPtr header, const boost::asio::any_io_executor& executor);
+    void enqueuePendingTransaction(const bcos::crypto::HashType& hash,
+        std::uint64_t subscriptionCutoff, const boost::asio::any_io_executor& executor);
 
 public:
     //
     bool isSubscriptionIdExists(const std::string& subscriptionId)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        return m_newHeads2Session.contains(subscriptionId);
+        return m_subscriptions.contains(subscriptionId);
     }
 
     const auto& endpoint2SubscriptionIds() const { return m_endpoint2SubscriptionIds; }
-    const auto& newHeads2Session() const { return m_newHeads2Session; }
+    const auto& subscriptions() const { return m_subscriptions; }
 
 private:
     using Sessions =
         std::vector<std::pair<std::string, std::shared_ptr<bcos::boostssl::ws::WsSession>>>;
-    Sessions headSessions(std::uint64_t through = std::numeric_limits<std::uint64_t>::max());
-    static void broadcastHead(const Sessions& sessions, Json::Value header);
-
-    struct HeadSubscription
+    enum class SubscriptionType
     {
+        NewHeads,
+        PendingTransactions,
+    };
+    struct Subscription
+    {
+        SubscriptionType type;
         std::shared_ptr<bcos::boostssl::ws::WsSession> session;
         std::uint64_t sequence = 0;  // Pending until its subscribe response is queued.
     };
+    using Subscriptions = std::unordered_map<std::string, Subscription>;
+
+    std::string addSubscription(
+        SubscriptionType type, std::shared_ptr<bcos::boostssl::ws::WsSession> session);
+    void eraseSubscription(Subscriptions::iterator subscription);
+    void eraseSubscriptionAndEndpoint(Subscriptions::iterator subscription);
+    Sessions activeSessions(
+        SubscriptionType type, std::uint64_t through = std::numeric_limits<std::uint64_t>::max());
+    static void broadcast(const Sessions& sessions, Json::Value result);
+    static Json::Value subscriptionResponse(Json::Value result);
+
+    struct PendingTransaction
+    {
+        bcos::crypto::HashType hash;
+        std::uint64_t subscriptionCutoff = 0;
+    };
+    void schedulePendingDrain(const boost::asio::any_io_executor& executor);
+    void drainPendingTransactions(const boost::asio::any_io_executor& executor);
+    void publishPendingTransaction(const PendingTransaction& transaction);
+    bool isActivePendingSubscriptionLocked(const std::string& id,
+        const std::shared_ptr<bcos::boostssl::ws::WsSession>& session,
+        std::uint64_t subscriptionCutoff) const;
+    bool closePendingSession(const std::string& id,
+        const std::shared_ptr<bcos::boostssl::ws::WsSession>& session,
+        std::uint64_t subscriptionCutoff);
 
     std::mutex m_mutex;
 
     // WsSession endpoint -> subscription id
     std::unordered_map<std::string, std::unordered_set<std::string>> m_endpoint2SubscriptionIds;
 
-    // newHeads -> WsSession
-    std::unordered_map<std::string, HeadSubscription> m_newHeads2Session;
+    Subscriptions m_subscriptions;
     std::uint64_t m_subscriptionSequence = 0;
+    std::size_t m_activeHeadSubscriptions = 0;
+    std::size_t m_activePendingSubscriptions = 0;
 
     std::weak_ptr<Web3JsonRpcImpl> m_web3JsonRpcImpl;
+    std::shared_ptr<std::atomic<std::uint64_t>> m_pendingAdmissionCutoff;
+
+    // The dispatch lock only protects the FIFO and its single scheduled drain. No subscription
+    // lookup, serialization or socket operation runs with this lock held.
+    const std::size_t m_pendingDispatchLimit;
+    const std::size_t m_pendingWriteLimit;
+    std::mutex m_pendingDispatchMutex;
+    std::deque<PendingTransaction> m_pendingTransactions;
+    std::uint64_t m_pendingOverflowCutoff = 0;
+    bool m_pendingDrainScheduled = false;
 };
 }  // namespace bcos::rpc

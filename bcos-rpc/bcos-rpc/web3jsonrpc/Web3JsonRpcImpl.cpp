@@ -22,6 +22,7 @@
 #include "bcos-rpc/validator/JsonValidator.h"
 #include "bcos-task/Wait.h"
 #include "utils/util.h"
+#include <boost/asio/post.hpp>
 
 using namespace bcos;
 using namespace bcos::rpc;
@@ -108,8 +109,8 @@ task::Task<Web3JsonRpcImpl::Response> Web3JsonRpcImpl::handleRequest(
     co_return Response{std::move(response), {}};
 }
 
-void Web3JsonRpcImpl::handleBatchRequest(
-    Json::Value _request, std::shared_ptr<boostssl::ws::WsSession> _session, const Sender& _sender)
+void Web3JsonRpcImpl::handleBatchRequest(Json::Value _request,
+    std::shared_ptr<boostssl::ws::WsSession> _session, const ResponseSender& _sender)
 {
     auto responses = std::make_shared<std::vector<Response>>(_request.size());
     auto leftRequestSize = std::make_shared<std::atomic<size_t>>(_request.size());
@@ -126,7 +127,7 @@ void Web3JsonRpcImpl::handleBatchRequest(
     {
         task::wait([](Web3JsonRpcImpl* self, Json::Value req, auto session, auto responses,
                        auto leftRequestSize, auto requestIndex, decltype(startT) startT,
-                       Sender send) mutable -> task::Task<void> {
+                       ResponseSender send) mutable -> task::Task<void> {
             (*responses)[requestIndex] =
                 co_await self->handleRequest(std::move(req), std::move(session));
             if (leftRequestSize->fetch_sub(1) > 1)
@@ -140,16 +141,12 @@ void Web3JsonRpcImpl::handleBatchRequest(
             for (auto& item : *responses)
             {
                 response.append(std::move(item.json));
-                if (!item.pendingHeadSubscription.empty())
+                if (!item.pendingSubscriptionId.empty())
                 {
-                    pendingSubscriptions.push_back(std::move(item.pendingHeadSubscription));
+                    pendingSubscriptions.push_back(std::move(item.pendingSubscriptionId));
                 }
             }
-            send(toBytesResponse(response), boost::beast::http::status::ok);
-            if (!pendingSubscriptions.empty())
-            {
-                self->m_web3Subscribe->activateNewHeadSubscriptions(pendingSubscriptions);
-            }
+            self->sendResponse(response, send, pendingSubscriptions);
 
             auto endT = utcTime();
             if (c_fileLogLevel == TRACE) [[unlikely]]
@@ -159,7 +156,7 @@ void Web3JsonRpcImpl::handleBatchRequest(
                                 << LOG_KV("response", printJson(response));
             }
         }(this, std::move(reqItem), _session, responses, leftRequestSize, requestIndex, startT,
-                                                _sender));
+                                                        _sender));
         ++requestIndex;
     }
 }
@@ -246,6 +243,79 @@ void Web3JsonRpcImpl::onRPCRequest(
 void Web3JsonRpcImpl::onRPCRequest(std::string_view _requestBody,
     std::shared_ptr<boostssl::ws::WsSession> _session, const Sender& _sender)
 {
+    dispatchRequest(_requestBody, std::move(_session),
+        [_sender, subscriptions = m_web3Subscribe](bcos::bytes response,
+            boost::beast::http::status status, std::span<const std::string> ids) {
+            _sender(std::move(response), status);
+            if (!ids.empty())
+            {
+                subscriptions->activateSubscriptions(ids);
+            }
+        });
+}
+
+void Web3JsonRpcImpl::onWebSocketRequest(std::string_view body,
+    std::shared_ptr<boostssl::ws::WsSession> session, const WebSocketSender& sender)
+{
+    dispatchRequest(body, session,
+        [session, sender, subscriptions = m_web3Subscribe](bcos::bytes response,
+            boost::beast::http::status status, std::span<const std::string> ids) {
+            if (ids.empty())
+            {
+                sender(std::move(response), status);
+                return;
+            }
+            auto stream = session->wsStreamDelegate();
+            if (!stream)
+            {
+                subscriptions->discardUnconfirmedSubscriptions(ids);
+                return;
+            }
+            // The queue's pump and write completion run on this socket's single-worker
+            // executor. Neither can consume the response before this handler activates its IDs.
+            boost::asio::post(stream->tcpStream().get_executor(),
+                [subscriptions, sender, response = std::move(response), status,
+                    ids = std::vector<std::string>(ids.begin(), ids.end())]() mutable {
+                    try
+                    {
+                        if (sender(std::move(response), status))
+                        {
+                            subscriptions->activateSubscriptions(ids);
+                            return;
+                        }
+                    }
+                    catch (...)
+                    {
+                        WEB3_LOG(WARNING)
+                            << LOG_BADGE("onWebSocketRequest")
+                            << LOG_DESC("cannot enqueue subscription response")
+                            << LOG_KV("error", boost::current_exception_diagnostic_information());
+                    }
+                    subscriptions->discardUnconfirmedSubscriptions(ids);
+                });
+        });
+}
+
+void Web3JsonRpcImpl::sendResponse(const Json::Value& response, const ResponseSender& sender,
+    std::span<const std::string> pendingSubscriptions)
+{
+    try
+    {
+        sender(toBytesResponse(response), boost::beast::http::status::ok, pendingSubscriptions);
+    }
+    catch (...)
+    {
+        if (!pendingSubscriptions.empty())
+        {
+            m_web3Subscribe->discardUnconfirmedSubscriptions(pendingSubscriptions);
+        }
+        throw;
+    }
+}
+
+void Web3JsonRpcImpl::dispatchRequest(std::string_view _requestBody,
+    std::shared_ptr<boostssl::ws::WsSession> _session, const ResponseSender& _sender)
+{
     auto startT = utcTime();
     Json::Value request;
     Json::Value response;
@@ -293,14 +363,14 @@ void Web3JsonRpcImpl::onRPCRequest(std::string_view _requestBody,
         }
 
         task::wait([](Web3JsonRpcImpl* self, Json::Value req, auto session,
-                       Sender send) mutable -> task::Task<void> {
+                       ResponseSender send) mutable -> task::Task<void> {
             auto result = co_await self->handleRequest(std::move(req), std::move(session));
-            send(toBytesResponse(result.json), boost::beast::http::status::ok);
-            if (!result.pendingHeadSubscription.empty())
+            std::span<const std::string> pendingSubscriptions;
+            if (!result.pendingSubscriptionId.empty())
             {
-                self->m_web3Subscribe->activateNewHeadSubscriptions(
-                    {&result.pendingHeadSubscription, 1});
+                pendingSubscriptions = {&result.pendingSubscriptionId, 1};
             }
+            self->sendResponse(result.json, send, pendingSubscriptions);
         }(this, std::move(request), std::move(_session), _sender));
         return;
     }
@@ -330,5 +400,5 @@ void Web3JsonRpcImpl::onRPCRequest(std::string_view _requestBody,
                         << LOG_KV("costMs", endT - startT);
     }
 
-    _sender(std::move(respBytes), boost::beast::http::status::ok);
+    _sender(std::move(respBytes), boost::beast::http::status::ok, {});
 }

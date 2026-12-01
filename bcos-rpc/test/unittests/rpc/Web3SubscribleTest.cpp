@@ -20,6 +20,7 @@
 
 #include "../common/RPCFixture.h"
 #include <bcos-boostssl/websocket/WsSession.h>
+#include <bcos-crypto/hash/Keccak256.h>
 #include <bcos-rpc/groupmgr/GroupManager.h>
 #include <bcos-rpc/web3jsonrpc/Web3JsonRpcImpl.h>
 #include <bcos-rpc/web3jsonrpc/Web3Subscribe.h>
@@ -81,7 +82,7 @@ BOOST_AUTO_TEST_CASE(newHeadsSubscriptionsActivateAfterSendingTheirIds)
             auto checkPending = [&](Json::Value const& item) {
                 auto id = item["result"].asString();
                 BOOST_REQUIRE(!id.empty());
-                BOOST_CHECK_EQUAL(subscriptions->newHeads2Session().at(id).sequence, 0);
+                BOOST_CHECK_EQUAL(subscriptions->subscriptions().at(id).sequence, 0);
                 ids.push_back(std::move(id));
             };
             if (response.isArray())
@@ -99,7 +100,7 @@ BOOST_AUTO_TEST_CASE(newHeadsSubscriptionsActivateAfterSendingTheirIds)
         BOOST_REQUIRE_EQUAL(ids.size(), count);
         for (const auto& id : ids)
         {
-            BOOST_CHECK_NE(subscriptions->newHeads2Session().at(id).sequence, 0);
+            BOOST_CHECK_NE(subscriptions->subscriptions().at(id).sequence, 0);
         }
     };
 
@@ -108,6 +109,254 @@ BOOST_AUTO_TEST_CASE(newHeadsSubscriptionsActivateAfterSendingTheirIds)
     checkActivation(R"([{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]},
                          {"jsonrpc":"2.0","id":3,"method":"eth_subscribe","params":["newHeads"]}])",
         2);
+}
+
+BOOST_AUTO_TEST_CASE(pendingSubscriptionCutoffFollowsAcknowledgementAndDisconnect)
+{
+    auto rpc = std::make_shared<MockWeb3JsonRpcImpl>();
+    auto cutoff = std::make_shared<std::atomic<std::uint64_t>>(0);
+    auto subscriptions = std::make_shared<Web3Subscribe>(rpc, cutoff);
+    rpc->setWeb3Subscribe(subscriptions);
+    auto ioPool = std::make_shared<IOServicePool>(1, "web3sub");
+    auto firstSession = makeMockWsSession(ioPool);
+    auto secondSession = makeMockWsSession(ioPool);
+    secondSession->setEndPoint("127.0.0.1:8081");
+
+    auto call = [&](std::string_view request, const WsSession::Ptr& session) {
+        auto const cutoffBeforeSend = cutoff->load();
+        Json::Value response;
+        rpc->onRPCRequest(request, session, [&](bytes payload, boost::beast::http::status) {
+            BOOST_CHECK_EQUAL(cutoff->load(), cutoffBeforeSend);
+            Json::Reader reader;
+            BOOST_REQUIRE(reader.parse(std::string(payload.begin(), payload.end()), response));
+        });
+        return response;
+    };
+    auto first = call(
+        R"({"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newPendingTransactions"]})",
+        firstSession)["result"]
+                     .asString();
+    BOOST_REQUIRE(!first.empty());
+    BOOST_CHECK_EQUAL(cutoff->load(), subscriptions->subscriptions().at(first).sequence);
+    auto const invalid = call(
+        R"({"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newPendingTransactions",true]})",
+        firstSession);
+    BOOST_CHECK_EQUAL(invalid["error"]["code"].asInt(), InvalidParams);
+    auto const batch = call(
+        R"([{"jsonrpc":"2.0","id":3,"method":"eth_subscribe","params":["newHeads"]},
+            {"jsonrpc":"2.0","id":4,"method":"eth_subscribe","params":["newPendingTransactions",false]}])",
+        secondSession);
+    auto heads = batch[0U]["result"].asString();
+    auto pending = batch[1U]["result"].asString();
+    BOOST_REQUIRE(!heads.empty() && !pending.empty());
+    BOOST_CHECK_EQUAL(cutoff->load(), subscriptions->subscriptions().at(pending).sequence);
+
+    subscriptions->onRemoveSubscribeBySession(firstSession);
+    BOOST_CHECK_NE(cutoff->load(), 0);
+    BOOST_CHECK(!subscriptions->isSubscriptionIdExists(first));
+    subscriptions->onRemoveSubscribeBySession(secondSession);
+    BOOST_CHECK_EQUAL(cutoff->load(), 0);
+    BOOST_CHECK(subscriptions->subscriptions().empty());
+}
+
+BOOST_AUTO_TEST_CASE(pendingNotificationsUseBoundedRawFifosAndRecoverAfterClose)
+{
+    struct QueuedSession : WsSession
+    {
+        explicit QueuedSession(boost::asio::io_context& transport) : WsSession(nullptr)
+        {
+            setEndPoint("127.0.0.1:8080");
+            setRawMessage(true);
+            setMaxWriteMsgSize(4096);
+            auto raw = std::make_shared<RawWsStream>(
+                boost::beast::websocket::stream<boost::beast::tcp_stream>(transport));
+            setWsStreamDelegate(std::make_shared<WsStreamDelegate>(std::move(raw)));
+        }
+
+        Json::Value nextFrame()
+        {
+            BOOST_REQUIRE(!m_writeQueue.empty());
+            auto message = m_writeQueue.front();
+            m_writeQueue.pop();
+            Json::Reader reader;
+            Json::Value response;
+            BOOST_REQUIRE(reader.parse(
+                std::string(message->buffer.begin(), message->buffer.end()), response));
+            return response;
+        }
+
+        void markDropped() { m_isDrop = true; }
+    };
+
+    // Leave the socket pumps queued. Running only the dispatcher gives deterministic FIFO
+    // observations and backpressure without network load or a timing dependency.
+    boost::asio::io_context transport;
+    boost::asio::io_context dispatch;
+    boost::asio::any_io_executor executor = boost::asio::make_strand(dispatch);
+    auto cutoff = std::make_shared<std::atomic<std::uint64_t>>(0);
+    auto rpc = std::make_shared<MockWeb3JsonRpcImpl>();
+    auto subscriptions = std::make_shared<Web3Subscribe>(rpc, cutoff, 2, 2);
+    rpc->setWeb3Subscribe(subscriptions);
+    Json::Value subscribe;
+    subscribe["params"].append("newPendingTransactions");
+    auto activate = [&](const WsSession::Ptr& session) {
+        auto id = subscriptions->onSubscribeRequest(subscribe, session);
+        subscriptions->activateSubscriptions({&id, 1});
+        return id;
+    };
+    auto unsubscribe = [&](const WsSession::Ptr& session, const std::string& id) {
+        Json::Value request;
+        request["params"].append(id);
+        return subscriptions->onUnsubscribeRequest(std::move(request), session);
+    };
+    auto check = [](QueuedSession& session, const std::string& id, const HashType& hash) {
+        auto frame = session.nextFrame();
+        BOOST_CHECK_EQUAL(frame["jsonrpc"].asString(), "2.0");
+        BOOST_CHECK_EQUAL(frame["method"].asString(), "eth_subscription");
+        BOOST_CHECK_EQUAL(frame["params"]["subscription"].asString(), id);
+        BOOST_CHECK_EQUAL(frame["params"]["result"].asString(), hash.hexPrefixed());
+    };
+    auto enqueue = [&](const HashType& hash) {
+        subscriptions->enqueuePendingTransaction(hash, cutoff->load(), executor);
+    };
+    auto send = [](const WsSession::Ptr& session) {
+        return [session](bytes payload, boost::beast::http::status) {
+            return session->asyncSendRawResponse(std::move(payload));
+        };
+    };
+    auto unsubscribeWithReply = [&](const WsSession::Ptr& session, const std::string& id) {
+        Json::Value request;
+        request["jsonrpc"] = "2.0";
+        request["id"] = 1;
+        request["method"] = "eth_unsubscribe";
+        request["params"].append(id);
+        rpc->onWebSocketRequest(request.toStyledString(), session, send(session));
+    };
+    auto drain = [&] {
+        dispatch.restart();
+        BOOST_CHECK_EQUAL(dispatch.run(), 1U);
+    };
+    auto const a = bcos::crypto::keccak256Hash(bcos::ref(bcos::bytes{1}));
+    auto const b = bcos::crypto::keccak256Hash(bcos::ref(bcos::bytes{2}));
+    auto const c = bcos::crypto::keccak256Hash(bcos::ref(bcos::bytes{3}));
+
+    auto old = std::make_shared<QueuedSession>(transport);
+    auto peer = std::make_shared<QueuedSession>(transport);
+    auto oldId = activate(old);
+    enqueue(a);
+    auto peerId = activate(peer);
+    enqueue(b);
+    drain();
+    check(*old, oldId, a);
+    check(*old, oldId, b);
+    check(*peer, peerId, b);
+    BOOST_CHECK_EQUAL(peer->writeQueueSize(), 0U);
+    BOOST_CHECK(!unsubscribe(peer, oldId));
+    old->markDropped();
+    subscriptions->onRemoveSubscribeBySession(old);
+    BOOST_CHECK(!subscriptions->isSubscriptionIdExists(oldId));
+    BOOST_CHECK(subscriptions->isSubscriptionIdExists(peerId));
+    BOOST_CHECK_THROW(activate(old), JsonRpcException);
+
+    // The third event overruns the dispatch FIFO. A later subscription is unaffected.
+    enqueue(a);
+    enqueue(b);
+    enqueue(c);
+    auto later = std::make_shared<QueuedSession>(transport);
+    auto laterId = activate(later);
+    drain();
+    BOOST_CHECK(peer->isClosing());
+    BOOST_CHECK(!subscriptions->isSubscriptionIdExists(peerId));
+    BOOST_CHECK(!later->isClosing());
+    BOOST_CHECK_EQUAL(later->writeQueueSize(), 0U);
+
+    // Two notifications fit in this socket's FIFO while the transport remains paused.
+    enqueue(a);
+    enqueue(b);
+    drain();
+    enqueue(c);
+    drain();
+    BOOST_CHECK(later->isClosing());
+    BOOST_CHECK_EQUAL(later->writeQueueSize(), 2U);
+    check(*later, laterId, a);
+    check(*later, laterId, b);
+    BOOST_CHECK_EQUAL(cutoff->load(), 0U);
+
+    auto reconnected = std::make_shared<QueuedSession>(transport);
+    auto id = activate(reconnected);
+    enqueue(c);
+    drain();
+    unsubscribeWithReply(reconnected, id);
+    check(*reconnected, id, c);
+    BOOST_CHECK(reconnected->nextFrame()["result"].asBool());
+    BOOST_CHECK_EQUAL(reconnected->writeQueueSize(), 0U);
+    BOOST_CHECK_EQUAL(cutoff->load(), 0U);
+    id = activate(reconnected);
+    enqueue(a);
+    unsubscribeWithReply(reconnected, id);
+    id = activate(reconnected);
+    drain();
+    BOOST_CHECK(reconnected->nextFrame()["result"].asBool());
+    BOOST_CHECK_EQUAL(reconnected->writeQueueSize(), 0U);
+
+    // An overflowing old subscription cannot close the same socket after it re-subscribes.
+    enqueue(a);
+    enqueue(b);
+    enqueue(c);
+    BOOST_CHECK(unsubscribe(reconnected, id));
+    id = activate(reconnected);
+    drain();
+    BOOST_CHECK(!reconnected->isClosing());
+    BOOST_CHECK_EQUAL(reconnected->writeQueueSize(), 0U);
+    enqueue(b);
+    drain();
+    check(*reconnected, id, b);
+    BOOST_CHECK(unsubscribe(reconnected, id));
+
+    // A normal mixed batch can exceed a small frame limit. The actual raw enqueue reports
+    // failure and the unconfirmed ID must disappear rather than activating without an ACK.
+    boost::asio::io_context ackTransport;
+    auto ackSession = std::make_shared<QueuedSession>(ackTransport);
+    ackSession->setMaxWriteMsgSize(96);
+    bool senderCalled = false;
+    rpc->onWebSocketRequest(
+        R"([{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newPendingTransactions"]},
+            {"jsonrpc":"2.0","id":3,"method":"web3_clientVersion","params":[]}])",
+        ackSession, [&](bytes payload, boost::beast::http::status status) {
+            senderCalled = true;
+            BOOST_CHECK_GT(payload.size(), 96U);
+            Json::Reader reader;
+            Json::Value response;
+            BOOST_REQUIRE(reader.parse(std::string(payload.begin(), payload.end()), response));
+            BOOST_REQUIRE_EQUAL(response.size(), 2U);
+            BOOST_CHECK(response[0U]["result"].isString());
+            BOOST_CHECK(response[1U]["result"].isString());
+            return send(ackSession)(std::move(payload), status);
+        });
+    BOOST_CHECK(!senderCalled);
+    BOOST_CHECK_EQUAL(ackTransport.poll_one(), 1U);
+    BOOST_CHECK(senderCalled);
+    BOOST_CHECK_EQUAL(ackSession->writeQueueSize(), 0U);
+    BOOST_CHECK_EQUAL(cutoff->load(), 0U);
+    BOOST_CHECK(subscriptions->subscriptions().empty());
+    BOOST_CHECK(subscriptions->endpoint2SubscriptionIds().empty());
+
+    ackTransport.restart();
+    ackSession->setMaxWriteMsgSize(4096);
+    rpc->onWebSocketRequest(
+        R"({"jsonrpc":"2.0","id":4,"method":"eth_subscribe","params":["newPendingTransactions"]})",
+        ackSession, send(ackSession));
+    BOOST_CHECK_EQUAL(ackSession->writeQueueSize(), 0U);
+    BOOST_CHECK_EQUAL(cutoff->load(), 0U);
+    // Run the ACK handler only. The next handler on this executor may consume the ACK.
+    BOOST_CHECK_EQUAL(ackTransport.poll_one(), 1U);
+    BOOST_CHECK_NE(cutoff->load(), 0U);
+    auto recovered = ackSession->nextFrame()["result"].asString();
+    BOOST_REQUIRE(!recovered.empty());
+    BOOST_CHECK_EQUAL(cutoff->load(), subscriptions->subscriptions().at(recovered).sequence);
+    BOOST_CHECK(unsubscribe(ackSession, recovered));
+    BOOST_CHECK_EQUAL(cutoff->load(), 0U);
+    BOOST_CHECK(subscriptions->subscriptions().empty());
 }
 
 BOOST_AUTO_TEST_CASE(testIsSubscribeRequest)
@@ -264,7 +513,7 @@ BOOST_AUTO_TEST_CASE(testOnSubscribeRequest)
     BOOST_CHECK(!responseJson["result"].asString().empty());
 
     BOOST_CHECK(web3Subscribe->endpoint2SubscriptionIds().contains(mockSession->endPoint()));
-    BOOST_CHECK(web3Subscribe->newHeads2Session().contains(responseJson["result"].asString()));
+    BOOST_CHECK(web3Subscribe->subscriptions().contains(responseJson["result"].asString()));
     BOOST_CHECK(web3Subscribe->isSubscriptionIdExists(responseJson["result"].asString()));
 
     // Test pending transactions subscription
@@ -351,7 +600,7 @@ BOOST_AUTO_TEST_CASE(testOnUnsubscribeRequest)
 
     Json::Reader reader;
 
-    const auto& newHeads2Session = web3Subscribe->newHeads2Session();
+    const auto& newHeads2Session = web3Subscribe->subscriptions();
     const auto& endpoint2SubscriptionIds = web3Subscribe->endpoint2SubscriptionIds();
     BOOST_CHECK(newHeads2Session.empty());
     BOOST_CHECK(endpoint2SubscriptionIds.empty());
@@ -634,7 +883,7 @@ BOOST_AUTO_TEST_CASE(testOnRemoveSubscribeBySession)
 
     Json::Reader reader;
 
-    const auto& newHeads2Session = web3Subscribe->newHeads2Session();
+    const auto& newHeads2Session = web3Subscribe->subscriptions();
     const auto& endpoint2SubscriptionIds = web3Subscribe->endpoint2SubscriptionIds();
     BOOST_CHECK(newHeads2Session.empty());
     BOOST_CHECK(endpoint2SubscriptionIds.empty());

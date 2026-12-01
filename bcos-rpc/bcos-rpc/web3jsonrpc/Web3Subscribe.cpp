@@ -26,8 +26,18 @@
 #include "bcos-rpc/web3jsonrpc/utils/util.h"
 #include "bcos-task/Wait.h"
 #include <boost/asio/post.hpp>
+#include <algorithm>
 
 using namespace bcos::rpc;
+
+Web3Subscribe::~Web3Subscribe()
+{
+    if (m_pendingAdmissionCutoff)
+    {
+        m_pendingAdmissionCutoff->store(0, std::memory_order_release);
+    }
+    WEB3_LOG(INFO) << LOG_KV("[DELOBJ][Web3Subscribe]", this);
+}
 
 /**
  * @brief onSubscribeRequest
@@ -35,18 +45,30 @@ using namespace bcos::rpc;
 std::string Web3Subscribe::onSubscribeRequest(
     Json::Value request, std::shared_ptr<bcos::boostssl::ws::WsSession> session)
 {
-    std::string method = request["params"][0].asString();
-    if (method == SUBSCRIBE_TYPE_NEW_HEADS)
+    const auto& params = request["params"];
+    if (!params.isArray() || params.empty() || !params[0U].isString())
     {
-        return onSubscribeNewHeads(std::move(request), std::move(session));
-    }
-    else
-    {
-        WEB3_LOG(INFO) << LOG_BADGE("onSubscribeRequest")
-                       << LOG_DESC("Unsupported eth_subscribe method") << LOG_KV("method", method)
-                       << LOG_KV("request", printJson(request));
         BOOST_THROW_EXCEPTION(JsonRpcException(InvalidRequest, "Unsupported eth_subscribe method"));
     }
+    auto const method = params[0U].asString();
+    if (method == SUBSCRIBE_TYPE_NEW_HEADS)
+    {
+        return addSubscription(SubscriptionType::NewHeads, std::move(session));
+    }
+    if (method == SUBSCRIBE_TYPE_PENDING_TRANSACTIONS && m_pendingAdmissionCutoff)
+    {
+        if (params.size() > 2 ||
+            (params.size() == 2 && (!params[1U].isBool() || params[1U].asBool())))
+        {
+            BOOST_THROW_EXCEPTION(JsonRpcException(
+                InvalidParams, "newPendingTransactions supports only transaction hashes"));
+        }
+        return addSubscription(SubscriptionType::PendingTransactions, std::move(session));
+    }
+    WEB3_LOG(INFO) << LOG_BADGE("onSubscribeRequest")
+                   << LOG_DESC("Unsupported eth_subscribe method") << LOG_KV("method", method)
+                   << LOG_KV("request", printJson(request));
+    BOOST_THROW_EXCEPTION(JsonRpcException(InvalidRequest, "Unsupported eth_subscribe method"));
 }
 
 /**
@@ -61,17 +83,14 @@ bool Web3Subscribe::onUnsubscribeRequest(
     bool unsubResult = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        auto result = m_newHeads2Session.erase(subscriptionId);
-        auto it = m_endpoint2SubscriptionIds.find(endpoint);
-        if (it != m_endpoint2SubscriptionIds.end())
+        auto subscription = m_subscriptions.find(subscriptionId);
+        if (subscription != m_subscriptions.end() &&
+            (subscription->second.type != SubscriptionType::PendingTransactions ||
+                subscription->second.session == session))
         {
-            it->second.erase(subscriptionId);
-            if (it->second.empty())
-            {
-                m_endpoint2SubscriptionIds.erase(it);
-            }
+            eraseSubscriptionAndEndpoint(subscription);
+            unsubResult = true;
         }
-        unsubResult = result > 0;
     }
 
     WEB3_LOG(INFO) << LOG_BADGE("onUnsubscribeRequest") << LOG_KV("subscriptionId", subscriptionId)
@@ -79,37 +98,98 @@ bool Web3Subscribe::onUnsubscribeRequest(
     return unsubResult;
 }
 
-std::string Web3Subscribe::onSubscribeNewHeads(
-    Json::Value request, std::shared_ptr<bcos::boostssl::ws::WsSession> session)
+std::string Web3Subscribe::addSubscription(
+    SubscriptionType type, std::shared_ptr<bcos::boostssl::ws::WsSession> session)
 {
     std::string subscriptionId = generateSubscriptionId();
     auto endpoint = session->endPoint();
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_newHeads2Session[subscriptionId] = {std::move(session)};
+        if (session->isClosing())
+        {
+            BOOST_THROW_EXCEPTION(JsonRpcException(InvalidRequest, "WebSocket session is closed"));
+        }
+        m_subscriptions.emplace(subscriptionId, Subscription{type, std::move(session)});
         m_endpoint2SubscriptionIds[endpoint].insert(subscriptionId);
     }
 
-    WEB3_LOG(INFO) << LOG_BADGE("onSubscribeNewHeads") << LOG_KV("subscriptionId", subscriptionId)
+    WEB3_LOG(INFO) << LOG_BADGE("addSubscription") << LOG_KV("subscriptionId", subscriptionId)
                    << LOG_KV("session", endpoint);
 
     return subscriptionId;
 }
 
-void Web3Subscribe::activateNewHeadSubscriptions(std::span<const std::string> subscriptionIds)
+void Web3Subscribe::activateSubscriptions(std::span<const std::string> subscriptionIds)
 {
     std::lock_guard lock(m_mutex);
+    std::uint64_t cutoff = 0;
     for (auto const& id : subscriptionIds)
     {
-        auto it = m_newHeads2Session.find(id);
-        if (it != m_newHeads2Session.end() && it->second.sequence == 0)
+        auto it = m_subscriptions.find(id);
+        if (it != m_subscriptions.end() && it->second.sequence == 0 &&
+            !it->second.session->isClosing())
         {
             it->second.sequence = ++m_subscriptionSequence;
+            if (it->second.type == SubscriptionType::PendingTransactions)
+            {
+                ++m_activePendingSubscriptions;
+                cutoff = it->second.sequence;
+            }
+            else
+            {
+                ++m_activeHeadSubscriptions;
+            }
         }
+    }
+    if (cutoff != 0)
+    {
+        m_pendingAdmissionCutoff->store(cutoff, std::memory_order_release);
     }
 }
 
+void Web3Subscribe::eraseSubscription(Subscriptions::iterator subscription)
+{
+    if (subscription->second.sequence != 0)
+    {
+        if (subscription->second.type == SubscriptionType::NewHeads)
+        {
+            --m_activeHeadSubscriptions;
+        }
+        else if (--m_activePendingSubscriptions == 0)
+        {
+            m_pendingAdmissionCutoff->store(0, std::memory_order_release);
+        }
+    }
+    m_subscriptions.erase(subscription);
+}
+
+void Web3Subscribe::eraseSubscriptionAndEndpoint(Subscriptions::iterator subscription)
+{
+    auto endpoint = m_endpoint2SubscriptionIds.find(subscription->second.session->endPoint());
+    if (endpoint != m_endpoint2SubscriptionIds.end())
+    {
+        endpoint->second.erase(subscription->first);
+        if (endpoint->second.empty())
+        {
+            m_endpoint2SubscriptionIds.erase(endpoint);
+        }
+    }
+    eraseSubscription(subscription);
+}
+
+void Web3Subscribe::discardUnconfirmedSubscriptions(std::span<const std::string> subscriptionIds)
+{
+    std::lock_guard lock(m_mutex);
+    for (const auto& id : subscriptionIds)
+    {
+        auto subscription = m_subscriptions.find(id);
+        if (subscription != m_subscriptions.end() && subscription->second.sequence == 0)
+        {
+            eraseSubscriptionAndEndpoint(subscription);
+        }
+    }
+}
 
 void Web3Subscribe::onRemoveSubscribeBySession(
     std::shared_ptr<bcos::boostssl::ws::WsSession> session)
@@ -121,11 +201,23 @@ void Web3Subscribe::onRemoveSubscribeBySession(
         auto it = m_endpoint2SubscriptionIds.find(endpoint);
         if (it != m_endpoint2SubscriptionIds.end())
         {
-            for (const auto& subscriptionId : it->second)
+            std::erase_if(it->second, [&](const std::string& subscriptionId) {
+                auto subscription = m_subscriptions.find(subscriptionId);
+                if (subscription == m_subscriptions.end())
+                {
+                    return true;
+                }
+                if (subscription->second.session != session)
+                {
+                    return false;
+                }
+                eraseSubscription(subscription);
+                return true;
+            });
+            if (it->second.empty())
             {
-                m_newHeads2Session.erase(subscriptionId);
+                m_endpoint2SubscriptionIds.erase(it);
             }
-            m_endpoint2SubscriptionIds.erase(it);
         }
     }
 
@@ -135,14 +227,16 @@ void Web3Subscribe::onRemoveSubscribeBySession(
         << LOG_KV("session", endpoint);
 }
 
-Web3Subscribe::Sessions Web3Subscribe::headSessions(std::uint64_t through)
+Web3Subscribe::Sessions Web3Subscribe::activeSessions(SubscriptionType type, std::uint64_t through)
 {
     std::lock_guard lock(m_mutex);
     Sessions sessions;
-    sessions.reserve(m_newHeads2Session.size());
-    for (const auto& [id, subscription] : m_newHeads2Session)
+    sessions.reserve(type == SubscriptionType::NewHeads ? m_activeHeadSubscriptions :
+                                                          m_activePendingSubscriptions);
+    for (const auto& [id, subscription] : m_subscriptions)
     {
-        if (subscription.sequence != 0 && subscription.sequence <= through)
+        if (subscription.type == type && subscription.sequence != 0 &&
+            subscription.sequence <= through)
         {
             sessions.emplace_back(id, subscription.session);
         }
@@ -150,12 +244,18 @@ Web3Subscribe::Sessions Web3Subscribe::headSessions(std::uint64_t through)
     return sessions;
 }
 
-void Web3Subscribe::broadcastHead(const Sessions& sessions, Json::Value header)
+Json::Value Web3Subscribe::subscriptionResponse(Json::Value result)
 {
     Json::Value response;
     response["jsonrpc"] = "2.0";
     response["method"] = "eth_subscription";
-    response["params"]["result"] = std::move(header);
+    response["params"]["result"] = std::move(result);
+    return response;
+}
+
+void Web3Subscribe::broadcast(const Sessions& sessions, Json::Value result)
+{
+    auto response = subscriptionResponse(std::move(result));
     for (const auto& [subscriptionId, session] : sessions)
     {
         response["params"]["subscription"] = subscriptionId;
@@ -173,7 +273,7 @@ void Web3Subscribe::enqueueNewHead(
     std::uint64_t subscriptionCutoff;
     {
         std::lock_guard lock(m_mutex);
-        if (m_newHeads2Session.empty())
+        if (m_activeHeadSubscriptions == 0)
         {
             return;
         }
@@ -188,12 +288,13 @@ void Web3Subscribe::enqueueNewHead(
             {
                 return;
             }
-            auto sessions = subscriber->headSessions(subscriptionCutoff);
+            auto sessions =
+                subscriber->activeSessions(SubscriptionType::NewHeads, subscriptionCutoff);
             if (!sessions.empty())
             {
                 Json::Value result;
                 combineBlockHeaderResponse(result, *header);
-                broadcastHead(sessions, std::move(result));
+                broadcast(sessions, std::move(result));
             }
         }
         catch (...)
@@ -205,9 +306,167 @@ void Web3Subscribe::enqueueNewHead(
     });
 }
 
+void Web3Subscribe::enqueuePendingTransaction(const bcos::crypto::HashType& hash,
+    std::uint64_t subscriptionCutoff, const boost::asio::any_io_executor& executor)
+{
+    std::lock_guard lock(m_pendingDispatchMutex);
+    if (m_pendingOverflowCutoff != 0 || m_pendingTransactions.size() >= m_pendingDispatchLimit)
+    {
+        // An overflowing stream cannot deliver a complete sequence. Keep the newest affected
+        // cutoff so the drain closes those sockets, and never replay the lost admissions.
+        m_pendingOverflowCutoff = std::max(m_pendingOverflowCutoff, subscriptionCutoff);
+        m_pendingTransactions.clear();
+    }
+    else
+    {
+        m_pendingTransactions.push_back({hash, subscriptionCutoff});
+    }
+    if (!m_pendingDrainScheduled)
+    {
+        schedulePendingDrain(executor);
+    }
+}
+
+void Web3Subscribe::schedulePendingDrain(const boost::asio::any_io_executor& executor)
+{
+    boost::asio::post(executor, [weak = weak_from_this(), executor] {
+        if (auto subscriber = weak.lock())
+        {
+            subscriber->drainPendingTransactions(executor);
+        }
+    });
+    m_pendingDrainScheduled = true;
+}
+
+void Web3Subscribe::drainPendingTransactions(const boost::asio::any_io_executor& executor)
+{
+    try
+    {
+        // Yield between batches so the socket write pumps and other I/O can run.
+        constexpr std::size_t batchSize = 32;
+        for (std::size_t index = 0; index < batchSize; ++index)
+        {
+            PendingTransaction transaction;
+            std::uint64_t overflowCutoff;
+            {
+                std::lock_guard lock(m_pendingDispatchMutex);
+                overflowCutoff = std::exchange(m_pendingOverflowCutoff, 0);
+                if (overflowCutoff == 0)
+                {
+                    if (m_pendingTransactions.empty())
+                    {
+                        m_pendingDrainScheduled = false;
+                        return;
+                    }
+                    transaction = m_pendingTransactions.front();
+                    m_pendingTransactions.pop_front();
+                }
+            }
+            if (overflowCutoff != 0)
+            {
+                WEB3_LOG(WARNING)
+                    << LOG_BADGE("drainPendingTransactions")
+                    << LOG_DESC("pending notification queue full; closing affected sockets")
+                    << LOG_KV("limit", m_pendingDispatchLimit);
+                for (const auto& [id, session] :
+                    activeSessions(SubscriptionType::PendingTransactions, overflowCutoff))
+                {
+                    closePendingSession(id, session, overflowCutoff);
+                }
+            }
+            else
+            {
+                publishPendingTransaction(transaction);
+            }
+        }
+
+        std::lock_guard lock(m_pendingDispatchMutex);
+        if (m_pendingTransactions.empty() && m_pendingOverflowCutoff == 0)
+        {
+            m_pendingDrainScheduled = false;
+            return;
+        }
+        schedulePendingDrain(executor);
+    }
+    catch (...)
+    {
+        {
+            std::lock_guard lock(m_pendingDispatchMutex);
+            m_pendingDrainScheduled = false;
+        }
+        WEB3_LOG(WARNING) << LOG_BADGE("drainPendingTransactions")
+                          << LOG_DESC("cannot drain pending transaction notifications")
+                          << LOG_KV("error", boost::current_exception_diagnostic_information());
+    }
+}
+
+void Web3Subscribe::publishPendingTransaction(const PendingTransaction& transaction)
+{
+    auto sessions =
+        activeSessions(SubscriptionType::PendingTransactions, transaction.subscriptionCutoff);
+    if (sessions.empty())
+    {
+        return;
+    }
+    auto response = subscriptionResponse(transaction.hash.hexPrefixed());
+    for (const auto& [id, session] : sessions)
+    {
+        response["params"]["subscription"] = id;
+        auto payload = toBytesResponse(response);
+        bool queued;
+        {
+            // A canceled ID cannot be appended after its unsubscribe reply. Serialize the
+            // event beforehand and schedule its socket pump after releasing this lock.
+            std::lock_guard lock(m_mutex);
+            if (!isActivePendingSubscriptionLocked(id, session, transaction.subscriptionCutoff))
+            {
+                continue;
+            }
+            queued = session->enqueueRawNotification(std::move(payload), m_pendingWriteLimit);
+        }
+        if (queued)
+        {
+            session->scheduleBoundedWritePump();
+        }
+        else if (closePendingSession(id, session, transaction.subscriptionCutoff))
+        {
+            WEB3_LOG(WARNING) << LOG_BADGE("publishPendingTransaction")
+                              << LOG_DESC("cannot enqueue pending notification; closing socket")
+                              << LOG_KV("endpoint", session->endPoint())
+                              << LOG_KV("writeQueueLimit", m_pendingWriteLimit);
+        }
+    }
+}
+
+bool Web3Subscribe::isActivePendingSubscriptionLocked(const std::string& id,
+    const std::shared_ptr<bcos::boostssl::ws::WsSession>& session,
+    std::uint64_t subscriptionCutoff) const
+{
+    auto it = m_subscriptions.find(id);
+    return it != m_subscriptions.end() &&
+           it->second.type == SubscriptionType::PendingTransactions &&
+           it->second.session == session && it->second.sequence != 0 &&
+           it->second.sequence <= subscriptionCutoff && !session->isClosing();
+}
+
+bool Web3Subscribe::closePendingSession(const std::string& id,
+    const std::shared_ptr<bcos::boostssl::ws::WsSession>& session, std::uint64_t subscriptionCutoff)
+{
+    {
+        std::lock_guard lock(m_mutex);
+        if (!isActivePendingSubscriptionLocked(id, session, subscriptionCutoff))
+        {
+            return false;
+        }
+        session->asyncDrop(bcos::boostssl::ws::WsError::MessageOverflow);
+    }
+    onRemoveSubscribeBySession(session);
+    return true;
+}
+
 void Web3Subscribe::onNewBlock(int64_t blockNumber)
 {
-    auto sessions = headSessions();
+    auto sessions = activeSessions(SubscriptionType::NewHeads);
     if (sessions.empty())
     {
         return;
@@ -238,7 +497,7 @@ void Web3Subscribe::onNewBlock(int64_t blockNumber)
                 result["result"].removeMember("transactions");
             }
 
-            broadcastHead(sessions, std::move(result["result"]));
+            broadcast(sessions, std::move(result["result"]));
         }
         catch (...)
         {
