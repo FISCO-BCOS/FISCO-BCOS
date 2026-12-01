@@ -2551,7 +2551,7 @@ BOOST_AUTO_TEST_CASE(successfulSystemConfigAndTables)
                 },
                 number);
 
-            const protocol::TwoPCParams params{.number = number};
+            const protocol::TwoPCParams params{.number = number, .primaryKey = {}};
             std::promise<Error::Ptr> prepared;
             env.executor->prepare(
                 params, [&prepared](Error::Ptr error) { prepared.set_value(std::move(error)); });
