@@ -64,6 +64,41 @@ BOOST_AUTO_TEST_CASE(admittedTransactionReportsNone)
     BOOST_CHECK(pool.tryAdd(makeTryAddTx(c_sender, "0")) == TransactionStatus::AlreadyInTxPool);
 }
 
+BOOST_AUTO_TEST_CASE(pendingAdmissionsKeepBoundedOrderedHistory)
+{
+    MemPoolImpl pool;
+    auto const old = makeTryAddTx(c_sender, "0");
+    BOOST_REQUIRE(pool.tryAdd(old) == TransactionStatus::None);
+    auto const first = pool.pendingAdmissionCursor();
+    BOOST_REQUIRE(pool.pendingAdmissions(first).has_value());
+    BOOST_CHECK(pool.pendingAdmissions(first)->empty());
+
+    auto const capacity = MemPoolImpl::PENDING_ADMISSION_HISTORY_CAPACITY;
+    std::vector<HashType> admitted;
+    for (size_t i = 1; i <= capacity + 1; ++i)
+    {
+        auto tx = makeTryAddTx(c_sender, std::to_string(i));
+        admitted.emplace_back(tx->hash());
+        BOOST_REQUIRE(pool.tryAdd(std::move(tx)) == TransactionStatus::None);
+    }
+    BOOST_CHECK(pool.tryAdd(old) == TransactionStatus::AlreadyInTxPool);
+    BOOST_CHECK(pool.tryAdd(makeTryAddTx(c_sender, "1", "another value")) ==
+                TransactionStatus::NonceCheckFail);
+    pool.removeByHash(std::span<const HashType>(admitted).last(1));
+    BOOST_CHECK(!pool.pendingAdmissions(first));
+    auto const retained = pool.pendingAdmissions(first + 1);
+    BOOST_REQUIRE(retained.has_value());
+    BOOST_CHECK_EQUAL_COLLECTIONS(
+        retained->begin(), retained->end(), admitted.begin() + 1, admitted.end());
+    auto const resumed = pool.pendingAdmissionCursor();
+    BOOST_CHECK_EQUAL(resumed, first + admitted.size());
+    auto const next = makeTryAddTx(c_sender, std::to_string(capacity + 2));
+    BOOST_REQUIRE(pool.tryAdd(next) == TransactionStatus::None);
+    auto const changes = pool.pendingAdmissions(resumed);
+    BOOST_REQUIRE(changes.has_value());
+    BOOST_CHECK(*changes == std::vector<HashType>{next->hash()});
+}
+
 BOOST_AUTO_TEST_CASE(hexAndDecimalNoncesAreTheSameNonce)
 {
     // Web3 transactions carry "0x"-prefixed nonces and BCOS ones decimal; TransactionData parses
