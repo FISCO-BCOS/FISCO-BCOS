@@ -1569,12 +1569,14 @@ task::Task<void> EthEndpoint::sendRawTransaction(const Json::Value& request, Jso
 
 task::Task<void> EthEndpoint::call(const Json::Value& request, Json::Value& response)
 {
-    co_await call(request, response, nullptr, false);
+    PreparedCall prepared;
+    co_await call(
+        request, response, nullptr, false, nullptr, request[1U].isObject() ? &prepared : nullptr);
 }
 task::Task<void> EthEndpoint::call(const Json::Value& request, Json::Value& response, u256* gasUsed,
-    bool isEstimate, uint64_t* budgetUsed)
+    bool isEstimate, uint64_t* budgetUsed, PreparedCall* prepared)
 {
-    // params: transaction(TX), blockNumber(QTY|TAG)
+    // params: transaction(TX), block selector (QTY|TAG|HASH|OBJECT)
     // result: data(DATA)
     auto scheduler = m_nodeService->scheduler();
     if (!scheduler)
@@ -1591,6 +1593,11 @@ task::Task<void> EthEndpoint::call(const Json::Value& request, Json::Value& resp
         BOOST_THROW_EXCEPTION(JsonRpcException(
             JsonRpcError::InternalError, "Ledger not available for eth_estimateGas"));
     }
+    if (prepared && !ledger)
+    {
+        BOOST_THROW_EXCEPTION(
+            JsonRpcException(JsonRpcError::InternalError, "Ledger not available for eth_call"));
+    }
     auto [valid, call] = decodeCallRequest(request[0U]);
     if (!valid)
     {
@@ -1603,37 +1610,54 @@ task::Task<void> EthEndpoint::call(const Json::Value& request, Json::Value& resp
     {
         call.gas = c_ethCallGasCap;
     }
-    auto const blockTag = toView(request[1U]);
-    auto const [blockNumber, head] = co_await getBlockNumberAndHeadByTag(blockTag);
-    if (!isEstimate)
+    auto const& selector = request[1U];
+    std::shared_ptr<NodeService::StateStorage> selectedStorage;
+    std::tuple<protocol::BlockNumber, protocol::BlockNumber> target;
+    if (prepared)
+    {
+        if (!prepared->block)
+        {
+            auto selected = co_await selectStateBlock(selector);
+            prepared->block = std::move(selected.state.block);
+            prepared->head = selected.head;
+            selectedStorage = std::move(selected.state.stateStorage);
+        }
+        target = {prepared->block->blockHeader()->number(), prepared->head};
+    }
+    else
+    {
+        target = co_await getBlockNumberAndHeadByTag(toView(selector));
+    }
+    auto const [blockNumber, head] = target;
+    if (!prepared && !isEstimate)
     {
         requireExecutionStateBlock(*m_nodeService, blockNumber, head);
     }
-    auto const isLatest = std::cmp_equal(head, blockNumber);
+    auto const isLatest = !prepared && std::cmp_equal(head, blockNumber);
     if (c_fileLogLevel == TRACE)
     {
         WEB3_LOG(TRACE) << LOG_DESC("eth_call") << LOG_KV("call", call)
-                        << LOG_KV("blockTag", blockTag) << LOG_KV("blockNumber", blockNumber);
+                        << LOG_KV("blockTag", printJson(selector))
+                        << LOG_KV("blockNumber", blockNumber);
     }
     bool const needsGasDefault = !call.gas.has_value() || call.gas.value() == 0;
     std::optional<uint64_t> chainBlockGasLimit;
     if (isEstimate)
     {
-        bcos::protocol::Block::Ptr block;
-        try
+        auto block = prepared ? prepared->block : nullptr;
+        if (!prepared)
         {
-            block = co_await canonicalBlockByNumber(*m_nodeService, blockNumber, ledger::HEADER);
-        }
-        catch (bcos::Error const& e)
-        {
-            // Some ledger implementations report a missing block as an error rather than a
-            // null block: keep the refusal below as the caller's answer instead of leaking the
-            // raw ledger exception as a bare -32603. Logged because that refusal is generic —
-            // without this line a storage fault and a genuinely absent block look identical to
-            // an operator, and the error object is the only place the cause exists.
-            WEB3_LOG(WARNING) << LOG_DESC("eth_estimateGas: reading the target block failed")
-                              << LOG_KV("blockNumber", blockNumber)
-                              << LOG_KV("error", e.errorMessage());
+            try
+            {
+                block =
+                    co_await canonicalBlockByNumber(*m_nodeService, blockNumber, ledger::HEADER);
+            }
+            catch (bcos::Error const& e)
+            {
+                WEB3_LOG(WARNING) << LOG_DESC("eth_estimateGas: reading the target block failed")
+                                  << LOG_KV("blockNumber", blockNumber)
+                                  << LOG_KV("error", e.errorMessage());
+            }
         }
         auto headerLimitFits = false;
         uint64_t headerLimit = 0;
@@ -1667,8 +1691,10 @@ task::Task<void> EthEndpoint::call(const Json::Value& request, Json::Value& resp
         uint64_t headerLimit = 0;
         if (ledger)
         {
-            if (auto block =
-                    co_await canonicalBlockByNumber(*m_nodeService, blockNumber, ledger::HEADER))
+            auto block = prepared ? prepared->block :
+                                    co_await canonicalBlockByNumber(
+                                        *m_nodeService, blockNumber, ledger::HEADER);
+            if (block)
             {
                 headerReadable = true;
                 auto const limit = block->blockHeader()->gasLimit();
@@ -1704,10 +1730,13 @@ task::Task<void> EthEndpoint::call(const Json::Value& request, Json::Value& resp
         // and clients (ethers/viem) send an EIP-55 mixed-case `from` — normalize the lookup key
         // the same way every other address lookup in this file does, or the read misses and the
         // call falls back to the state nonce (NONCE_TOO_LOW for an in-flight sender).
-        auto lookupAddress = std::string(bcos::precompiled::trimHexPrefix(call.from.value()));
-        boost::algorithm::to_lower(lookupAddress);
-        pendingNonce = CallRequest::nonceFromPendingEntry(
-            co_await scheduler->getPendingStorageAt(lookupAddress, "nonce", 0));
+        if (!prepared)
+        {
+            auto lookupAddress = std::string(bcos::precompiled::trimHexPrefix(call.from.value()));
+            boost::algorithm::to_lower(lookupAddress);
+            pendingNonce = CallRequest::nonceFromPendingEntry(
+                co_await scheduler->getPendingStorageAt(lookupAddress, "nonce", 0));
+        }
     }
     auto tx = call.takeToTransaction(m_nodeService->blockFactory()->transactionFactory(),
         std::move(pendingNonce), chainBlockGasLimit);
@@ -1725,39 +1754,14 @@ task::Task<void> EthEndpoint::call(const Json::Value& request, Json::Value& resp
         // executes against that block's state; disengaged keeps the latest-state call().
         std::optional<protocol::BlockNumber> m_historicalBlock;
         Error::Ptr m_error;
-        Json::Value& m_response;
-        u256* m_gasUsed;
+        protocol::TransactionReceipt::Ptr m_receipt;
 
         constexpr static bool await_ready() noexcept { return false; }
         void await_suspend(std::coroutine_handle<> handle)
         {
-            auto callback = [this, handle](Error::Ptr&& error, auto&& result) {
-                if (error)
-                {
-                    m_error = std::move(error);
-                }
-                else
-                {
-                    auto output = toHexStringWithPrefix(result->output());
-                    if (result->status() == static_cast<int32_t>(protocol::TransactionStatus::None))
-                    {
-                        m_response["jsonrpc"] = "2.0";
-                        m_response["result"] = output;
-                    }
-                    else
-                    {
-                        m_response["jsonrpc"] = "2.0";
-                        m_response["error"] = callFailureError(
-                            static_cast<protocol::TransactionStatus>(result->status()),
-                            result->message(), result->output(), std::move(output));
-                    }
-
-                    if (m_gasUsed)
-                    {
-                        *m_gasUsed = result->gasUsed();
-                    }
-                }
-
+            auto callback = [this, handle](Error::Ptr&& error, auto&& receipt) {
+                m_error = std::move(error);
+                m_receipt = std::move(receipt);
                 handle.resume();
             };
             if (m_historicalBlock)
@@ -1769,25 +1773,44 @@ task::Task<void> EthEndpoint::call(const Json::Value& request, Json::Value& resp
                 m_scheduler.call(m_tx, std::move(callback));
             }
         }
-        void await_resume()
+        protocol::TransactionReceipt::Ptr await_resume()
         {
             if (m_error)
             {
                 BOOST_THROW_EXCEPTION(*m_error);
             }
+            return std::move(m_receipt);
         }
-    } awaitable{.m_scheduler = *scheduler,
-        .m_tx = tx,
-        .m_historicalBlock = isLatest ? std::nullopt : std::make_optional(blockNumber),
-        .m_error = {},
-        .m_response = response,
-        .m_gasUsed = gasUsed};
+    };
+    protocol::TransactionReceipt::Ptr receipt;
     try
     {
-        co_await awaitable;
+        if (prepared)
+        {
+            if (!prepared->execute)
+            {
+                prepared->execute = co_await scheduler->prepareCallAtState(
+                    prepared->block->blockHeader(), std::move(selectedStorage));
+            }
+            receipt = co_await prepared->execute(std::move(tx));
+        }
+        else
+        {
+            Awaitable awaitable{.m_scheduler = *scheduler,
+                .m_tx = tx,
+                .m_historicalBlock = isLatest ? std::nullopt : std::make_optional(blockNumber),
+                .m_error = {},
+                .m_receipt = {}};
+            receipt = co_await awaitable;
+        }
     }
     catch (bcos::Error const& e)
     {
+        if (prepared && e.errorCode() == scheduler::SchedulerError::InvalidStatus)
+        {
+            BOOST_THROW_EXCEPTION(
+                JsonRpcException(EthHistoricalStateUnavailable, e.errorMessage()));
+        }
         // callAtBlock maps a pruned historical walk (missing root or internal node) to
         // MPTStateUnavailable; answer the same -32004 the five direct historical endpoints
         // produce. mptActive is certainly true — the same argument as mapPrunedMptWalk: the
@@ -1801,10 +1824,26 @@ task::Task<void> EthEndpoint::call(const Json::Value& request, Json::Value& resp
         }
         throw;
     }
+    auto output = toHexStringWithPrefix(receipt->output());
+    response["jsonrpc"] = "2.0";
+    if (receipt->status() == static_cast<int32_t>(protocol::TransactionStatus::None))
+    {
+        response["result"] = std::move(output);
+    }
+    else
+    {
+        response["error"] =
+            callFailureError(static_cast<protocol::TransactionStatus>(receipt->status()),
+                receipt->message(), receipt->output(), std::move(output));
+    }
+    if (gasUsed)
+    {
+        *gasUsed = receipt->gasUsed();
+    }
 }
 task::Task<void> EthEndpoint::estimateGas(const Json::Value& request, Json::Value& response)
 {
-    // params: transaction(TX), blockNumber(QTY|TAG)
+    // params: transaction(TX), block selector (QTY|TAG|HASH|OBJECT)
     // result: gas(QTY)
     // Resolving the block tag and sizing the gas cap both need the ledger: refuse up front
     // instead of dereferencing a null ledger, or silently substituting a constant gas cap.
@@ -1814,30 +1853,34 @@ task::Task<void> EthEndpoint::estimateGas(const Json::Value& request, Json::Valu
             JsonRpcError::InternalError, "Ledger not available for eth_estimateGas"));
     }
     auto const& tx = request[0U];
-    auto const blockTag = toView(request[1U]);
-    auto [blockNumber, _] = co_await getBlockNumberByTag(blockTag);
-    if (c_fileLogLevel == TRACE)
-    {
-        WEB3_LOG(TRACE) << LOG_DESC("eth_estimateGas") << LOG_KV("tx", printJson(tx))
-                        << LOG_KV("blockTag", blockTag) << LOG_KV("blockNumber", blockNumber);
-    }
+    auto const& selector = request[1U];
+    protocol::BlockNumber blockNumber = 0;
+    PreparedCall selectedCall;
+    auto* prepared = selector.isObject() ? &selectedCall : nullptr;
 
     u256 gasUsed;
     uint64_t ceiling = c_ethCallGasCap;
-    // Pin the resolved block on EVERY probe, this one included. Re-resolving the caller's tag per
-    // attempt would let the probes straddle a block boundary, and the loop's whole premise -- a
-    // failure at or below the ceiling failed because of the budget -- holds only within one state.
-    // Pinning the number the endpoint already resolved cannot change which block is targeted; it
-    // only stops call() re-resolving the tag.
-    //
-    // This probe starts on the live scheduler path (`isLatest` holds while the pinned number is
-    // still the head), and moves to the historical one as soon as the chain advances past it -- see
-    // the catch below, which is what handles that. The route change is real, not hypothetical: it
-    // is why every in-loop probe is wrapped.
+    // The first object probe prepares the selected snapshot for every following probe.
+    // Legacy selectors still pin the initially resolved height and keep the legacy dry-run path.
     Json::Value pinnedRequest = request;
-    pinnedRequest[1U] = toQuantity(blockNumber);
+    if (!prepared)
+    {
+        blockNumber = std::get<0>(co_await getBlockNumberByTag(toView(selector)));
+        pinnedRequest[1U] = toQuantity(blockNumber);
+    }
     Json::Value probe;
-    co_await call(pinnedRequest, probe, std::addressof(gasUsed), true, std::addressof(ceiling));
+    co_await call(
+        pinnedRequest, probe, std::addressof(gasUsed), true, std::addressof(ceiling), prepared);
+    if (prepared)
+    {
+        blockNumber = prepared->block->blockHeader()->number();
+    }
+    if (c_fileLogLevel == TRACE)
+    {
+        WEB3_LOG(TRACE) << LOG_DESC("eth_estimateGas") << LOG_KV("tx", printJson(tx))
+                        << LOG_KV("blockTag", printJson(selector))
+                        << LOG_KV("blockNumber", blockNumber);
+    }
 
     // A probe at the ceiling that fails is the caller's answer: it had the whole budget this node
     // is willing to execute for one request (the RPC gas cap bounds both paths), so more gas would
@@ -1894,10 +1937,8 @@ task::Task<void> EthEndpoint::estimateGas(const Json::Value& request, Json::Valu
     // The loop rests on one premise, stated as a premise and not as a fact: within one block
     // state, a budget at or below the ceiling that fails failed because of the budget -- the dry
     // run is free (no balance check, no base fee), so a larger budget cannot newly fail anything
-    // else. Every probe pins the same resolved block number, including the ceiling one above, so
-    // the premise holds across the probes even when the caller passed `latest`; it cannot hold for
-    // state that moves between them, which is why the answer is the least budget this endpoint
-    // *observed* succeeding rather than a guarantee about later blocks.
+    // else. Object selectors keep the same state on every probe. Legacy selectors keep the same
+    // block height through the existing scheduler path.
     uint64_t low = measured;  // highest budget known to fail; starts at the unprobed measurement
     uint64_t high = ceiling;  // lowest budget known to succeed (the ceiling probe above)
     bool lowFailed = false;
@@ -1934,7 +1975,7 @@ task::Task<void> EthEndpoint::estimateGas(const Json::Value& request, Json::Valu
         Json::Value attemptResponse;
         try
         {
-            co_await call(attempt, attemptResponse, nullptr, true);
+            co_await call(attempt, attemptResponse, nullptr, true, nullptr, prepared);
         }
         catch (std::exception const& e)
         {
