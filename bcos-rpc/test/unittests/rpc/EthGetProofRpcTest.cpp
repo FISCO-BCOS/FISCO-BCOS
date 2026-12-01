@@ -31,6 +31,7 @@
 #include <bcos-rpc/web3jsonrpc/utils/util.h>
 #include <bcos-task/Wait.h>
 #include <bcos-utilities/DataConvertUtility.h>
+#include <boost/algorithm/string/case_conv.hpp>
 #include <boost/test/unit_test.hpp>
 #include <future>
 #include <map>
@@ -429,11 +430,13 @@ BOOST_AUTO_TEST_CASE(UnknownHashReturnsBlockNotFound)
 // block's MessagePasser storage root and break the fault-proof output-root recomputation.
 BOOST_AUTO_TEST_CASE(ObjectBlockHashFormReturnsSameProofAsHash)
 {
-    // Capture the latest block hash BEFORE buildTrie (setStateRoot clears dataHash).
-    auto const latestHash = m_ledger->ledgerData().back()->blockHeader()->hash();
-
     buildTrie();
     wireReader();
+    // Keep the fake block's hash index consistent after buildTrie changed its state root.
+    auto const header = m_ledger->ledgerData().back()->blockHeader();
+    header->calculateHash(*cryptoSuite->hashImpl());
+    auto const latestHash = header->hash();
+    m_ledger->indexBlockHash(latestHash, header->number());
 
     Json::Value req;
     req["jsonrpc"] = "2.0";
@@ -443,7 +446,7 @@ BOOST_AUTO_TEST_CASE(ObjectBlockHashFormReturnsSameProofAsHash)
     params.append(address.hexPrefixed());
     params.append(Json::arrayValue);  // no storage keys
     Json::Value blockId(Json::objectValue);
-    blockId["blockHash"] = latestHash.hexPrefixed();
+    blockId["blockHash"] = "0x" + boost::algorithm::to_upper_copy(latestHash.hex());
     params.append(blockId);
     req["params"] = params;
 
@@ -462,9 +465,8 @@ BOOST_AUTO_TEST_CASE(ObjectBlockHashFormReturnsSameProofAsHash)
         respByHash["result"]["storageHash"].asString());
 }
 
-// The {"blockNumber": "0x…"} EIP-1898 object form must resolve identically to the plain
-// quantity/tag string, exercising the helper's blockNumber branch.
-BOOST_AUTO_TEST_CASE(ObjectBlockNumberFormResolvesTag)
+// A quantity in a block object selects the same state as the corresponding bare quantity.
+BOOST_AUTO_TEST_CASE(ObjectBlockNumberFormResolvesQuantity)
 {
     buildTrie();
     wireReader();
@@ -477,7 +479,8 @@ BOOST_AUTO_TEST_CASE(ObjectBlockNumberFormResolvesTag)
     params.append(address.hexPrefixed());
     params.append(Json::arrayValue);
     Json::Value blockId(Json::objectValue);
-    blockId["blockNumber"] = "latest";
+    auto const number = toQuantity(m_ledger->blockNumber());
+    blockId["blockNumber"] = number;
     params.append(blockId);
     req["params"] = params;
 
@@ -485,7 +488,7 @@ BOOST_AUTO_TEST_CASE(ObjectBlockNumberFormResolvesTag)
     BOOST_REQUIRE(!respByObject.isMember("error"));
     BOOST_REQUIRE(respByObject.isMember("result"));
 
-    auto respByTag = getProof(address.hexPrefixed(), {}, "latest");
+    auto respByTag = getProof(address.hexPrefixed(), {}, number);
     BOOST_REQUIRE(!respByTag.isMember("error"));
     BOOST_REQUIRE(respByTag.isMember("result"));
 
@@ -495,9 +498,7 @@ BOOST_AUTO_TEST_CASE(ObjectBlockNumberFormResolvesTag)
         respByTag["result"]["storageHash"].asString());
 }
 
-// An EIP-1898 object that is neither blockHash-string nor blockNumber string/integral is
-// rejected as InvalidParams — it must NOT silently resolve to "latest" (which the shared
-// tag resolver would do for an empty tag).
+// Reject selectors outside the two EIP-1898 object shapes.
 BOOST_AUTO_TEST_CASE(UnsupportedObjectBlockTagReturnsInvalidParams)
 {
     buildTrie();
@@ -542,6 +543,15 @@ BOOST_AUTO_TEST_CASE(UnsupportedObjectBlockTagReturnsInvalidParams)
     auto respEmptyBlockNumber = send(emptyBlockNumber);
     BOOST_REQUIRE(respEmptyBlockNumber.isMember("error"));
     BOOST_CHECK_EQUAL(respEmptyBlockNumber["error"]["code"].asInt(), -32602);
+
+    // Tags are still valid as bare strings. A number inside an object must be a quantity.
+    for (auto const& value : {Json::Value("latest"), Json::Value(1)})
+    {
+        Json::Value blockNumber(Json::objectValue);
+        blockNumber["blockNumber"] = value;
+        auto const invalid = send(blockNumber);
+        BOOST_CHECK_EQUAL(invalid["error"]["code"].asInt(), -32602);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

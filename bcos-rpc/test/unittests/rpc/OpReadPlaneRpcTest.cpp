@@ -26,7 +26,11 @@
 #include <bcos-framework/ledger/SystemConfigs.h>
 #include <bcos-framework/protocol/LogEntry.h>
 #include <bcos-framework/storage2/MemoryStorage.h>
+#include <bcos-ledger/mpt/Account.h>
 #include <bcos-ledger/mpt/EthTrieRoots.h>
+#include <bcos-ledger/mpt/HashBuilder.h>
+#include <bcos-ledger/mpt/MPTReadView.h>
+#include <bcos-ledger/mpt/StorageValueCodec.h>
 #include <bcos-rlp-protocol/BlockHeaderHash.h>
 #include <bcos-rlp-protocol/EthBlockBody.h>
 #include <bcos-rlp-protocol/EthBlockHeader.h>
@@ -98,13 +102,14 @@ struct FakeReader : engine::OpCanonicalReader
             {
                 *state = takeStateStorage();
             }
-            return nullptr;
+            return std::move(mptReader);
         }
         std::shared_ptr<StateStorage> takeStateStorage() override { return std::move(flatState); }
 
         FakeReader& reader;
         std::map<protocol::BlockNumber, protocol::Block::Ptr> blocks;
         std::shared_ptr<StateStorage> flatState;
+        std::shared_ptr<MPTNodeReader> mptReader;
     };
 
     protocol::BlockFactory& blockFactory;
@@ -117,6 +122,7 @@ struct FakeReader : engine::OpCanonicalReader
     std::map<h256, ChainTransaction> headTxs;
     std::map<h256, ChainTransaction> finalizedTxs;
     std::map<h256, std::shared_ptr<StateStorage>> flatStates;
+    std::map<h256, std::shared_ptr<MPTNodeReader>> mptReaders;
     std::function<void()> onCaptureHeadView;
     std::function<void(protocol::BlockNumber)> onWindowRead;
     /// How many times the endpoint asked for the head, and how many views it captured: a read that
@@ -144,6 +150,10 @@ struct FakeReader : engine::OpCanonicalReader
         if (auto state = flatStates.find(headRef.hash); state != flatStates.end())
         {
             view->flatState = state->second;
+        }
+        if (auto state = mptReaders.find(headRef.hash); state != mptReaders.end())
+        {
+            view->mptReader = state->second;
         }
         for (auto const& block : committedLedger.ledgerData())
         {
@@ -179,6 +189,14 @@ struct FakeReader : engine::OpCanonicalReader
         auto view = std::make_unique<ReadView>(*this);
         auto const number = it->second->blockHeader()->number();
         view->blocks.emplace(number, it->second);
+        if (auto state = flatStates.find(hash); state != flatStates.end())
+        {
+            view->flatState = state->second;
+        }
+        if (auto state = mptReaders.find(hash); state != mptReaders.end())
+        {
+            view->mptReader = state->second;
+        }
         co_return WindowBlockView{.number = number, .window = std::move(view)};
     }
     task::Task<std::optional<h256>> canonicalHashAt(protocol::BlockNumber number) override
@@ -355,7 +373,8 @@ public:
     /// list's root (the OP lane never carries withdrawals). A fabricated commitment here would
     /// make every raw-block assertion test the refusal path instead of the bytes.
     WindowBlock windowBlock(uint8_t salt, uint64_t baseFee = 100,
-        std::optional<engine::OpCanonicalReader::BlockRef> parent = std::nullopt)
+        std::optional<engine::OpCanonicalReader::BlockRef> parent = std::nullopt,
+        std::optional<h256> stateRoot = std::nullopt)
     {
         auto const parentRef = parent.value_or(engine::OpCanonicalReader::BlockRef{tipHash, tip});
         auto const number = parentRef.number + 1;
@@ -375,6 +394,10 @@ public:
         header->setWithdrawalsRoot(ledger::mpt::emptyRootHash());
         header->setExcessBlobGas(0);
         header->setBlobGasUsed(0);
+        if (stateRoot)
+        {
+            header->setStateRoot(*stateRoot);
+        }
 
         h256 const txHash(static_cast<unsigned>(salt));
         auto tx = makeReadPlaneTx(0, txHash);
@@ -448,6 +471,164 @@ public:
 };
 
 BOOST_FIXTURE_TEST_SUITE(OpReadPlaneRpcTest, OpReadPlaneRpcFixture)
+
+BOOST_AUTO_TEST_CASE(BalanceByRetainedBlockHash)
+{
+    namespace mpt = ledger::mpt;
+    auto const address = Address{"0x00000000000000000000000000000000000000b1"};
+    using TrieNodes = storage2::memory_storage::MemoryStorage<h256, bytes>;
+    auto makeBranch = [&](TrieNodes& nodes, uint8_t salt, unsigned balance) {
+        mpt::Account account;
+        account.balance = balance;
+        auto const changes =
+            std::map<h256, std::optional<bytes>>{{mpt::accountKeyHash(address), account.encode()}};
+        auto trie = task::syncWait(mpt::commitTrie(nodes, mpt::emptyRootHash(), changes));
+        task::syncWait(mpt::flushTrieNodes(nodes, trie.newNodes));
+        auto branch = windowBlock(salt, 100, std::nullopt, trie.root);
+        reader->mptReaders[branch.hash] =
+            std::make_shared<engine::OpCanonicalReader::MPTNodeReader>(nodes);
+        reader->window[branch.hash] = branch.block;
+        return branch;
+    };
+
+    TrieNodes oldNodes;
+    TrieNodes newNodes;
+    auto const oldTip = makeBranch(oldNodes, 0xa2, 17);
+    auto const newTip = makeBranch(newNodes, 0xb2, 34);
+    setHead(newTip);
+
+    Json::Value selector(Json::objectValue);
+    selector["blockHash"] = oldTip.hash.hexPrefixed();
+    auto getBalance = [&](Json::Value const& block) {
+        return call("eth_getBalance", params({address.hexPrefixed(), block}));
+    };
+    BOOST_CHECK_EQUAL(getBalance(selector)["result"].asString(), "0x11");
+    selector["requireCanonical"] = false;
+    BOOST_CHECK_EQUAL(getBalance(selector)["result"].asString(), "0x11");
+    selector["requireCanonical"] = true;
+    BOOST_CHECK_EQUAL(getBalance(selector)["error"]["code"].asInt(), -32000);
+    BOOST_CHECK_EQUAL(getBalance(oldTip.hash.hexPrefixed())["error"]["code"].asInt(), -32602);
+    selector["blockHash"] = h256(1).hexPrefixed();
+    BOOST_CHECK_EQUAL(getBalance(selector)["error"]["code"].asInt(), -32001);
+    selector["blockHash"] = newTip.hash.hexPrefixed();
+    BOOST_CHECK_EQUAL(getBalance(selector)["result"].asString(), "0x22");
+
+    Json::Value height(Json::objectValue);
+    height["blockNumber"] = toQuantity(tip + 1);
+    BOOST_CHECK_EQUAL(getBalance(height)["result"].asString(), "0x22");
+    setHead(oldTip);
+    BOOST_CHECK_EQUAL(getBalance(height)["result"].asString(), "0x11");
+    BOOST_CHECK_EQUAL(getBalance(selector)["error"]["code"].asInt(), -32000);
+
+    // The canonical check and trie read use the same head snapshot even when a later FCU
+    // changes the selected branch before the RPC finishes.
+    selector["blockHash"] = oldTip.hash.hexPrefixed();
+    reader->onCaptureHeadView = [&] { setHead(newTip); };
+    BOOST_CHECK_EQUAL(getBalance(selector)["result"].asString(), "0x11");
+    BOOST_CHECK_EQUAL(getBalance(selector)["error"]["code"].asInt(), -32000);
+}
+
+BOOST_AUTO_TEST_CASE(StateQueriesByRetainedBlockHash)
+{
+    namespace mpt = ledger::mpt;
+    using TrieNodes = storage2::memory_storage::MemoryStorage<h256, bytes>;
+    using FlatStorage = storage2::memory_storage::MemoryStorage<executor_v1::StateKey,
+        executor_v1::StateValue, storage2::memory_storage::ORDERED>;
+    Address const accountAddress("0x00000000000000000000000000000000000000b1");
+    auto const address = accountAddress.hexPrefixed();
+    h256 const slot(1U);
+    auto makeBranch = [&](TrieNodes& nodes, uint8_t value) {
+        auto commit = [&](h256 const& key, bytes data) {
+            auto trie = task::syncWait(mpt::commitTrie(nodes, mpt::emptyRootHash(),
+                std::map<h256, std::optional<bytes>>{{key, std::move(data)}}));
+            task::syncWait(mpt::flushTrieNodes(nodes, trie.newNodes));
+            return trie.root;
+        };
+        bytes const code{0x60, value};
+        mpt::Account account;
+        account.nonce = value;
+        account.codeHash = crypto::keccak256Hash(ref(code));
+        account.storageRoot = commit(mpt::slotKeyHash(slot), bytes{value});
+        auto root = commit(mpt::accountKeyHash(accountAddress), account.encode());
+        auto branch = windowBlock(value, 100, std::nullopt, root);
+        reader->window[branch.hash] = branch.block;
+        reader->mptReaders[branch.hash] =
+            std::make_shared<engine::OpCanonicalReader::MPTNodeReader>(nodes);
+
+        FlatStorage storage;
+        bcos::storage::Entry codeEntry;
+        codeEntry.set(std::string(code.begin(), code.end()));
+        task::syncWait(storage2::writeOne(storage,
+            executor_v1::StateKey{ledger::SYS_CODE_BINARY, account.codeHash.toRawString()},
+            std::move(codeEntry)));
+        reader->flatStates[branch.hash] =
+            storage2::makeOwningAnyStorage<executor_v1::StateKey, executor_v1::StateValue>(
+                std::move(storage));
+        return branch;
+    };
+    TrieNodes firstNodes;
+    TrieNodes secondNodes;
+    auto const first = makeBranch(firstNodes, 0x11);
+    auto const second = makeBranch(secondNodes, 0x22);
+    setHead(second);
+    auto const queries = [&](Json::Value const& selector) {
+        return std::array{call("eth_getStorageAt", params({address, "0x1", selector})),
+            call("eth_getTransactionCount", params({address, selector})),
+            call("eth_getCode", params({address, selector})),
+            call("eth_getProof", params({address, params({slot.hexPrefixed()}), selector}))};
+    };
+    auto const checkResults = [&](Json::Value const& selector, char const* quantity,
+                                  char const* code, h256 const& value) {
+        auto const responses = queries(selector);
+        BOOST_CHECK_EQUAL(responses[0]["result"].asString(), value.hexPrefixed());
+        BOOST_CHECK_EQUAL(responses[1]["result"].asString(), quantity);
+        BOOST_CHECK_EQUAL(responses[2]["result"].asString(), code);
+        auto const& proof = responses[3]["result"];
+        BOOST_CHECK_EQUAL(proof["nonce"].asString(), quantity);
+        BOOST_REQUIRE_EQUAL(proof["storageProof"].size(), 1U);
+        BOOST_CHECK_EQUAL(proof["storageProof"][0U]["value"].asString(), quantity);
+        BOOST_CHECK(!proof["accountProof"].empty());
+        BOOST_CHECK(!proof["storageProof"][0U]["proof"].empty());
+    };
+    Json::Value byNumber(Json::objectValue);
+    byNumber["blockNumber"] = toQuantity(tip + 1);
+    checkResults(byNumber, "0x22", "0x6022", h256(0x22U));
+
+    Json::Value byHash(Json::objectValue);
+    byHash["blockHash"] = first.hash.hexPrefixed();
+    auto const capturesBefore = reader->headViewCaptures;
+    checkResults(byHash, "0x11", "0x6011", h256(0x11U));
+    byHash["requireCanonical"] = false;
+    checkResults(byHash, "0x11", "0x6011", h256(0x11U));
+    BOOST_CHECK_EQUAL(reader->headViewCaptures, capturesBefore);
+    byHash["requireCanonical"] = true;
+    for (auto const& response : queries(byHash))
+    {
+        BOOST_CHECK_EQUAL(response["error"]["code"].asInt(), -32000);
+    }
+    byHash["blockHash"] = h256(1U).hexPrefixed();
+    for (auto const& response : queries(byHash))
+    {
+        BOOST_CHECK_EQUAL(response["error"]["code"].asInt(), -32001);
+    }
+    byHash["blockHash"] = first.hash.hexPrefixed();
+    setHead(first);
+    checkResults(byHash, "0x11", "0x6011", h256(0x11U));
+    checkResults(byNumber, "0x11", "0x6011", h256(0x11U));
+
+    // The account trie still commits to code after its content row is lost.
+    bytes const firstCode{0x60, 0x11};
+    auto const firstCodeHash = crypto::keccak256Hash(ref(firstCode));
+    task::syncWait(storage2::removeOne(*reader->flatStates.at(first.hash),
+        executor_v1::StateKey{ledger::SYS_CODE_BINARY, firstCodeHash.toRawString()}));
+    auto const missingCode = call("eth_getCode", params({address, byHash}));
+    BOOST_CHECK_EQUAL(missingCode["error"]["code"].asInt(), -32004);
+    BOOST_CHECK_EQUAL(
+        missingCode["error"]["message"].asString(), "Code not available at selected block");
+    auto const emptyCode =
+        call("eth_getCode", params({"0x00000000000000000000000000000000000000b2", byHash}));
+    BOOST_CHECK_EQUAL(emptyCode["result"].asString(), "0x");
+}
 
 // latest = the facade's head, finalized = its finalized tip, safe = tracker or finalized; the
 // [web3_rpc] depths do not apply on this lane.

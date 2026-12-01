@@ -186,7 +186,7 @@ public:
     }
 
     Json::Value getStorageAt(
-        std::string const& addressHex, std::string const& slotHex, std::string const& tag)
+        std::string const& addressHex, std::string const& slotHex, Json::Value const& tag)
     {
         Json::Value req;
         req["jsonrpc"] = "2.0";
@@ -200,7 +200,7 @@ public:
         return request(printJson(req));
     }
 
-    Json::Value getBalance(std::string const& addressHex, std::string const& tag)
+    Json::Value getBalance(std::string const& addressHex, Json::Value const& tag)
     {
         Json::Value req;
         req["jsonrpc"] = "2.0";
@@ -213,7 +213,7 @@ public:
         return request(printJson(req));
     }
 
-    Json::Value getTransactionCount(std::string const& addressHex, std::string const& tag)
+    Json::Value getTransactionCount(std::string const& addressHex, Json::Value const& tag)
     {
         Json::Value req;
         req["jsonrpc"] = "2.0";
@@ -226,7 +226,7 @@ public:
         return request(printJson(req));
     }
 
-    Json::Value getCode(std::string const& addressHex, std::string const& tag)
+    Json::Value getCode(std::string const& addressHex, Json::Value const& tag)
     {
         Json::Value req;
         req["jsonrpc"] = "2.0";
@@ -621,6 +621,46 @@ BOOST_AUTO_TEST_CASE(DefaultSafeFinalizedStayOnLatest)
     }
 }
 
+BOOST_AUTO_TEST_CASE(BlockObjectReadsFlatStateOnlyAtFiscoHead)
+{
+    wireStateProvider();
+    auto const head = m_ledger->blockNumber();
+    auto const block = m_ledger->ledgerData()[head];
+    block->blockHeader()->setStateRoot(h256(0x1234U));
+    bcos::bytes value32(32, 0);
+    value32.back() = 0x2a;
+    setFlatSlot(slotA, value32);
+    storage::Entry amount;
+    amount.set("42");
+    m_ledger->setStorageAt(
+        address.hex(), std::string(ledger::ACCOUNT_TABLE_FIELDS::BALANCE), amount);
+    m_ledger->setStorageAt(address.hex(), std::string(ledger::ACCOUNT_TABLE_FIELDS::NONCE), amount);
+
+    Json::Value selector(Json::objectValue);
+    selector["blockNumber"] = toQuantity(head);
+    BOOST_CHECK_EQUAL(getBalance(address.hexPrefixed(), selector)["result"].asString(), "0x2a");
+    BOOST_CHECK_EQUAL(
+        getTransactionCount(address.hexPrefixed(), selector)["result"].asString(), "0x2a");
+    BOOST_CHECK_EQUAL(
+        getStorageAt(address.hexPrefixed(), "0x1", selector)["result"].asString(), paddedHex(42));
+
+    wireReader();
+    ledger::Features features;
+    features.set(ledger::Features::Flag::feature_mpt_state_root);
+    m_ledger->setFeatures(features);
+    BOOST_CHECK_EQUAL(
+        getStorageAt(address.hexPrefixed(), "0x1", selector)["error"]["code"].asInt(), -32004);
+    m_ledger->setFeatures({});
+    nodeService->setStateStorageProvider([&]() {
+        m_ledger->ledgerConfig()->setBlockNumber(head + 1);
+        return makeOwningStateStorage(m_latestState);
+    });
+    auto const advanced = getStorageAt(address.hexPrefixed(), "0x1", selector);
+    BOOST_CHECK_EQUAL(advanced["error"]["code"].asInt(), -32004);
+    BOOST_CHECK_EQUAL(advanced["error"]["message"].asString(),
+        "Flat state no longer available at selected block");
+}
+
 // blockTag semantics: with a configured safeBlockDepth, "safe" resolves to latest - depth (a
 // committed historical block served from the MPT, never the head). latest = 19, depth 1 →
 // safe = block 18.
@@ -678,6 +718,74 @@ BOOST_AUTO_TEST_CASE(HistoricalBalanceFromMPT)
     BOOST_TEST(!resp.isMember("error"));
     BOOST_REQUIRE(resp.isMember("result"));
     BOOST_TEST(resp["result"].asString() == toQuantity(1000));
+}
+
+BOOST_AUTO_TEST_CASE(HistoricalBalanceFromBlockObject)
+{
+    useEthereumLane();
+    wireReader();
+
+    // Replay the pinned execution-apis .io request with the hash and account state in
+    // the fixture ledger. Live tests build their own headers and execute balance changes.
+    std::string const fixtureAddress = "0x7dcd17433742f4c0ca53122ab541d0ba67fc27df";
+    auto const fixtureHash =
+        h256(std::string_view{"6146b2fa7dd4d923ed43e2f25c8a2895369d15463ba974f83937f9a6fa58adbf"},
+            h256::FromHex);
+    auto const accountKey = mpt::accountKeyHash(Address{fixtureAddress});
+    mpt::Account account;
+    account.balance = 0x59;
+    auto historical = m_ledger->ledgerData()[1]->blockHeader();
+    historical->setStateRoot(commitIntoStateRows({{accountKey, account.encode()}}));
+    historical->setRLPHash(fixtureHash);
+    m_ledger->indexBlockHash(fixtureHash, 1);
+    account.balance = 0xa1;
+    m_ledger->ledgerData().back()->blockHeader()->setStateRoot(
+        commitIntoStateRows({{accountKey, account.encode()}}));
+
+    auto const canonicalResponse = request(
+        R"({"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x7dcd17433742f4c0ca53122ab541d0ba67fc27df",{"blockHash":"0x6146b2fa7dd4d923ed43e2f25c8a2895369d15463ba974f83937f9a6fa58adbf","requireCanonical":true}]})");
+    BOOST_CHECK_EQUAL(canonicalResponse["result"].asString(), "0x59");
+    auto const mixedCaseResponse = request(
+        R"({"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x7dcd17433742f4c0ca53122ab541d0ba67fc27df",{"blockHash":"0x6146B2FA7dd4d923ed43e2f25c8a2895369d15463ba974f83937f9a6fa58adbf","requireCanonical":true}]})");
+    BOOST_CHECK_EQUAL(mixedCaseResponse["result"].asString(), "0x59");
+
+    Json::Value number(Json::objectValue);
+    number["blockNumber"] = "0x1";
+    BOOST_CHECK_EQUAL(getBalance(fixtureAddress, number)["result"].asString(), "0x59");
+    BOOST_CHECK_EQUAL(getCode(fixtureAddress, number)["result"].asString(), "0x");
+    BOOST_CHECK_EQUAL(getBalance(fixtureAddress, "0x1")["result"].asString(), "0x59");
+    BOOST_CHECK_EQUAL(
+        getBalance(fixtureAddress, fixtureHash.hexPrefixed())["result"].asString(), "0x59");
+    BOOST_CHECK_EQUAL(getBalance(fixtureAddress, "latest")["result"].asString(), "0xa1");
+    auto const defaultResponse = request(
+        R"({"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x7dcd17433742f4c0ca53122ab541d0ba67fc27df"]})");
+    BOOST_CHECK_EQUAL(defaultResponse["result"].asString(), "0xa1");
+
+    number["blockNumber"] = "0x100";
+    BOOST_CHECK_EQUAL(getBalance(fixtureAddress, number)["error"]["code"].asInt(), -32001);
+    number["blockNumber"] = "0x10000000000000000";
+    BOOST_CHECK_EQUAL(getBalance(fixtureAddress, number)["error"]["code"].asInt(), -32001);
+    m_ledger->ledgerData()[10]->blockHeader()->setStateRoot(historical->stateRoot());
+    number["blockNumber"] = "0xA";
+    BOOST_CHECK_EQUAL(getBalance(fixtureAddress, number)["result"].asString(), "0x59");
+    for (auto const tag : {"0x", "0x01", "0xG", "0x10000000000000000g", "latest"})
+    {
+        number["blockNumber"] = tag;
+        BOOST_CHECK_EQUAL(getBalance(fixtureAddress, number)["error"]["code"].asInt(), -32602);
+    }
+    Json::Value hash(Json::objectValue);
+    hash["blockHash"] = fixtureHash.hexPrefixed();
+    hash["requireCanonical"] = "true";
+    BOOST_CHECK_EQUAL(getBalance(fixtureAddress, hash)["error"]["code"].asInt(), -32602);
+    hash["requireCanonical"] = true;
+    hash["blockNumber"] = "0x1";
+    BOOST_CHECK_EQUAL(getBalance(fixtureAddress, hash)["error"]["code"].asInt(), -32602);
+    hash.removeMember("blockNumber");
+    hash["blockHash"] = h256(1).hexPrefixed();
+    BOOST_CHECK_EQUAL(getBalance(fixtureAddress, hash)["error"]["code"].asInt(), -32001);
+    // Simulate a stale hash index after its height has been replaced.
+    m_ledger->indexBlockHash(h256(1), 1);
+    BOOST_CHECK_EQUAL(getBalance(fixtureAddress, hash)["error"]["code"].asInt(), -32001);
 }
 
 // Latest getBalance on scenario B: OP chains store balances in MPT only, so "latest" must

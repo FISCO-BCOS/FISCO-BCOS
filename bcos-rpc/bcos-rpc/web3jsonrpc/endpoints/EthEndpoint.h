@@ -122,7 +122,8 @@ private:
     task::Task<TagContext> tagContext();
 
     using HeadReadView = engine::OpCanonicalReader::HeadReadView;
-    task::Task<protocol::BlockNumber> ledgerBlockNumberByHash(crypto::HashType hash);
+    task::Task<protocol::BlockNumber> ledgerBlockNumberByHash(
+        crypto::HashType hash, int32_t notFoundCode);
     task::Task<protocol::BlockNumber> blockNumberInView(
         std::string_view blockTag, HeadReadView const& view);
 
@@ -138,11 +139,25 @@ private:
     struct StateReadContext
     {
         protocol::Block::Ptr block;
-        std::shared_ptr<NodeService::MPTNodeReader> mptReader;
+        std::shared_ptr<NodeService::MPTNodeReader> mptReader{};
         std::shared_ptr<NodeService::StateStorage> stateStorage{};
     };
     task::Task<StateReadContext> stateReadContext(
         protocol::BlockNumber blockNumber, std::optional<HeadReadView>* selected = nullptr);
+
+    struct SelectedStateBlock
+    {
+        protocol::BlockNumber number;
+        protocol::BlockNumber head;
+        StateReadContext state;
+    };
+    /// When legacyLatest is supplied, let the caller handle a legacy selector that names
+    /// the head. Preserve its captured OP view without loading a header or taking its readers.
+    /// Object selectors always load the state of the selected block.
+    task::Task<SelectedStateBlock> selectStateBlock(
+        Json::Value const& selector, std::optional<HeadReadView>* legacyLatest = nullptr);
+    task::Task<SelectedStateBlock> selectStateBlockByHash(
+        crypto::HashType hash, bool requireCanonical);
 
     /// The flat state plane behind `latest`: the OP head chain's view, else the node's
     /// committed-plane provider (NodeService::stateStorageProvider); null when neither is

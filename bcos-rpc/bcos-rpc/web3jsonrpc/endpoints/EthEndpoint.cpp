@@ -69,6 +69,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -93,6 +94,17 @@ inline constexpr std::string_view c_blockNotFoundMessage = "Block not found";
 bool isBlockNotFound(JsonRpcException const& e) noexcept
 {
     return e.msg() == c_blockNotFoundMessage;
+}
+
+void requireExecutionStateBlock(
+    NodeService const& nodeService, protocol::BlockNumber blockNumber, protocol::BlockNumber head)
+{
+    if (nodeService.executorVersion() >= ledger::ETHEREUM_EXECUTOR_VERSION && blockNumber > head)
+    {
+        // A well-formed height beyond the head has the same contract as an unknown hash.
+        // Reject it before the ledger or scheduler can turn the missing block into an I/O error.
+        BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, std::string(c_blockNotFoundMessage)));
+    }
 }
 
 Json::Value pendingTransactionJson(protocol::Transaction const& transaction)
@@ -235,66 +247,6 @@ Json::Value callFailureError(protocol::TransactionStatus status, std::string_vie
     return error;
 }
 
-/// Resolve an EIP-1186/EIP-1898 block parameter to its canonical string form. The fault-proof
-/// preimage server (kona-host) sends the OBJECT form for a block hash — alloy's BlockId::Hash
-/// serializes to {"blockHash": "0x…"} — which the string-only toView would turn into an empty
-/// tag and misread as "latest". Accept the object form alongside the plain string forms
-/// ("latest", "0x1", a 66-char "0x…" hash) so eth_getProof resolves the block the caller
-/// actually named. An OBJECT form that is neither a blockHash-string nor a blockNumber
-/// string/integral is unsupported and throws InvalidParams — it must NOT return an empty
-/// string, which the shared getBlockNumberByTag resolver silently reads as "latest" (the exact
-/// wrong-block read this helper exists to prevent).
-std::string resolveBlockTagString(const Json::Value& tag)
-{
-    if (tag.isString())
-    {
-        // An explicit empty string is the same wrong-block read as a missing parameter: the
-        // shared getBlockNumberByTag resolver answers (latest, true) for an empty tag, which
-        // this helper's contract forbids.
-        if (!tag.asString().empty())
-        {
-            return tag.asString();
-        }
-        BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, "Unsupported block parameter"));
-    }
-    if (tag.isObject())
-    {
-        if (tag.isMember("blockHash"))
-        {
-            auto const& hash = tag["blockHash"];
-            // EIP-1898 blockHash must be a 32-byte hash: the 66-char "0x" + 64 hex form. A
-            // shorter/other form (e.g. "latest") must not fall through to the tag parser and
-            // silently resolve the wrong block.
-            if (hash.isString() && isBlockHashString(hash.asString()))
-            {
-                return hash.asString();
-            }
-            BOOST_THROW_EXCEPTION(
-                JsonRpcException(InvalidParams, "Unsupported EIP-1898 block parameter"));
-        }
-        if (tag.isMember("blockNumber"))
-        {
-            auto const& number = tag["blockNumber"];
-            if (number.isString() && !number.asString().empty())
-            {
-                return number.asString();
-            }
-            // isUInt64 (not isIntegral): a negative integral blockNumber must answer
-            // InvalidParams here rather than wrap around in asUInt64() and surface as a
-            // catch-all -32603 later.
-            if (number.isUInt64())
-            {
-                return fmt::format("0x{:x}", number.asUInt64());
-            }
-        }
-        BOOST_THROW_EXCEPTION(
-            JsonRpcException(InvalidParams, "Unsupported EIP-1898 block parameter"));
-    }
-    // A block parameter that is neither a string nor an object (null, bare number, bool, array,
-    // or a two-element params array whose [2] reads as null) must fail as InvalidParams — never
-    // return an empty string, which getBlockNumberByTag silently reads as "latest".
-    BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, "Unsupported block parameter"));
-}
 }  // namespace
 
 task::Task<void> EthEndpoint::protocolVersion(const Json::Value&, Json::Value&)
@@ -528,6 +480,40 @@ bcos::task::Task<bool> mptStateRootExpectedAt(
     }
     co_return co_await ledger::getFeature(ledger, Flag::feature_mpt_state_root, blockNumber - 1);
 }
+
+task::Task<bool> canReadFlatStateAtHead(
+    NodeService& node, protocol::BlockNumber blockNumber, h256 stateRoot)
+{
+    // On a Fisco block that predates MPT activation, flat state is only available at the
+    // committed tip. Objects for MPT blocks retain the selected root even at the same height.
+    if (node.executorVersion() >= ledger::ETHEREUM_EXECUTOR_VERSION || node.opCanonicalReader() ||
+        co_await mptStateRootExpectedAt(*node.ledger(), blockNumber))
+    {
+        co_return false;
+    }
+    // A root present in MPT storage also identifies an MPT block when the activation
+    // config is absent or could not be read.
+    auto const mptReader = node.mptNodeReader();
+    // Keep the null-reader guard separate from the awaited lookup for GCC 16.
+    if (!mptReader || stateRoot == ledger::mpt::emptyRootHash())
+    {
+        co_return true;
+    }
+    auto const root = co_await storage2::readOne(*mptReader, stateRoot);
+    co_return !root;
+}
+
+task::Task<void> requireFlatStateAtBlock(NodeService& node, protocol::BlockNumber blockNumber)
+{
+    // Fisco's committed height only moves forward. If it moved while serving an object
+    // selector through the flat path, we can no longer attribute the value to that block.
+    if (co_await ledger::getCurrentBlockNumber(*node.ledger()) != blockNumber)
+    {
+        BOOST_THROW_EXCEPTION(JsonRpcException(
+            EthHistoricalStateUnavailable, "Flat state no longer available at selected block"));
+    }
+}
+
 /// Resolve a block's committed MPT state root and scenario flag, applying the same checks as
 /// getProof (generateProof's BlockNotCommitted): the block must exist, the node must have a
 /// local MPT node reader, and — for historical tags — the state root must be present in MPT
@@ -648,7 +634,7 @@ task::Task<T> mapPrunedMptWalk(task::Task<T> walk, bcos::protocol::BlockNumber b
 
 task::Task<void> EthEndpoint::getBalance(const Json::Value& request, Json::Value& response)
 {
-    // params: address(DATA), blockNumber(QTY|TAG)
+    // params: address(DATA), block selector (QTY|TAG|HASH|OBJECT)
     // result: balance(QTY)
     auto address = toView(request[0U]);
     if (address.starts_with("0x") || address.starts_with("0X"))
@@ -657,21 +643,20 @@ task::Task<void> EthEndpoint::getBalance(const Json::Value& request, Json::Value
     }
     std::string addressStr(address);
     boost::algorithm::to_lower(addressStr);
-    auto const blockTag = toView(request[1U]);
-    std::optional<HeadReadView> selected;
-    auto const [blockNumber, head] = co_await getBlockNumberAndHeadByTag(blockTag, &selected);
-    auto const isLatest = std::cmp_equal(head, blockNumber);
+    auto const& selector = request[1U];
+    auto const [blockNumber, head, context] = co_await selectStateBlock(selector);
+    auto const isLatest =
+        head == blockNumber &&
+        (!selector.isObject() || co_await canReadFlatStateAtHead(*m_nodeService, blockNumber,
+                                     context.block->blockHeader()->stateRoot()));
     if (c_fileLogLevel == TRACE)
     {
         WEB3_LOG(TRACE) << "eth_getBalance" << LOG_KV("address", address)
-                        << LOG_KV("blockTag", blockTag) << LOG_KV("blockNumber", blockNumber)
-                        << LOG_KV("isLatest", isLatest);
+                        << LOG_KV("blockTag", printJson(selector))
+                        << LOG_KV("blockNumber", blockNumber) << LOG_KV("isLatest", isLatest);
     }
     auto const ledger = m_nodeService->ledger();
     u256 balance = 0;
-    // The block's header and the trie behind it: committed plane, or the OP head chain's
-    // window for an unfinalized height (stateReadContext).
-    auto const context = co_await stateReadContext(blockNumber, &selected);
     auto const& [block, mptReader, _] = context;
     if (isLatest)
     {
@@ -680,7 +665,7 @@ task::Task<void> EthEndpoint::getBalance(const Json::Value& request, Json::Value
         // MPT root. A flat-storage chain's tip root is not (its state lives in the flat
         // rows), so tryResolveLatestMptContext answers nullopt there and the flat read below
         // serves the request.
-        if (mptReader)
+        if (!selector.isObject() && mptReader)
         {
             auto const ctx = co_await tryResolveLatestMptContext(
                 *ledger, block, blockNumber, head, mptReader, m_nodeService->mptPruneWindow());
@@ -709,6 +694,10 @@ task::Task<void> EthEndpoint::getBalance(const Json::Value& request, Json::Value
         {
             WEB3_LOG(TRACE) << LOG_DESC("getBalance failed, return 0 by defualt")
                             << LOG_KV("address", address);
+        }
+        if (selector.isObject())
+        {
+            co_await requireFlatStateAtBlock(*m_nodeService, blockNumber);
         }
     }
     else
@@ -753,7 +742,7 @@ static std::string storageValueToData(std::string_view value)
 
 task::Task<void> EthEndpoint::getStorageAt(const Json::Value& request, Json::Value& response)
 {
-    // params: address(DATA), position(QTY), blockNumber(QTY|TAG)
+    // params: address(DATA), position(QTY), block selector (QTY|TAG|HASH|OBJECT)
     // result: value(DATA)
     auto address = toView(request[0U]);
     if (address.starts_with("0x") || address.starts_with("0X"))
@@ -786,14 +775,17 @@ task::Task<void> EthEndpoint::getStorageAt(const Json::Value& request, Json::Val
         BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, "Invalid storage position"));
     }
 
-    auto const blockTag = toView(request[2U]);
-    std::optional<HeadReadView> selected;
-    auto const [blockNumber, head] = co_await getBlockNumberAndHeadByTag(blockTag, &selected);
-    auto const isLatest = std::cmp_equal(head, blockNumber);
+    auto const& selector = request[2U];
+    std::optional<HeadReadView> legacyLatest;
+    auto const [blockNumber, head, context] = co_await selectStateBlock(selector, &legacyLatest);
+    auto const isLatest =
+        head == blockNumber &&
+        (!selector.isObject() || co_await canReadFlatStateAtHead(*m_nodeService, blockNumber,
+                                     context.block->blockHeader()->stateRoot()));
     if (c_fileLogLevel == TRACE)
     {
         WEB3_LOG(TRACE) << "eth_getStorageAt" << LOG_KV("address", address)
-                        << LOG_KV("pos", positionStr) << LOG_KV("blockTag", blockTag)
+                        << LOG_KV("pos", positionStr) << LOG_KV("blockTag", printJson(selector))
                         << LOG_KV("blockNumber", blockNumber) << LOG_KV("isLatest", isLatest);
     }
     auto const ledger = m_nodeService->ledger();
@@ -831,41 +823,31 @@ task::Task<void> EthEndpoint::getStorageAt(const Json::Value& request, Json::Val
         // committed-only. The provider is unset on nodes with no local state storage
         // (tars-built NodeService); those fall back to the ledger, which serves the same
         // committed plane. On the OP Engine lane latestStateStorage is the head chain's view.
-        Json::Value result;
         auto const stateStorage =
-            selected ? selected->window->takeStateStorage() : co_await latestStateStorage();
+            legacyLatest ? legacyLatest->window->takeStateStorage() : co_await latestStateStorage();
+        std::optional<storage::Entry> entry;
         if (stateStorage)
         {
-            if (auto const entry = co_await bcos::storage2::readOne(*stateStorage,
-                    executor_v1::StateKey{contractTableName, positionBytes.toRawString()});
-                entry.has_value())
-            {
-                result = storageValueToData(entry.value().get());
-            }
-            else
-            {
-                result = c_emptyStorageValue;
-            }
-            buildJsonContent(result, response);
-            co_return;
-        }
-        if (auto const entry = co_await ledger::getStorageAt(
-                *ledger, addressStr, positionBytes.toRawString(), /*blockNumber*/ 0);
-            entry.has_value())
-        {
-            result = storageValueToData(entry.value().get());
+            entry = co_await bcos::storage2::readOne(*stateStorage,
+                executor_v1::StateKey{contractTableName, positionBytes.toRawString()});
         }
         else
         {
-            result = c_emptyStorageValue;
+            entry =
+                co_await ledger::getStorageAt(*ledger, addressStr, positionBytes.toRawString(), 0);
         }
+        if (selector.isObject())
+        {
+            co_await requireFlatStateAtBlock(*m_nodeService, blockNumber);
+        }
+        Json::Value result = entry ? storageValueToData(entry->get()) : c_emptyStorageValue;
         buildJsonContent(result, response);
         co_return;
     }
 
     // Historical state: served from the MPT at the block's committed state root (same checks
     // as getProof / getBalance / getTransactionCount / getCode).
-    auto const [block, mptReader, _] = co_await stateReadContext(blockNumber, &selected);
+    auto const& [block, mptReader, _] = context;
     auto const ctx = co_await resolveHistoricalMptContext(
         *ledger, block, blockNumber, head, mptReader, m_nodeService->mptPruneWindow());
 
@@ -919,6 +901,12 @@ task::Task<void> EthEndpoint::getStorageAt(const Json::Value& request, Json::Val
             }
             if (!slotInTrie && !ctx.fullTrie) [[unlikely]]
             {
+                if (selector.isObject())
+                {
+                    // A flat read can return a later slot value than the selected block.
+                    BOOST_THROW_EXCEPTION(JsonRpcException(
+                        EthHistoricalStateUnavailable, "Slot not in trie (dormant in scenario A)"));
+                }
                 if (auto const flat = co_await ledger::getStorageAt(
                         *ledger, addressStr, positionBytes.toRawString(), blockNumber);
                     flat.has_value())
@@ -942,7 +930,7 @@ task::Task<void> EthEndpoint::getStorageAt(const Json::Value& request, Json::Val
 }
 task::Task<void> EthEndpoint::getTransactionCount(const Json::Value& request, Json::Value& response)
 {
-    // params: address(DATA), blockNumber(QTY|TAG)
+    // params: address(DATA), block selector (QTY|TAG|HASH|OBJECT)
     // result: nonce(QTY)
     auto address = toView(request[0u]);
     if (address.starts_with("0x") || address.starts_with("0X"))
@@ -951,15 +939,19 @@ task::Task<void> EthEndpoint::getTransactionCount(const Json::Value& request, Js
     }
     std::string addressStr(address);
     boost::algorithm::to_lower(addressStr);
-    auto const blockTag = toView(request[1U]);
-    std::optional<HeadReadView> selected;
-    auto const [blockNumber, head] = co_await getBlockNumberAndHeadByTag(blockTag, &selected);
-    auto const isLatest = std::cmp_equal(head, blockNumber);
+    auto const& selector = request[1U];
+    auto const blockTag = toView(selector);
+    std::optional<HeadReadView> legacyLatest;
+    auto [blockNumber, head, context] = co_await selectStateBlock(selector, &legacyLatest);
+    auto const isLatest =
+        head == blockNumber &&
+        (!selector.isObject() || co_await canReadFlatStateAtHead(*m_nodeService, blockNumber,
+                                     context.block->blockHeader()->stateRoot()));
     if (c_fileLogLevel == TRACE)
     {
         WEB3_LOG(TRACE) << "eth_getTransactionCount" << LOG_KV("address", address)
-                        << LOG_KV("blockTag", blockTag) << LOG_KV("blockNumber", blockNumber)
-                        << LOG_KV("isLatest", isLatest);
+                        << LOG_KV("blockTag", printJson(selector))
+                        << LOG_KV("blockNumber", blockNumber) << LOG_KV("isLatest", isLatest);
     }
     auto const opPending = blockTag == PendingBlock && m_nodeService->opCanonicalReader();
     if (blockTag == PendingBlock && !opPending)
@@ -979,14 +971,17 @@ task::Task<void> EthEndpoint::getTransactionCount(const Json::Value& request, Js
 
     auto const ledger = m_nodeService->ledger();
     u256 nonce = 0;
-    auto const context = co_await stateReadContext(blockNumber, &selected);
+    if (isLatest && !selector.isObject())
+    {
+        context = co_await stateReadContext(blockNumber, &legacyLatest);
+    }
     auto const& [block, mptReader, _] = context;
     if (isLatest)
     {
         // Same latest semantics as getBalance: an MPT-committed tip is read through its
         // root; a flat-storage tip root answers nullopt and the flat NONCE row below
         // serves the request.
-        auto const ctx = mptReader ?
+        auto const ctx = !selector.isObject() && mptReader ?
                              co_await tryResolveLatestMptContext(*ledger, block, blockNumber, head,
                                  mptReader, m_nodeService->mptPruneWindow()) :
                              std::nullopt;
@@ -1004,6 +999,10 @@ task::Task<void> EthEndpoint::getTransactionCount(const Json::Value& request, Js
                      context, addressStr, bcos::ledger::ACCOUNT_TABLE_FIELDS::NONCE))
         {
             nonce = u256(entry.value().get());
+        }
+        if (selector.isObject())
+        {
+            co_await requireFlatStateAtBlock(*m_nodeService, blockNumber);
         }
     }
     else
@@ -1127,7 +1126,7 @@ task::Task<void> EthEndpoint::getUncleCountByBlockNumber(const Json::Value&, Jso
 }
 task::Task<void> EthEndpoint::getCode(const Json::Value& request, Json::Value& response)
 {
-    // params: address(DATA), blockNumber(QTY|TAG)
+    // params: address(DATA), block selector (QTY|TAG|HASH|OBJECT)
     // result: code(DATA)
     auto address = toView(request[0U]);
     if (address.starts_with("0x") || address.starts_with("0X"))
@@ -1136,19 +1135,22 @@ task::Task<void> EthEndpoint::getCode(const Json::Value& request, Json::Value& r
     }
     std::string addressStr(address);
     boost::algorithm::to_lower(addressStr);
-    auto const blockTag = toView(request[1u]);
-    std::optional<HeadReadView> selected;
-    auto const [blockNumber, head] = co_await getBlockNumberAndHeadByTag(blockTag, &selected);
-    auto const isLatest = std::cmp_equal(head, blockNumber);
+    auto const& selector = request[1U];
+    std::optional<HeadReadView> legacyLatest;
+    auto const [blockNumber, head, context] = co_await selectStateBlock(selector, &legacyLatest);
+    auto const isLatest =
+        head == blockNumber &&
+        (!selector.isObject() || co_await canReadFlatStateAtHead(*m_nodeService, blockNumber,
+                                     context.block->blockHeader()->stateRoot()));
     if (c_fileLogLevel == TRACE)
     {
         WEB3_LOG(TRACE) << "eth_getCode" << LOG_KV("address", address)
-                        << LOG_KV("blockTag", blockTag) << LOG_KV("blockNumber", blockNumber)
-                        << LOG_KV("isLatest", isLatest);
+                        << LOG_KV("blockTag", printJson(selector))
+                        << LOG_KV("blockNumber", blockNumber) << LOG_KV("isLatest", isLatest);
     }
 
     bcos::bytes code;
-    if (isLatest && selected)
+    if (legacyLatest)
     {
         auto decoded =
             address.size() == 2 * bcos::Address::SIZE ? bcos::safeFromHex(address) : std::nullopt;
@@ -1156,7 +1158,7 @@ task::Task<void> EthEndpoint::getCode(const Json::Value& request, Json::Value& r
         {
             BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, "Invalid address"));
         }
-        auto state = selected->window->takeStateStorage();
+        auto state = legacyLatest->window->takeStateStorage();
         if (state)
         {
             ledger::account::EVMAccount account(*state, ledger::account::FromTableName{},
@@ -1209,19 +1211,18 @@ task::Task<void> EthEndpoint::getCode(const Json::Value& request, Json::Value& r
             .m_code = code,
         };
         co_await awaitable;
+        if (selector.isObject())
+        {
+            co_await requireFlatStateAtBlock(*m_nodeService, blockNumber);
+        }
     }
     else
     {
-        // Historical state: the account's code from the block's committed MPT root, resolved
-        // through its codeHash into the content-addressed code store (s_code_binary). Reads
-        // the LATEST plane (ledger->getStateStorage()) — equivalent to the historical one
-        // because code rows are content-addressed and NEVER deleted: EVM code is immutable
-        // and EVMAccount's write path has no deletion (lifecycle precondition; if code
-        // cleanup/compaction is ever introduced, this historical read must pin the code
-        // blob at the block). OP reads both the trie and code blob from the same captured view.
+        // The historical account's codeHash identifies immutable bytes in s_code_binary.
+        // Eth rollback can remove rows written only on the old branch. OP reads the trie
+        // and code row from the same captured view.
         auto const ledger = m_nodeService->ledger();
-        auto const [block, mptReader, stateStorage] =
-            co_await stateReadContext(blockNumber, &selected);
+        auto const& [block, mptReader, stateStorage] = context;
         auto const ctx = co_await resolveHistoricalMptContext(
             *ledger, block, blockNumber, head, mptReader, m_nodeService->mptPruneWindow());
         bcos::ledger::mpt::MPTReadView view{*mptReader, ctx.stateRoot};
@@ -1249,9 +1250,16 @@ task::Task<void> EthEndpoint::getCode(const Json::Value& request, Json::Value& r
                     auto const stateStorage = ledger->getStateStorage();
                     codeBytes = co_await readCodeByHash(*stateStorage, account->codeHash);
                 }
-                if (codeBytes.has_value())
+                if (codeBytes && (!selector.isObject() || !codeBytes->empty()))
                 {
                     code = std::move(*codeBytes);
+                }
+                else if (selector.isObject())
+                {
+                    // The selected account commits to nonempty code. A missing or empty
+                    // content row cannot supply those bytes, for example after Eth rollback.
+                    BOOST_THROW_EXCEPTION(JsonRpcException(
+                        EthHistoricalStateUnavailable, "Code not available at selected block"));
                 }
             }
         }
@@ -1592,6 +1600,10 @@ task::Task<void> EthEndpoint::call(const Json::Value& request, Json::Value& resp
     }
     auto const blockTag = toView(request[1U]);
     auto const [blockNumber, head] = co_await getBlockNumberAndHeadByTag(blockTag);
+    if (!isEstimate)
+    {
+        requireExecutionStateBlock(*m_nodeService, blockNumber, head);
+    }
     auto const isLatest = std::cmp_equal(head, blockNumber);
     if (c_fileLogLevel == TRACE)
     {
@@ -2490,7 +2502,7 @@ EthEndpoint::getBlockNumberAndHeadByTag(
                     JsonRpcException(InvalidParams, std::string(c_blockNotFoundMessage)));
             }
         }
-        auto const number = co_await ledgerBlockNumberByHash(hash);
+        auto const number = co_await ledgerBlockNumberByHash(hash, InvalidParams);
         co_return std::make_tuple(number, context.latest);
     }
     auto [number, _] = bcos::rpc::getBlockNumberByTag(context.latest, blockTag, context.safeDepth,
@@ -2514,7 +2526,8 @@ EthEndpoint::getBlockNumberAndHeadByTag(
     co_return std::make_tuple(number, context.latest);
 }
 
-task::Task<protocol::BlockNumber> EthEndpoint::ledgerBlockNumberByHash(crypto::HashType hash)
+task::Task<protocol::BlockNumber> EthEndpoint::ledgerBlockNumberByHash(
+    crypto::HashType hash, int32_t notFoundCode)
 {
     try
     {
@@ -2529,7 +2542,7 @@ task::Task<protocol::BlockNumber> EthEndpoint::ledgerBlockNumberByHash(crypto::H
         {
             throw;
         }
-        BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, std::string(c_blockNotFoundMessage)));
+        BOOST_THROW_EXCEPTION(JsonRpcException(notFoundCode, std::string(c_blockNotFoundMessage)));
     }
 }
 
@@ -2610,6 +2623,148 @@ task::Task<EthEndpoint::StateReadContext> EthEndpoint::stateReadContext(
     co_return StateReadContext{.block = co_await ledger::getBlockData(
                                    *m_nodeService->ledger(), blockNumber, bcos::ledger::HEADER),
         .mptReader = m_nodeService->mptNodeReader()};
+}
+
+task::Task<EthEndpoint::SelectedStateBlock> EthEndpoint::selectStateBlock(
+    Json::Value const& selector, std::optional<HeadReadView>* legacyLatest)
+{
+    std::optional<HeadReadView> selected;
+    if (!selector.isObject())
+    {
+        auto const [number, head] =
+            co_await getBlockNumberAndHeadByTag(toView(selector), &selected);
+        requireExecutionStateBlock(*m_nodeService, number, head);
+        if (legacyLatest && number == head)
+        {
+            *legacyLatest = std::move(selected);
+            co_return SelectedStateBlock{number, head, {}};
+        }
+        co_return SelectedStateBlock{number, head, co_await stateReadContext(number, &selected)};
+    }
+
+    // Decode the two disjoint EIP-1898 branches. Unlike the legacy string form, the
+    // object labels explicitly distinguish a canonical quantity from a 32-byte hash.
+    if (selector.isMember("blockHash"))
+    {
+        auto const hash = toView(selector["blockHash"]);
+        auto const hasCanonical = selector.isMember("requireCanonical");
+        if (!hash.starts_with("0x") || !isBlockHashString(hash) ||
+            !bcos::isHexString(std::string(hash)) || selector.size() != (hasCanonical ? 2U : 1U) ||
+            (hasCanonical && !selector["requireCanonical"].isBool()))
+        {
+            BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, "Invalid block hash selector"));
+        }
+        co_return co_await selectStateBlockByHash(crypto::HashType(hash, crypto::HashType::FromHex),
+            hasCanonical && selector["requireCanonical"].asBool());
+    }
+
+    auto const numberTag = toView(selector["blockNumber"]);
+    if (selector.size() != 1 || !numberTag.starts_with("0x") || numberTag.size() <= 2 ||
+        (numberTag.size() > 3 && numberTag[2] == '0'))
+    {
+        BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, "Invalid block number selector"));
+    }
+    auto const number = bcos::safeFromQuantity(numberTag);
+    // The parser rejects malformed digits and overflow alike. A well-formed quantity
+    // outside the ledger's range still identifies a block that this node cannot have.
+    if (!number && !bcos::isHexString(std::string(numberTag)))
+    {
+        BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, "Invalid block number selector"));
+    }
+    if (!number || !std::in_range<protocol::BlockNumber>(*number))
+    {
+        BOOST_THROW_EXCEPTION(
+            JsonRpcException(Web3ResourceNotFound, std::string(c_blockNotFoundMessage)));
+    }
+    auto const blockNumber = static_cast<protocol::BlockNumber>(*number);
+    auto const [head, _] = co_await getBlockNumberAndHeadByTag("latest", &selected);
+    if (blockNumber <= head)
+    {
+        try
+        {
+            auto state = co_await stateReadContext(blockNumber, &selected);
+            if (state.block && state.block->blockHeader())
+            {
+                co_return SelectedStateBlock{blockNumber, head, std::move(state)};
+            }
+        }
+        catch (ledger::NotFoundBlockHeader const&)
+        {}
+    }
+    BOOST_THROW_EXCEPTION(
+        JsonRpcException(Web3ResourceNotFound, std::string(c_blockNotFoundMessage)));
+}
+
+task::Task<EthEndpoint::SelectedStateBlock> EthEndpoint::selectStateBlockByHash(
+    crypto::HashType hash, bool requireCanonical)
+{
+    auto const matches = [&hash](protocol::Block::Ptr const& block) {
+        return block && block->blockHeader() &&
+               protocol::canonicalBlockHash(*block->blockHeader()) == hash;
+    };
+    try
+    {
+        if (auto const& reader = m_nodeService->opCanonicalReader())
+        {
+            // Pin a retained branch before sampling the canonical view. Finalization can
+            // move the block to the backend or prune it while this request is in flight.
+            auto retained = co_await reader->captureWindowView(hash);
+            if (retained && !requireCanonical)
+            {
+                try
+                {
+                    auto block = co_await retained->window->block(retained->number, ledger::HEADER);
+                    if (matches(block))
+                    {
+                        // This request can use the pinned branch without walking the head chain.
+                        auto const head = (co_await reader->head()).number;
+                        StateReadContext state{.block = std::move(block)};
+                        state.mptReader = retained->window->takeMptNodeReader(&state.stateStorage);
+                        co_return SelectedStateBlock{retained->number, head, std::move(state)};
+                    }
+                }
+                catch (ledger::NotFoundBlockHeader const&)
+                {}
+                retained.reset();
+            }
+            std::optional<HeadReadView> selected = co_await reader->captureHeadView();
+            auto const number = co_await selected->window->blockNumber(hash);
+            auto const head = selected->head;
+            if (number && *number >= 0 && *number <= head)
+            {
+                auto state = co_await stateReadContext(*number, &selected);
+                if (matches(state.block))
+                {
+                    co_return SelectedStateBlock{*number, head, std::move(state)};
+                }
+            }
+            if (retained &&
+                matches(co_await retained->window->block(retained->number, ledger::HEADER)))
+            {
+                BOOST_THROW_EXCEPTION(JsonRpcException(Web3DefaultError, "Block is not canonical"));
+            }
+        }
+        else
+        {
+            auto const number = co_await ledgerBlockNumberByHash(hash, Web3ResourceNotFound);
+            auto const head = co_await ledger::getCurrentBlockNumber(*m_nodeService->ledger());
+            if (number >= 0 && number <= head)
+            {
+                auto state = co_await stateReadContext(number);
+                // The Eth and Fisco ledger index only exposes canonical hashes, so either
+                // requireCanonical value has the same effect here. A reorg between the
+                // index and header reads must not substitute the replacement block.
+                if (matches(state.block))
+                {
+                    co_return SelectedStateBlock{number, head, std::move(state)};
+                }
+            }
+        }
+    }
+    catch (ledger::NotFoundBlockHeader const&)
+    {}
+    BOOST_THROW_EXCEPTION(
+        JsonRpcException(Web3ResourceNotFound, std::string(c_blockNotFoundMessage)));
 }
 
 task::Task<std::shared_ptr<NodeService::StateStorage>> EthEndpoint::latestStateStorage()
@@ -3022,7 +3177,7 @@ constexpr int32_t EthGetProofUnavailable = -32004;
 
 task::Task<void> EthEndpoint::getProof(const Json::Value& request, Json::Value& response)
 {
-    // params: address(DATA 20B), storageKeys(DATA[] of 32B), blockNumber(QTY|TAG) (EIP-1186)
+    // params: address(DATA 20B), storageKeys(DATA[] of 32B), block selector (QTY|TAG|HASH|OBJECT)
     // result: {address, balance, nonce, codeHash, storageHash, accountProof[], storageProof[]}
     Address address;
     try
@@ -3051,16 +3206,26 @@ task::Task<void> EthEndpoint::getProof(const Json::Value& request, Json::Value& 
             BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, "Invalid storage key"));
         }
     }
-    // Resolve the block parameter to a string, accepting the EIP-1898 object form the
-    // fault-proof preimage server (kona-host) sends for a block hash; the plain string forms
-    // are unchanged.
-    auto const blockTagStr = resolveBlockTagString(request[2U]);
-    std::string_view const blockTag = blockTagStr;
+    auto const& selector = request[2U];
+    auto const blockTag = toView(selector);
+    if (!selector.isObject() && blockTag.empty())
+    {
+        // Proofs require an explicit block. The legacy tag resolver would use latest here.
+        BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, "Unsupported block parameter"));
+    }
     protocol::BlockNumber blockNumber = 0;
     protocol::BlockNumber head = 0;
     StateReadContext context;
     auto const ledger = m_nodeService->ledger();
-    if (auto const& reader = m_nodeService->opCanonicalReader())
+    if (selector.isObject())
+    {
+        // kona-host sends a hash object. Keep its selected trie and canonicality check together.
+        auto state = co_await selectStateBlock(selector);
+        blockNumber = state.number;
+        head = state.head;
+        context = std::move(state.state);
+    }
+    else if (auto const& reader = m_nodeService->opCanonicalReader())
     {
         std::optional<engine::OpCanonicalReader::WindowBlockView> selected;
         if (isBlockHashString(blockTag))
@@ -3097,12 +3262,14 @@ task::Task<void> EthEndpoint::getProof(const Json::Value& request, Json::Value& 
     else
     {
         std::tie(blockNumber, head) = co_await getBlockNumberAndHeadByTag(blockTag);
+        requireExecutionStateBlock(*m_nodeService, blockNumber, head);
         context = co_await stateReadContext(blockNumber);
     }
     if (c_fileLogLevel == TRACE)
     {
         WEB3_LOG(TRACE) << "eth_getProof" << LOG_KV("address", address.hexPrefixed())
-                        << LOG_KV("slotCount", slots.size()) << LOG_KV("blockTag", blockTag)
+                        << LOG_KV("slotCount", slots.size())
+                        << LOG_KV("blockTag", printJson(selector))
                         << LOG_KV("blockNumber", blockNumber);
     }
 
@@ -3175,6 +3342,11 @@ task::Task<void> EthEndpoint::getProof(const Json::Value& request, Json::Value& 
         entryJson["key"] = entry.key.hexPrefixed();
         if (!entry.inMPT)
         {
+            if (selector.isObject())
+            {
+                BOOST_THROW_EXCEPTION(JsonRpcException(
+                    EthGetProofUnavailable, "Slot not in trie (dormant in scenario A)"));
+            }
             // SlotNotInMPT (spec §5.9): the slot is absent from the scenario-A storage trie, so
             // no Merkle proof exists — "value" is the authoritative flat-KV truth, "proof" the
             // empty array. Forward the resolved blockNumber (not a hardcoded 0 like the other
