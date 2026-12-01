@@ -18,6 +18,7 @@
 #include <bcos-task/Wait.h>
 #include <boost/test/unit_test.hpp>
 #include <algorithm>
+#include <array>
 #include <future>
 #include <string_view>
 
@@ -106,6 +107,49 @@ BOOST_AUTO_TEST_CASE(malformedParamsReportError)
     // Wrong arity / type should surface a JSON-RPC error, not crash.
     auto resp = call(req("eth_getBlockByNumber", R"([])"));
     BOOST_CHECK(resp.isMember("error") || resp.isMember("result"));
+}
+
+BOOST_AUTO_TEST_CASE(logFilterErrorCodesKeepTheirBatchIds)
+{
+    Json::Value requests;
+    Json::Reader reader;
+    BOOST_REQUIRE(reader.parse(R"([
+        {"jsonrpc":"2.0","id":31,"method":"eth_getLogs","params":[
+            {"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","fromBlock":"0x1"}]},
+        {"jsonrpc":"2.0","id":32,"method":"eth_newFilter","params":[{"blockHash":""}]},
+        {"jsonrpc":"2.0","id":33,"method":"eth_getLogs","params":[{"fromBlock":"0x2","toBlock":"0x1"}]},
+        {"jsonrpc":"2.0","id":34,"method":"eth_getLogs","params":[{"topics":[null,null,null,null,null]}]},
+        {"jsonrpc":"2.0","id":35,"method":"eth_getLogs","params":[
+            {"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111"}]},
+        {"jsonrpc":"2.0","id":36,"method":"eth_noSuchMethod","params":[]},
+        {"jsonrpc":"2.0","id":37,"method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0x1"}]},
+        {"jsonrpc":"2.0","id":38,"method":"eth_newFilter","params":[{"fromBlock":"0x2","toBlock":"0x1"}]}
+    ])",
+        requests));
+    std::array<int, 8> const codes{InvalidParams, InvalidParams, InvalidParams, InvalidParams,
+        Web3DefaultError, MethodNotFound, 0, InvalidParams};
+    auto const batch = call(requests.toStyledString());
+    BOOST_REQUIRE(batch.isArray());
+    BOOST_REQUIRE_EQUAL(batch.size(), requests.size());
+    for (Json::ArrayIndex index = 0; index < requests.size(); ++index)
+    {
+        auto const& request = requests[index];
+        auto const reply = std::find_if(batch.begin(), batch.end(),
+            [&](Json::Value const& item) { return item["id"] == request["id"]; });
+        BOOST_REQUIRE(reply != batch.end());
+        auto const single = call(request.toStyledString());
+        BOOST_CHECK(*reply == single);
+        if (codes[index] != 0)
+        {
+            BOOST_CHECK_EQUAL(single["error"]["code"].asInt(), codes[index]);
+        }
+        else
+        {
+            BOOST_CHECK(single["result"].isArray());
+        }
+    }
+    auto const missingFilter = call(req("eth_getFilterLogs", R"(["0xdead"])"));
+    BOOST_CHECK_EQUAL(missingFilter["error"]["code"].asInt(), Web3DefaultError);
 }
 
 BOOST_AUTO_TEST_CASE(getBlockTransactionCountByNumberEarliestAndPending)
