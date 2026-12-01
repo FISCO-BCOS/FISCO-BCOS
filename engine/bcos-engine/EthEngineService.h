@@ -137,6 +137,7 @@ struct EthPayloadArtifacts
     /// pruning) when newPayload commits the block. Kept until the durable write succeeds,
     /// same rule as header/receipts, so a failed attempt's retry re-reads it.
     std::shared_ptr<const ledger::mpt::MPTDeltaLayer> mptDelta = nullptr;
+    typename ViewType::MutableStorage* mptStateLayer = nullptr;
     /// The block's rollback journal, captured BEFORE pushView in newPayload's commit
     /// section and stashed here immediately: a commit attempt that throws after pushView
     /// has consumed the view cannot recapture on the CL's retry (captureRollbackJournal

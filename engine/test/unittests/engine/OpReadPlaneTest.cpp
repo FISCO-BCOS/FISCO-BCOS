@@ -33,7 +33,7 @@
 #include <bcos-rpc/web3jsonrpc/endpoints/EthEndpoint.h>
 #include <bcos-rpc/web3jsonrpc/utils/CanonicalReads.h>
 #include <bcos-rpc/web3jsonrpc/utils/util.h>
-#include <bcos-storage/MPTNodeReadStorage.h>
+#include <bcos-ledger/mpt/MPTNodeReadStorage.h>
 #include <bcos-utilities/DataConvertUtility.h>
 #include <engine/bcos-engine/OpCanonicalReaderImpl.h>
 #include <json/json.h>

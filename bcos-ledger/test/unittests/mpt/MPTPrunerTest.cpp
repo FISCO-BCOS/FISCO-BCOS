@@ -58,6 +58,64 @@ using PruneBackend = bcos::storage2::memory_storage::MemoryStorage<bcos::executo
     bcos::executor_v1::StateValue, bcos::storage2::memory_storage::ORDERED>;
 using Pruner = MPTPruner<PruneBackend>;
 
+struct InstrumentedPruneBackend
+{
+    PruneBackend storage;
+    int failOnMptBatch = -1;
+    int mptBatches = 0;
+    int mptPuts = 0;
+
+    auto readOne(auto key, auto&&... args)
+    {
+        return storage.readOne(std::move(key), std::forward<decltype(args)>(args)...);
+    }
+    auto readSome(std::ranges::input_range auto keys, auto&&... args)
+    {
+        return storage.readSome(std::move(keys), std::forward<decltype(args)>(args)...);
+    }
+    auto range(auto&&... args)
+    {
+        return storage.range(std::forward<decltype(args)>(args)...);
+    }
+    auto removeSome(std::ranges::input_range auto keys, auto&&... args)
+    {
+        return storage.removeSome(std::move(keys), std::forward<decltype(args)>(args)...);
+    }
+    auto removeOne(auto key, auto&&... args)
+    {
+        return storage.removeOne(std::move(key), std::forward<decltype(args)>(args)...);
+    }
+
+    bcos::task::Task<void> writeSome(std::ranges::forward_range auto keyValues)
+    {
+        int puts = 0;
+        for (auto const& [key, value] : keyValues)
+        {
+            if (bcos::executor_v1::StateKeyView{key}.m_table == bcos::storage2::kMPTTable)
+            {
+                ++puts;
+            }
+        }
+        if (puts != 0)
+        {
+            ++mptBatches;
+            mptPuts += puts;
+            if (mptBatches == failOnMptBatch)
+            {
+                throw std::runtime_error("injected MPT write failure");
+            }
+        }
+        co_await storage.writeSome(std::move(keyValues));
+    }
+
+    bcos::task::Task<void> writeOne(
+        bcos::executor_v1::StateKey key, bcos::executor_v1::StateValue value)
+    {
+        co_await writeSome(std::vector<std::pair<bcos::executor_v1::StateKey,
+            bcos::executor_v1::StateValue>>{{std::move(key), std::move(value)}});
+    }
+};
+
 /// The (h256 → raw RLP) trie-node facade over the StateKey-keyed backend — the same mapping the
 /// production adapters (ViewNodeStorage / MPTNodeReadStorage) apply: StateKey{"/mpt/", digest}.
 /// Test-local because the production adapters live in transaction-scheduler / bcos-storage and
@@ -1753,12 +1811,14 @@ BOOST_AUTO_TEST_CASE(RebuildInvalidatesUntrackedStoredCounts)
         rebuilt.init(1, /*executorVersion=*/0, rootLookupOf(roots), /*sweepGarbage=*/false));
     BOOST_CHECK(rebuilt.countOf(abandoned) == std::optional<uint64_t>{0});
     BOOST_CHECK(!rebuilt.deadlineOf(abandoned).has_value());
+    auto const trackedAfterRebuild = rebuilt.trackedCount();
 
     MPTDeltaLayer born;
     born.refCountDeltas[abandoned] = 1;
     born.newNodes[abandoned] = bcos::bytes{0xBB};
     commitPruneBlock(backend, rebuilt, 2, born);
     BOOST_CHECK(rebuilt.countOf(abandoned) == std::optional<uint64_t>{1});
+    BOOST_CHECK_EQUAL(rebuilt.trackedCount(), trackedAfterRebuild + 1);
 
     MPTDeltaLayer obsoleted;
     obsoleted.refCountDeltas[abandoned] = -1;
@@ -1766,8 +1826,106 @@ BOOST_AUTO_TEST_CASE(RebuildInvalidatesUntrackedStoredCounts)
     commitPruneBlock(backend, rebuilt, 3, obsoleted);
     BOOST_CHECK(rebuilt.countOf(abandoned) == std::optional<uint64_t>{0});
     BOOST_CHECK(rebuilt.deadlineOf(abandoned) == std::optional<uint64_t>{5});
+    BOOST_CHECK_EQUAL(rebuilt.trackedCount(), trackedAfterRebuild + 1);
     runEmptyBlocks(backend, rebuilt, 4, 5);
     BOOST_CHECK(!nodeRowExists(backend, abandoned));
+    BOOST_CHECK_EQUAL(rebuilt.trackedCount(), trackedAfterRebuild);
+}
+
+BOOST_AUTO_TEST_CASE(FailedRollbackRebuildRecoversBeforeNextCommit)
+{
+    InstrumentedPruneBackend backend;
+    BackendNodeStorage nodes(backend);
+    writeMptActivation(backend, /*activation=*/0);
+    constexpr int64_t N = 2;
+    auto const rootA = seedTrieFlushed(nodes, emptyRootHash(),
+        {{accountKeyHash(makeAddress(1)), makePruneAccount(0, 100).encode()}})
+                           .root;
+    auto const rootB = seedTrieFlushed(
+        nodes, rootA, {{accountKeyHash(makeAddress(1)), makePruneAccount(1, 200).encode()}})
+                           .root;
+    std::map<bcos::protocol::BlockNumber, bcos::h256> const roots{{1, rootA}, {2, rootB}};
+
+    using RecoveryPruner = MPTPruner<InstrumentedPruneBackend>;
+    RecoveryPruner pruner(backend, N);
+    bcos::task::syncWait(
+        pruner.init(2, /*executorVersion=*/0, rootLookupOf(roots), /*sweepGarbage=*/false));
+    auto const abandoned = garbageHash(0xF1);
+    bcos::task::syncWait(nodes.writeOne(abandoned, bcos::bytes{0xBB}));
+
+    backend.failOnMptBatch = backend.mptBatches + 2;
+    BOOST_CHECK_THROW(
+        bcos::task::syncWait(pruner.coOnRollback(1, rootLookupOf(roots))), std::runtime_error);
+    auto marker = bcos::task::syncWait(bcos::storage2::readOne(backend,
+        bcos::executor_v1::StateKey{bcos::storage2::kMPTPruneMetaTable,
+            bcos::storage2::kMPTPruneRebuildInProgressKey}));
+    BOOST_REQUIRE(marker.has_value());
+    BOOST_CHECK_EQUAL(marker->get(), "1");
+
+    backend.failOnMptBatch = backend.mptBatches + 1;
+    BOOST_CHECK_THROW(
+        bcos::task::syncWait(pruner.coPreparePruneRows(2, MPTDeltaLayer{})), std::runtime_error);
+    backend.failOnMptBatch = -1;
+    PruneRowBatch next;
+    BOOST_CHECK_NO_THROW(next = bcos::task::syncWait(pruner.coPreparePruneRows(2, MPTDeltaLayer{})));
+    BOOST_CHECK(!next.upserts.empty());
+    marker = bcos::task::syncWait(bcos::storage2::readOne(backend,
+        bcos::executor_v1::StateKey{bcos::storage2::kMPTPruneMetaTable,
+            bcos::storage2::kMPTPruneRebuildInProgressKey}));
+    BOOST_REQUIRE(marker.has_value());
+    BOOST_CHECK_EQUAL(marker->get(), "0");
+    BOOST_CHECK(pruner.countOf(rootA) == std::optional<uint64_t>{1});
+}
+
+BOOST_AUTO_TEST_CASE(RebuildSkipsUnchangedNodeWrites)
+{
+    InstrumentedPruneBackend backend;
+    BackendNodeStorage nodes(backend);
+    writeMptActivation(backend, /*activation=*/0);
+    auto const root = seedTrieFlushed(nodes, emptyRootHash(),
+        {{accountKeyHash(makeAddress(1)), makePruneAccount(0, 100).encode()}})
+                          .root;
+    std::map<bcos::protocol::BlockNumber, bcos::h256> const roots{{1, root}};
+    using InstrumentedPruner = MPTPruner<InstrumentedPruneBackend>;
+    InstrumentedPruner pruner(backend, 2);
+    bcos::task::syncWait(
+        pruner.init(1, /*executorVersion=*/0, rootLookupOf(roots), /*sweepGarbage=*/false));
+
+    auto const abandoned = garbageHash(0xF0);
+    bcos::task::syncWait(nodes.writeOne(abandoned, bcos::bytes{0xBB}));
+    bcos::task::syncWait(pruner.init(1, /*executorVersion=*/0, rootLookupOf(roots),
+        /*sweepGarbage=*/false, /*progress=*/{}, /*forceRebuild=*/true));
+    BOOST_CHECK_GT(backend.mptPuts, 0);
+
+    auto const putsBeforeNoopRebuild = backend.mptPuts;
+    bcos::task::syncWait(pruner.init(1, /*executorVersion=*/0, rootLookupOf(roots),
+        /*sweepGarbage=*/false, /*progress=*/{}, /*forceRebuild=*/true));
+    BOOST_CHECK_EQUAL(backend.mptPuts, putsBeforeNoopRebuild);
+}
+
+BOOST_AUTO_TEST_CASE(MalformedMetadataIntegerThrowsTypedException)
+{
+    PruneBackend backend;
+    BackendNodeStorage nodes(backend);
+    writeMptActivation(backend, /*activation=*/0);
+    auto const root = seedTrieFlushed(nodes, emptyRootHash(),
+        {{accountKeyHash(makeAddress(1)), makePruneAccount(0, 100).encode()}})
+                          .root;
+    std::map<bcos::protocol::BlockNumber, bcos::h256> const roots{{1, root}};
+    Pruner initial(backend, 2);
+    bcos::task::syncWait(
+        initial.init(1, /*executorVersion=*/0, rootLookupOf(roots), /*sweepGarbage=*/false));
+
+    bcos::storage::Entry invalid;
+    invalid.set(std::string_view{"1 trailing"});
+    bcos::task::syncWait(bcos::storage2::writeOne(backend,
+        bcos::executor_v1::StateKey{bcos::storage2::kMPTPruneMetaTable,
+            bcos::storage2::kMPTPruneTrackedCountKey},
+        std::move(invalid)));
+    Pruner restored(backend, 2);
+    BOOST_CHECK_THROW(bcos::task::syncWait(restored.init(
+                          1, /*executorVersion=*/0, rootLookupOf(roots), /*sweepGarbage=*/false)),
+        MPTInvariantViolation);
 }
 
 BOOST_AUTO_TEST_CASE(InterruptedRebuildMarkerPreventsFastRestore)

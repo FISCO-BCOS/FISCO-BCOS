@@ -772,6 +772,8 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
             stateLayerQueued = true;
             if (artifactIt->second.view)
             {
+                artifactIt->second.mptStateLayer =
+                    std::addressof(mutableStorage(*artifactIt->second.view));
                 localView = std::move(*artifactIt->second.view);
                 artifactIt->second.view.reset();
             }
@@ -854,6 +856,7 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
             }
         }
     }
+    auto* stateLayer = localArtifact ? localArtifact->mptStateLayer : nullptr;
     if (localView)
     {
         m_globalStateStorage.pushView(std::move(*localView));
@@ -964,8 +967,18 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
         // retry reproduces the identical batch).
         if (localArtifact->mptDelta)
         {
-            co_await scheduler_v1::prepareMPTPruneRows(*m_commitObserver,
-                cached->executionPayload.blockNumber, *localArtifact->mptDelta, prewriteStorage);
+            if (stateLayer)
+            {
+                co_await scheduler_v1::prepareMPTPruneRowsForMerge(*m_commitObserver,
+                    cached->executionPayload.blockNumber, *localArtifact->mptDelta, *stateLayer,
+                    prewriteStorage);
+            }
+            else
+            {
+                co_await scheduler_v1::prepareMPTPruneRows(*m_commitObserver,
+                    cached->executionPayload.blockNumber, *localArtifact->mptDelta,
+                    prewriteStorage);
+            }
         }
         // Land the prewritten rows together with the queued view layer, then let a
         // later commit drain any layer a previously failed attempt left queued.

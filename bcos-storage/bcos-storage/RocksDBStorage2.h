@@ -139,7 +139,9 @@ public:
         auto rocksDBKeys = encodedKeys | std::ranges::views::transform([](const auto& encodedKey) {
             return ::rocksdb::Slice(std::ranges::data(encodedKey), std::ranges::size(encodedKey));
         }) | std::ranges::to<std::vector>();
-        rocksDBRef().MultiGet(readOptions(), rocksDBRef().DefaultColumnFamily(), rocksDBKeys.size(),
+        auto options = readOptions();
+        options.fill_cache = false;
+        rocksDBRef().MultiGet(options, rocksDBRef().DefaultColumnFamily(), rocksDBKeys.size(),
             rocksDBKeys.data(), results.data(), status.data());
 
         auto values =

@@ -46,6 +46,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -256,12 +257,29 @@ public:
     /// @p sweepGarbage mirrors
     /// storage.mpt_prune_sweep_garbage: false skips the Phase-3 garbage scan entirely (only an
     /// informational hint is logged), true deletes the unreachable rows while scanning.
+    /// A failed initialization or rollback rebuild keeps its recovery context; the next prepare
+    /// retries a forced rebuild before applying any new block's reference movements.
     /// @throws MPTInvariantViolation when a
     /// reachable node row is missing (the trie is the source of truth — fail loud, same
     /// convention as Trie.h) or the head header carries no root.
     bcos::task::Task<void> init(bcos::protocol::BlockNumber currentBlock, int64_t executorVersion,
         StateRootLookup stateRootAt, bool sweepGarbage, GarbageProgress progress = {},
         bool forceRebuild = false, bool allowRebuild = true)
+    {
+        m_recoveryHead = currentBlock;
+        m_recoveryStateRootAt = stateRootAt;
+        m_recoveryRequired = true;
+        co_await initImpl(currentBlock, executorVersion, std::move(stateRootAt), sweepGarbage,
+            std::move(progress), forceRebuild, allowRebuild);
+        m_recoveryHead = -1;
+        m_recoveryStateRootAt = {};
+        m_recoveryRequired = false;
+    }
+
+private:
+    bcos::task::Task<void> initImpl(bcos::protocol::BlockNumber currentBlock,
+        int64_t executorVersion, StateRootLookup stateRootAt, bool sweepGarbage,
+        GarbageProgress progress, bool forceRebuild, bool allowRebuild)
     {
         m_watermark.store(currentBlock, std::memory_order_relaxed);
         m_executorVersion = executorVersion;
@@ -560,6 +578,7 @@ public:
         m_counts.clear();
     }
 
+public:
     /// The pruning rows for @p blockNumber: node/metadata upserts, expired deletions and queue
     /// changes, computed from batched reads of only the affected nodes.
     /// IDEMPOTENT under commit retry: the block's effects are staged on the m_staged* overlay
@@ -570,6 +589,7 @@ public:
     bcos::task::Task<PruneRowBatch> coPreparePruneRows(
         bcos::protocol::BlockNumber blockNumber, MPTDeltaLayer const& delta) override
     {
+        co_await recoverIfNeeded();
         PruneRowBatch out;
         m_originalCounts.clear();
         m_stagedRaw.clear();
@@ -739,7 +759,10 @@ public:
         int64_t tracked = static_cast<int64_t>(m_trackedCount);
         for (auto const& [hash, staged] : m_stagedCounts)
         {
-            bool const before = m_originalCounts.contains(hash);
+            auto const original = m_originalCounts.find(hash);
+            bool const before = original != m_originalCounts.end() &&
+                                (original->second.count != 0 ||
+                                    original->second.deadline.has_value());
             bool const after = staged.count != 0 || staged.deadline.has_value();
             if (before != after)
             {
@@ -749,7 +772,6 @@ public:
             {
                 continue;
             }
-            auto const original = m_originalCounts.find(hash);
             bool const changed = original == m_originalCounts.end() ||
                                  original->second.count != staged.count ||
                                  original->second.deadline != staged.deadline;
@@ -998,6 +1020,16 @@ private:
                 reinterpret_cast<bcos::byte const*>(key.m_key.data() + 8), bcos::h256::SIZE))};
     }
 
+    bcos::task::Task<void> recoverIfNeeded()
+    {
+        if (!m_recoveryRequired)
+        {
+            co_return;
+        }
+        co_await init(m_recoveryHead, m_executorVersion, m_recoveryStateRootAt,
+            /*sweepGarbage=*/false, /*progress=*/{}, /*forceRebuild=*/true, m_allowRebuild);
+    }
+
     bcos::task::Task<StoredNodeMap> readStoredNodes(std::vector<bcos::h256> const& hashes) const
     {
         StoredNodeMap result;
@@ -1038,6 +1070,22 @@ private:
         return entry;
     }
 
+    template <class Integer>
+    static Integer parseMetadataInteger(std::string_view raw, std::string_view field)
+    {
+        Integer value{};
+        auto const* begin = raw.data();
+        auto const* end = begin + raw.size();
+        auto const [position, error] = std::from_chars(begin, end, value);
+        if (error != std::errc{} || position != end)
+        {
+            BOOST_THROW_EXCEPTION(MPTInvariantViolation{} << bcos::errinfo_comment(
+                                      "invalid MPT prune metadata integer in " +
+                                      std::string(field)));
+        }
+        return value;
+    }
+
     void appendMetadata(PruneRowBatch& out, uint64_t tracked, bcos::h256 const& headRoot) const
     {
         out.upserts.emplace_back(metadataKey(bcos::storage2::kMPTPruneTrackedCountKey),
@@ -1074,8 +1122,10 @@ private:
         auto const trackedRaw = trackedEntry->get();
         auto const rootRaw = rootEntry->get();
         auto const windowRaw = windowEntry->get();
-        state.tracked = std::stoull(std::string(trackedRaw));
-        auto const storedWindow = std::stoll(std::string(windowRaw));
+        state.tracked = parseMetadataInteger<uint64_t>(
+            trackedRaw, bcos::storage2::kMPTPruneTrackedCountKey);
+        auto const storedWindow =
+            parseMetadataInteger<int64_t>(windowRaw, bcos::storage2::kMPTPruneWindowKey);
         state.matches =
             (!rebuildEntry || rebuildEntry->get() == "0") && storedWindow == m_pruneWindow &&
             rootRaw.size() == bcos::h256::SIZE &&
@@ -1138,11 +1188,18 @@ private:
                                           "MPT pruning rebuild: reachable node row missing"));
             }
             auto const& computed = m_counts[hash];
+            auto const deadline = computed.deadline.value_or(0);
+            if (stored->second.refCount == computed.count && stored->second.deadline == deadline)
+            {
+                continue;
+            }
             upserts.emplace_back(bcos::ledger::mptNodeStateKey(hash),
-                makeEntry(encodeStoredNode(
-                    bcos::ref(stored->second.rlp), computed.count, computed.deadline.value_or(0))));
+                makeEntry(encodeStoredNode(bcos::ref(stored->second.rlp), computed.count, deadline)));
         }
-        co_await bcos::storage2::writeSome(*m_backend, std::move(upserts));
+        if (!upserts.empty())
+        {
+            co_await bcos::storage2::writeSome(*m_backend, std::move(upserts));
+        }
     }
 
     bcos::task::Task<void> invalidateUntrackedNodes()
@@ -1173,17 +1230,21 @@ private:
             {
                 continue;
             }
-            bcos::bytes raw;
+            StoredNode stored;
             try
             {
-                raw = decodeStoredNode(entry->get()).rlp;
+                stored = decodeStoredNode(entry->get());
             }
             catch (bcos::storage2::MPTNodeStorageError const&)
             {
                 continue;
             }
+            if (stored.refCount == 0 && stored.deadline == 0)
+            {
+                continue;
+            }
             upserts.emplace_back(bcos::ledger::mptNodeStateKey(hash),
-                makeEntry(encodeStoredNode(bcos::ref(raw), 0, 0)));
+                makeEntry(encodeStoredNode(bcos::ref(stored.rlp), 0, 0)));
             if (upserts.size() >= SWEEP_DELETE_CHUNK)
             {
                 co_await bcos::storage2::writeSome(*m_backend, std::move(upserts));
@@ -1562,6 +1623,9 @@ private:
     // (the lane — legacy vs Ethereum — decides firstMptBlock; it is genesis-fixed, so the
     // init-time value stays correct across a reorg).
     int64_t m_executorVersion = 0;
+    bcos::protocol::BlockNumber m_recoveryHead = -1;
+    StateRootLookup m_recoveryStateRootAt;
+    bool m_recoveryRequired = false;
     std::atomic<int64_t> m_watermark{-1};
     uint64_t m_lastSweepDeleted = 0;
     uint64_t m_trackedCount = 0;

@@ -191,4 +191,28 @@ BOOST_AUTO_TEST_CASE(mutationsThrowReadsSurvive)
     BOOST_CHECK(!task::syncWait(reader->readOne(hashB)).has_value());
 }
 
+BOOST_AUTO_TEST_CASE(startupFormatProbeAcceptsEmptyAndRefcountedRows)
+{
+    StateRocksDB storage(*rocksDB, StateKeyResolver{}, StateValueResolver{});
+    BOOST_CHECK_NO_THROW(task::syncWait(storage2::validateMPTNodeStorageFormat(storage)));
+    task::syncWait(writeNodeRow(storage, hashA, nodeRlpA()));
+    BOOST_CHECK_NO_THROW(task::syncWait(storage2::validateMPTNodeStorageFormat(storage)));
+}
+
+BOOST_AUTO_TEST_CASE(startupFormatProbeRejectsLegacyRowsWithRecoveryAction)
+{
+    StateRocksDB storage(*rocksDB, StateKeyResolver{}, StateValueResolver{});
+    storage::Entry legacy;
+    auto const raw = nodeRlpA();
+    legacy.set(bcos::bytesConstRef(raw.data(), raw.size()));
+    task::syncWait(
+        storage2::writeOne(storage, storage2::mptNodeStateKey(hashA), std::move(legacy)));
+    BOOST_CHECK_EXCEPTION(task::syncWait(storage2::validateMPTNodeStorageFormat(storage)),
+        bcos::storage2::MPTNodeStorageError, [](auto const& e) {
+            auto const diagnostic = boost::diagnostic_information(e);
+            return diagnostic.find("resynchronize") != std::string::npos &&
+                   diagnostic.find("older binaries") != std::string::npos;
+        });
+}
+
 BOOST_AUTO_TEST_SUITE_END()

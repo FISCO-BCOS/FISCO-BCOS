@@ -1239,6 +1239,7 @@ public:
         //    contract). A commit
         //    that fails before onCommit is retried by the sync loop and simply re-runs
         //    the hook — the pruner's staged overlay is discarded and re-derived.
+        auto* stateLayer = mptDelta ? std::addressof(mutableStorage(view)) : nullptr;
         globalStateStorage.pushView(std::move(view));
         try
         {
@@ -1308,8 +1309,8 @@ public:
             {
                 // Node/metadata upserts, expired deletions and queue changes land in the SAME
                 // WriteBatch as the block data (crash-atomicity contract, CommitObserver.h).
-                co_await prepareMPTPruneRows(
-                    *m_commitObserver, ethHeader.number, *mptDelta, prewriteStorage);
+                co_await prepareMPTPruneRowsForMerge(*m_commitObserver, ethHeader.number,
+                    *mptDelta, *stateLayer, prewriteStorage);
             }
             co_await globalStateStorage.mergeBackStorage(prewriteStorage);
         }

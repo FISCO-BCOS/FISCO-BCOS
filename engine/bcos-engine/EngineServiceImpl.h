@@ -445,6 +445,7 @@ private:
         /// CommitObserver (MPT pruning) when the block commits; kept until the durable write
         /// succeeds, same rule as header/receipts, so a failed attempt's retry re-reads it.
         std::shared_ptr<const ledger::mpt::MPTDeltaLayer> mptDelta = nullptr;
+        typename ViewType::MutableStorage* mptStateLayer = nullptr;
     };
 
     /// Per-method Engine API version windows. forkchoiceUpdated tops out at V3 (the
@@ -573,6 +574,7 @@ private:
         // block's in-flight layer (and could fail on it).
         bool stateLayerQueued = false;
         typename GlobalStateStorageType::MutableStorage prewriteStorage;
+        typename GlobalStateStorageType::MutableStorage* stateLayer = nullptr;
         protocol::Block::Ptr persistBlock;
         std::shared_ptr<protocol::ConstTransactions> blockTxs;
         // The committing block's MPT delta (null on the XOR-root path), borrowed from the
@@ -675,8 +677,11 @@ private:
             if (it->second.view || it->second.header)
             {
                 stateLayerQueued = true;
+                stateLayer = it->second.mptStateLayer;
                 if (it->second.view)
                 {
+                    stateLayer = std::addressof(mutableStorage(*it->second.view));
+                    it->second.mptStateLayer = stateLayer;
                     m_globalStateStorage.get().pushView(std::move(*it->second.view));
                 }
                 it->second.view.reset();
@@ -773,8 +778,17 @@ private:
             // re-derived, so the retry reproduces the identical batch).
             if (commitMptDelta)
             {
-                co_await scheduler_v1::prepareMPTPruneRows(*m_commitObserver,
-                    request.executionPayload.blockNumber, *commitMptDelta, prewriteStorage);
+                if (stateLayer)
+                {
+                    co_await scheduler_v1::prepareMPTPruneRowsForMerge(*m_commitObserver,
+                        request.executionPayload.blockNumber, *commitMptDelta, *stateLayer,
+                        prewriteStorage);
+                }
+                else
+                {
+                    co_await scheduler_v1::prepareMPTPruneRows(*m_commitObserver,
+                        request.executionPayload.blockNumber, *commitMptDelta, prewriteStorage);
+                }
             }
             // Land the prewritten rows together with the oldest queued layer (the
             // commit contract's prewrite+merge pairing), then drain the whole queue.

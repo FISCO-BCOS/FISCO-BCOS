@@ -88,9 +88,8 @@ public:
     /// whatever in-memory state it derives from the committed chain. @p stateRootAt resolves
     /// post-rollback state roots (every queried block is <= newHead, whose rows the rollback
     /// keeps). The default is a no-op — an observer that keeps no per-chain state (Noop) has
-    /// nothing to rebuild. MAY throw: a failed rebuild leaves the observer's state undefined,
-    /// which must surface to the rollback caller rather than run on with a stale view of the
-    /// chain.
+    /// nothing to rebuild. MAY throw: a failed rebuild must surface to the rollback caller and
+    /// leave the observer refusing or repairing later prepare calls until recovery succeeds.
     virtual bcos::task::Task<void> coOnRollback(
         bcos::protocol::BlockNumber /*newHead*/, StateRootLookup /*stateRootAt*/)
     {

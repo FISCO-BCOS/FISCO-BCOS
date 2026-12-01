@@ -37,6 +37,7 @@
 #include <bcos-ledger/mpt/MPTDeltaLayer.h>
 #include <bcos-ledger/mpt/MPTFeatureGates.h>
 #include <bcos-ledger/mpt/StateRoots.h>
+#include <bcos-storage/KeyPrefixes.h>
 #include <bcos-task/Task.h>
 #include <boost/lexical_cast.hpp>
 
@@ -168,11 +169,9 @@ task::Task<void> publishPendingBlockHeaderForMPT(
 /// engine services' m_commitMutex). A commit that fails before onCommit simply re-runs this
 /// helper on retry — the staged overlay is discarded and re-derived (idempotent).
 template <class MutableStorageType>
-task::Task<void> prepareMPTPruneRows(ledger::mpt::CommitObserver& commitObserver,
-    protocol::BlockNumber blockNumber, ledger::mpt::MPTDeltaLayer const& mptDelta,
-    MutableStorageType& prewriteStorage)
+task::Task<void> applyMPTPruneRows(
+    ledger::mpt::PruneRowBatch pruneRows, MutableStorageType& prewriteStorage)
 {
-    auto pruneRows = co_await commitObserver.coPreparePruneRows(blockNumber, mptDelta);
     if (!pruneRows.upserts.empty())
     {
         co_await storage2::writeSome(prewriteStorage, std::move(pruneRows.upserts));
@@ -191,6 +190,58 @@ task::Task<void> prepareMPTPruneRows(ledger::mpt::CommitObserver& commitObserver
     if (!pruneRows.queueDeletions.empty())
     {
         co_await storage2::removeSome(prewriteStorage, std::move(pruneRows.queueDeletions));
+    }
+}
+
+template <class MutableStorageType>
+task::Task<void> prepareMPTPruneRows(ledger::mpt::CommitObserver& commitObserver,
+    protocol::BlockNumber blockNumber, ledger::mpt::MPTDeltaLayer const& mptDelta,
+    MutableStorageType& prewriteStorage)
+{
+    auto pruneRows = co_await commitObserver.coPreparePruneRows(blockNumber, mptDelta);
+    co_await applyMPTPruneRows(std::move(pruneRows), prewriteStorage);
+}
+
+/// Variant for the block's own mutable state layer. When the prepared batch contains a final row
+/// for every new node, the builder's provisional count=1 rows are physically removed after the
+/// final rows have been prepared. The backend sees one Put per node, and a later queued-layer
+/// drain cannot re-apply a provisional row over the prepared count. Observers returning an empty
+/// or partial batch keep the provisional rows, so probe-only observers cannot lose node data.
+template <class StateLayerType, class MutableStorageType>
+task::Task<void> prepareMPTPruneRowsForMerge(ledger::mpt::CommitObserver& commitObserver,
+    protocol::BlockNumber blockNumber, ledger::mpt::MPTDeltaLayer const& mptDelta,
+    StateLayerType& stateLayer, MutableStorageType& prewriteStorage)
+{
+    auto pruneRows = co_await commitObserver.coPreparePruneRows(blockNumber, mptDelta);
+    bool replaceProvisional = commitObserver.needsRefCountDeltas() && !mptDelta.newNodes.empty();
+    if (replaceProvisional)
+    {
+        std::unordered_set<bcos::executor_v1::StateKey> finalRows;
+        finalRows.reserve(pruneRows.upserts.size());
+        for (auto const& [key, value] : pruneRows.upserts)
+        {
+            finalRows.insert(key);
+        }
+        for (auto const& [hash, raw] : mptDelta.newNodes)
+        {
+            if (!finalRows.contains(bcos::storage2::mptNodeStateKey(hash)))
+            {
+                replaceProvisional = false;
+                break;
+            }
+        }
+    }
+    co_await applyMPTPruneRows(std::move(pruneRows), prewriteStorage);
+    if (replaceProvisional)
+    {
+        std::vector<bcos::executor_v1::StateKey> nodeKeys;
+        nodeKeys.reserve(mptDelta.newNodes.size());
+        for (auto const& [hash, raw] : mptDelta.newNodes)
+        {
+            nodeKeys.push_back(bcos::storage2::mptNodeStateKey(hash));
+        }
+        co_await storage2::removeSome(
+            stateLayer, std::move(nodeKeys), storage2::BYPASS_LOGICAL_DELETE);
     }
 }
 

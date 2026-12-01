@@ -1981,8 +1981,9 @@ bool Ledger::buildGenesisBlock(
         // flat rows above just went to. A missing node aborts block-1 execution loudly
         // (MPTInvariantViolation). Non-MPT chains never read these rows and get none; scenario
         // A (feature_mpt_state_root activated mid-chain) starts its first MPT block from
-        // emptyRootHash() and needs no genesis nodes either. MPT pruning needs no genesis
-        // seeding: its counts are rebuilt from the state roots at every startup (MPTPruner.h).
+        // emptyRootHash() and needs no genesis nodes either. MPT pruning restores matching
+        // persisted counts at startup and rebuilds them only when metadata is absent, stale,
+        // or a rollback explicitly requires it (MPTPruner.h).
         if (ethLane)
         {
             // task::syncWait per node, not co_await: same stack-depth constraint as

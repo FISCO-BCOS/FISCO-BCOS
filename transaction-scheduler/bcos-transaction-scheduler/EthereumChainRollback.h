@@ -21,9 +21,10 @@
  * Design (Phase 3 of the EL-mode reorg plan):
  *  - Journal: the commit of every block N writes ONE row into SYS_ROLLBACK_JOURNAL
  *    (key = block number) recording, for every flat-state row the block's executed view
- *    dirtied, the row's PRE-BLOCK value (absent = the row did not exist). The "/mpt/"
- *    node rows are content-addressed and shared across forks, so they are deliberately
- *    NOT journaled — rolling back flat state never requires touching them. The two
+ *    dirtied, the row's PRE-BLOCK value (absent = the row did not exist). The raw "/mpt/"
+ *    node RLP is content-addressed, while its inline count/deadline metadata is mutable;
+ *    these rows are therefore NOT journaled with flat state — after a rollback the pruner
+ *    rebuilds that metadata from the new head instead. The two
  *    SYS_CURRENT_STATE counters (total/failed transaction count) are bumped by the
  *    ledger prewrite OUTSIDE the executed view, so their pre-block values are appended
  *    to the journal unconditionally. The journal row lands in the block's own prewrite

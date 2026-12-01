@@ -55,9 +55,9 @@ namespace bcos::ledger::mpt
 ///    layer as an immutable layer, node rows included — no pending-delta snapshot, and the
 ///    shared_ptr layer chain keeps a layer readable across a concurrent commit-side pop;
 ///  - rollback: dropping a block's layer drops its node rows with it;
-///  - commit atomicity: node rows sit in the back layer, so the existing
-///    mergeBackStorage(prewriteStorage) merges them into the backend with the flat state in
-///    the same single WriteBatch — no extra merge sources, no special casing.
+///  - commit atomicity: without pruning, node rows sit in the back layer and merge with flat
+///    state in one WriteBatch. With pruning, the commit helper removes these provisional rows
+///    and supplies the observer's final rows through prewriteStorage in that same batch.
 ///
 /// Ordering inside one build is safe by construction: the flush runs after the delta scan
 /// completes, and a stray "/mpt/" row can never be classified as account state because

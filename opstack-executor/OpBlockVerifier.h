@@ -612,6 +612,7 @@ public:
         //    BaselineSchedulerMPTHelpers.h serialization contract); onCommit fires only after
         //    the WriteBatch landed, outside the rollback scope.
         std::unique_lock commitLock(m_commitMutex);
+        auto* stateLayer = std::addressof(mutableStorage(view));
         m_multiLayerStorage->pushView(std::move(view));
         try
         {
@@ -646,8 +647,8 @@ public:
             // The deletions of expired "/mpt/" node rows land in the SAME WriteBatch as the
             // block data (crash-atomicity contract, CommitObserver.h); a Noop observer
             // returns an empty batch.
-            co_await scheduler_v1::prepareMPTPruneRows(
-                *m_commitObserver, number, mptDelta, prewriteStorage);
+            co_await scheduler_v1::prepareMPTPruneRowsForMerge(
+                *m_commitObserver, number, mptDelta, *stateLayer, prewriteStorage);
             co_await m_multiLayerStorage->mergeBackStorage(prewriteStorage);
         }
         catch (...)

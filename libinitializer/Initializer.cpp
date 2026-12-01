@@ -462,6 +462,9 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
     // (EthereumBlockVerifier::verifyAndCommit) feeds the same CommitObserver hooks as the
     // PBFT and Engine API paths (wired through EthereumSyncInitializer).
 
+    task::syncWait(storage2::validateMPTNodeStorageFormat(
+        m_globalStateStorageInitializer->storage().latestBackend()));
+
     // MPT pruning (storage.mpt_prune_window; pathdb spec §4.8): ONE pruner instance shared by
     // every baseline scheduler variant built below — MultiVersionScheduler activates exactly
     // one at a time, so sharing carries no cross-version conflict. Every pruner read hits

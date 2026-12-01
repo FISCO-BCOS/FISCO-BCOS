@@ -443,6 +443,8 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coExecute
             std::unique_lock resultsLock(m_resultsMutex);
             assert(m_results.size() < MAX_PENDING_RESULTS);
 
+            executeResult->m_mptStateLayer =
+                executeResult->m_mptDelta ? std::addressof(mutableStorage(view)) : nullptr;
             m_multiLayerStorage.get().pushView(std::move(view));
             try
             {
@@ -612,11 +614,10 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
         // own mutex, (b) backpressure is only over-conservative by one, and
         // (c) m_results.back() cannot change here — m_commitMutex guarantees
         // a single committer.
-        // MPT node persistence needs no code here: the block's trie-node rows were written
-        // into its mutable layer at execute time as ordinary "/mpt/" state rows
-        // (MPTNodeStorage.h), so the single mergeBackStorage below lands flat state and
-        // trie nodes in one backend merge — one WriteBatch, one Write
-        // (RocksDBStorage2::merge).
+        // With pruning disabled, the builder's trie-node rows ride the block's mutable layer.
+        // With pruning enabled, the helper below replaces those provisional rows with the
+        // observer's final rows in prewriteStorage. Both shapes land with flat state in one
+        // backend merge — one WriteBatch, one Write (RocksDBStorage2::merge).
         //
         // MPT pruning (CommitObserver::coPreparePruneRows): the observer turns the block's
         // delta into node/metadata upserts, expired deletions and queue changes, applied to
@@ -638,8 +639,8 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
             // The shared pre-commit hook (BaselineSchedulerMPTHelpers.h), also fired by the
             // engine services' commit paths: deletion keys of expired node rows land in
             // prewriteStorage, i.e. in the SAME WriteBatch as the block data.
-            co_await prepareMPTPruneRows(
-                *commitObserver, header->number(), *result->m_mptDelta, prewriteStorage);
+            co_await prepareMPTPruneRowsForMerge(*commitObserver, header->number(),
+                *result->m_mptDelta, *result->m_mptStateLayer, prewriteStorage);
         }
         {
             ittapi::Report mergeReport(ittapi::ITT_DOMAINS::instance().BASE_SCHEDULER,

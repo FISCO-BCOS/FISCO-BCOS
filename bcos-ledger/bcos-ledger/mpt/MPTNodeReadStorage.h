@@ -147,6 +147,46 @@ private:
     Storage* m_storage;
 };
 
+/// Probe the first node row at startup. Existing databases are expected to use one node format,
+/// so this detects the legacy layout without turning compatibility validation into a table scan.
+template <class Storage>
+task::Task<void> validateMPTNodeStorageFormat(Storage& storage)
+{
+    auto iterator = co_await storage2::range(storage, storage2::RANGE_SEEK,
+        bcos::executor_v1::StateKey{storage2::kMPTTable, std::string_view{}});
+    while (auto item = co_await iterator.next())
+    {
+        bcos::executor_v1::StateKeyView const key{std::get<0>(*item)};
+        if (key.m_table != storage2::kMPTTable)
+        {
+            break;
+        }
+        if (key.m_key.size() != bcos::h256::SIZE)
+        {
+            continue;
+        }
+        auto const* entry = std::get_if<bcos::storage::Entry>(std::addressof(std::get<1>(*item)));
+        if (!entry)
+        {
+            continue;
+        }
+        try
+        {
+            (void)decodeStoredNode(entry->get());
+        }
+        catch (MPTNodeStorageError const&)
+        {
+            BOOST_THROW_EXCEPTION(MPTNodeStorageError{} << bcos::errinfo_comment(
+                                      "incompatible MPT node storage format: expected "
+                                      "[refCount, deadline, rawNodeRlp], but found legacy raw-RLP "
+                                      "or malformed data. Reinitialize or resynchronize the state "
+                                      "database before starting this binary; older binaries "
+                                      "cannot read the new format"));
+        }
+        co_return;
+    }
+}
+
 /// Build an owning adapter. An lvalue storage is borrowed, while an rvalue view is moved
 /// into the handle. Supply @p backendOwner if the underlying backend needs to be retained.
 template <class Storage>
