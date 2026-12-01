@@ -94,13 +94,9 @@ BOOST_AUTO_TEST_CASE(loopbackHandshakeAndMessageExchange)
         try
         {
             auto established = server.accept();
-            BOOST_CHECK_EQUAL(established.peerStatus.earliestBlock, 7u);
-            BOOST_CHECK_EQUAL(established.peerStatus.latestBlock, 123u);
-            BOOST_CHECK(
-                established.peerStatus.latestBlockHash ==
-                h256(std::string_view(
-                         "0x1111111111111111111111111111111111111111111111111111111111111111"),
-                    h256::FromHex));
+            BOOST_CHECK_EQUAL(established.peerStatus.earliestBlock, 0u);
+            BOOST_CHECK_EQUAL(established.peerStatus.latestBlock, 0u);
+            BOOST_CHECK(established.peerStatus.latestBlockHash == serverConfig.genesisHash);
             auto msgResult = established.session.recvMessage();
             if (!msgResult)
             {
@@ -160,8 +156,6 @@ BOOST_AUTO_TEST_CASE(loopbackHandshakeAndMessageExchange)
     config.headHash =
         h256(std::string_view("0x1111111111111111111111111111111111111111111111111111111111111111"),
             h256::FromHex);
-    config.earliestBlock = 7;
-    config.latestBlock = 123;
 
     rlpx::RlpxClient client(std::move(clientKey), config);
     auto established = client.connect();

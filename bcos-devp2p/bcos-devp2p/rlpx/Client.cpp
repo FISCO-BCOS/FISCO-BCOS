@@ -132,11 +132,11 @@ EstablishedSession exchangeHandshake(
     status.forkId = _config.forkId;
     if (*negotiatedEth >= 69)
     {
+        // EIP-7642: advertise our (genesis-only) block range.
         status.eip7642 = true;
-        status.earliestBlock = _config.earliestBlock;
-        status.latestBlock = _config.latestBlock;
-        status.latestBlockHash =
-            _config.headHash != bcos::h256{} ? _config.headHash : _config.genesisHash;
+        status.earliestBlock = 0;
+        status.latestBlock = 0;
+        status.latestBlockHash = _config.genesisHash;
     }
     else
     {

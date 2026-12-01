@@ -468,6 +468,18 @@ RlpResult<BlockRangeUpdateMessage> decodeBlockRangeUpdate(bytesConstRef _data)
     RLP_TRY(msg.earliestBlock, take<uint64_t>(items));
     RLP_TRY(msg.latestBlock, take<uint64_t>(items));
     RLP_TRY(msg.latestBlockHash, take<h256>(items));
+    if (!items.empty())
+    {
+        return std::unexpected(genericError("decodeBlockRangeUpdate: too many fields"));
+    }
+    if (!view.empty())
+    {
+        return std::unexpected(genericError("decodeBlockRangeUpdate: trailing bytes"));
+    }
+    if (msg.earliestBlock > msg.latestBlock)
+    {
+        return std::unexpected(genericError("decodeBlockRangeUpdate: inverted block range"));
+    }
     return msg;
 }
 
