@@ -894,6 +894,14 @@ void NodeConfig::validateELModeInvariants() const
 {
     auto const driver = blockDriver();
     auto const lane = laneForExecutorVersion(m_genesisConfig.m_executorVersion);
+    if (lane != ChainLane::Fisco && m_storageSecurityEnable)
+    {
+        // Both lanes commit through RocksDBStorage2, while the legacy ledger reads
+        // the same database through RocksDBStorage and would try to decrypt those rows.
+        BOOST_THROW_EXCEPTION(InvalidConfig() << errinfo_comment(
+                                  "storage_security.enable=true is unsupported on the Eth and "
+                                  "Op lanes: block commits write unencrypted rows"));
+    }
     // Both v2 drivers (Engine and DebugSelfProduce) build and verify every block through
     // EthereumBlockVerifier (Initializer injects it into the EngineService), which derives the
     // EVM revision and the header rules from the block timestamp against [fork_timestamps];
