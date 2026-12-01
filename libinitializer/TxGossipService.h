@@ -205,7 +205,7 @@ public:
         // devp2p base protocol first: a Ping MUST get its Pong (geth drops silent peers).
         if (frameId == devp2p::rlpx::baseMsg::Ping)
         {
-            peer.send(devp2p::rlpx::baseMsg::Pong, {});
+            peer.send(devp2p::rlpx::baseMsg::Pong, devp2p::rlpx::encodePong());
             return PeerVerdict::Ok;
         }
         if (frameId == devp2p::rlpx::baseMsg::Pong)

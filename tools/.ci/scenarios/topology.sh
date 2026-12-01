@@ -260,12 +260,11 @@ scenario_13_viewchange()
     # a view beyond the one before the stop, reaching a leader
     local trace
     trace=$(ops "${survivor}" log viewchange --since 10m --last 50) || return 1
-    # PBFTEngine.cpp:1617 emits ViewChangeTriggered for consensus_timeout and for
-    # f_plus_one_higher_view (a follower joins a view change it saw from f+1 peers); the row
-    # must name a leader other than the stopped one, which idle-chain timeout flapping (a view
-    # change that lands back on the same leader) cannot satisfy
-    assert_jq "${trace}" '[.rows[] | select((.reason == "consensus_timeout" or .reason == "f_plus_one_higher_view") and (.toView | tonumber) > '"${view_before}"' and .newLeader != "-" and .newLeader != "" and (.newLeader | tostring) != "'"${leader_index}"'")] | length > 0' \
-        "log viewchange has a timeout/f+1 round after view ${view_before} naming a leader other than index ${leader_index}" || return 1
+    # Timer expiry, f+1 higher views and faulty-leader detection can all drive the round that
+    # replaces a stopped leader. The row must name a different leader, which idle-chain timeout
+    # flapping (a view change that lands back on the same leader) cannot satisfy.
+    assert_jq "${trace}" '[.rows[] | select((.reason == "consensus_timeout" or .reason == "f_plus_one_higher_view" or .reason == "faulty_leader") and (.toView | tonumber) > '"${view_before}"' and .newLeader != "-" and .newLeader != "" and (.newLeader | tostring) != "'"${leader_index}"'")] | length > 0' \
+        "log viewchange has a timeout/f+1/faulty-leader round after view ${view_before} naming a leader other than index ${leader_index}" || return 1
     # 3 of 4 sealers keep producing
     local smoke
     smoke=$(ops "${survivor}" tx smoke --timeout 60000) || { echo "${smoke}"; return 1; }

@@ -291,6 +291,28 @@ BOOST_AUTO_TEST_CASE(blockRangeUpdateRoundTrip)
     BOOST_CHECK_EQUAL(eth::frameId(eth::msg::BlockRangeUpdate), 0x21u);
 }
 
+BOOST_AUTO_TEST_CASE(blockRangeUpdateRejectsInvalidMessages)
+{
+    eth::BlockRangeUpdateMessage msg;
+    msg.earliestBlock = 3;
+    msg.latestBlock = 9;
+    auto encoded = eth::encodeBlockRangeUpdate(msg);
+    BOOST_REQUIRE_EQUAL(encoded.front(), 0xe3u);
+
+    auto extraField = encoded;
+    ++extraField.front();
+    extraField.push_back(0x80);
+    BOOST_CHECK(!eth::decodeBlockRangeUpdate(ref(extraField)).has_value());
+
+    auto trailingByte = encoded;
+    trailingByte.push_back(0x80);
+    BOOST_CHECK(!eth::decodeBlockRangeUpdate(ref(trailingByte)).has_value());
+
+    msg.earliestBlock = 10;
+    auto invertedRange = eth::encodeBlockRangeUpdate(msg);
+    BOOST_CHECK(!eth::decodeBlockRangeUpdate(ref(invertedRange)).has_value());
+}
+
 BOOST_AUTO_TEST_CASE(newBlockHashesRoundTrip)
 {
     eth::NewBlockHashesMessage msg;
