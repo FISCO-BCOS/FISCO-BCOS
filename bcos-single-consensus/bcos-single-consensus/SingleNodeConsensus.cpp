@@ -389,5 +389,9 @@ bool SingleNodeConsensus::produceBlock()
                                << LOG_KV("gasUsed", request.executionPayload.gasUsed.str())
                                << LOG_KV("stateRoot",
                                       request.executionPayload.stateRoot.hexPrefixed());
+    if (m_blockNumberNotifier)
+    {
+        m_blockNumberNotifier(m_headNumber);
+    }
     return sealedTxBlock;
 }
