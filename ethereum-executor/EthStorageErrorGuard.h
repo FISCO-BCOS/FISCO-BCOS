@@ -60,15 +60,17 @@ struct EthStorageErrorSlot
         return firstError != nullptr;
     }
 
+    [[nodiscard]] std::exception_ptr firstException() const
+    {
+        std::lock_guard const lock(mutex);
+        return firstError;
+    }
+
     /// what() of the first recorded error ("unknown storage error" for a
     /// non-std::exception thrower). Empty when not poisoned.
     [[nodiscard]] std::string firstErrorMessage() const
     {
-        std::exception_ptr error;
-        {
-            std::lock_guard const lock(mutex);
-            error = firstError;
-        }
+        auto error = firstException();
         if (error == nullptr)
             return {};
         try

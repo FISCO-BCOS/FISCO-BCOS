@@ -50,10 +50,12 @@
 #include "bcos-ledger/mpt/MPTBuilder.h"
 #include "bcos-ledger/mpt/StateRoots.h"
 #include "bcos-ledger/mpt/ViewNodeStorage.h"
+#include "bcos-rlp-protocol/BlockHeaderHash.h"
 #include "bcos-task/TBBWait.h"
 #include "bcos-task/Wait.h"
 #include "bcos-utilities/Bloom.h"
 #include "bcos-utilities/ITTAPI.h"
+#include "ethereum-executor/EthereumBlockHashLookup.h"
 #include <fmt/format.h>
 #include <oneapi/tbb/blocked_range.h>
 #include <oneapi/tbb/parallel_invoke.h>
@@ -908,6 +910,125 @@ void BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::call
                 nullptr);
         }
     }(this, std::move(transaction), blockNumber, std::move(callback)));
+}
+
+template <class MultiLayerStorage, class Executor, class SchedulerImpl, class Ledger>
+    requires BaselineSchedulerParams<MultiLayerStorage, Executor, SchedulerImpl, Ledger>
+task::Task<scheduler::SchedulerInterface::SelectedCall>
+BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::prepareCallAtState(
+    protocol::BlockHeader::Ptr header, std::shared_ptr<CallStateStorage>)
+{
+    // Capture the committed database once, then verify that it contains the selected
+    // header. A selector and a concurrent reorg may otherwise straddle two branches.
+    auto view = m_multiLayerStorage.get().forkCommittedSnapshot();
+    auto const number = header->number();
+    auto const hash = co_await ledger::getBlockHash(view, number, ledger::fromStorage);
+    if (hash != protocol::canonicalBlockHash(*header))
+    {
+        BOOST_THROW_EXCEPTION(BCOS_ERROR(scheduler::SchedulerError::InvalidStatus,
+            "Selected block state unavailable after chain change"));
+    }
+
+    auto config = co_await ledger::getLedgerConfig(view, number, m_blockFactory.get());
+    auto const fullTrie = config->executorVersion() >= ledger::ETHEREUM_EXECUTOR_VERSION;
+    if (fullTrie)
+    {
+        auto const root = header->stateRoot();
+        if (root == crypto::HashType{})
+        {
+            BOOST_THROW_EXCEPTION(BCOS_ERROR(
+                scheduler::SchedulerError::InvalidStatus, "Selected block has no MPT state root"));
+        }
+        if (root != ledger::mpt::emptyRootHash() &&
+            !co_await storage2::existsOne(view, storage2::mptNodeStateKey(root)))
+        {
+            BOOST_THROW_EXCEPTION(BCOS_ERROR(scheduler::SchedulerError::MPTStateUnavailable,
+                "Selected block MPT state is unavailable"));
+        }
+    }
+    else if (number != co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage))
+    {
+        BOOST_THROW_EXCEPTION(BCOS_ERROR(scheduler::SchedulerError::InvalidStatus,
+            "Selected block requires a complete historical state trie"));
+    }
+    stampCallRevision(*config, *header);
+
+    using View = typename MultiLayerStorage::ViewType;
+    struct Snapshot
+    {
+        View view;
+        protocol::BlockHeader::Ptr header;
+        ledger::LedgerConfig::Ptr config;
+    };
+    auto snapshot =
+        std::make_shared<Snapshot>(Snapshot{std::move(view), std::move(header), std::move(config)});
+    co_return
+        [this, snapshot = std::move(snapshot), fullTrie](protocol::Transaction::Ptr transaction)
+            -> task::Task<protocol::TransactionReceipt::Ptr> {
+            auto& [backend, header, config] = *snapshot;
+            if (!fullTrie)
+            {
+                // The Fisco head has exact flat state, while a partial historical trie does
+                // not. Preserve that head across all probes and give each its own writes.
+                auto flat = m_multiLayerStorage.get().forkCommittedSnapshot(&backend);
+                flat.newMutable();
+                co_await setCallNonceFromState(flat, *transaction, false);
+                co_return co_await m_executor.get().executeTransaction(
+                    flat, *header, *transaction, 0, *config, true);
+            }
+
+            using HistoricalBackend = HistoricalStateBackend<View>;
+            using HistoricalView =
+                storage2::View<typename MultiLayerStorage::MutableStorage, void, HistoricalBackend>;
+            constexpr bool ethLane = std::same_as<Executor, executor_v1::eth::EthereumExecutor>;
+            HistoricalBackend historicalBackend(
+                backend, header->stateRoot(), ledger::account::nodeAddressTableMode(), ethLane);
+            HistoricalView historical(&historicalBackend);
+            historical.newMutable();
+            try
+            {
+                if constexpr (ethLane)
+                {
+                    executor_v1::eth::EthereumExecutor::BlockContext context;
+                    context.storageErrorSlot =
+                        std::make_shared<executor_v1::eth::EthStorageErrorSlot>();
+                    context.traceBlockHashLookup = [&backend, errors = context.storageErrorSlot](
+                                                       int64_t ancestor, int64_t current) {
+                        try
+                        {
+                            return executor_v1::eth::ethBlockHashLookupFromStorage(
+                                backend, ancestor, current);
+                        }
+                        catch (...)
+                        {
+                            errors->record(std::current_exception());
+                            return evmc::bytes32{};
+                        }
+                    };
+                    auto execution = co_await m_executor.get().createExecuteContext(
+                        historical, *header, *transaction, 0, *config, true, context);
+                    co_await execution.prepare();
+                    co_await execution.execute();
+                    auto receipt = co_await execution.finish();
+                    if (auto error = context.storageErrorSlot->firstException())
+                    {
+                        std::rethrow_exception(error);
+                    }
+                    co_return receipt;
+                }
+                else
+                {
+                    co_await setCallNonceFromState(historical, *transaction, false);
+                    co_return co_await m_executor.get().executeTransaction(
+                        historical, *header, *transaction, 0, *config, true);
+                }
+            }
+            catch (const ledger::mpt::MPTInvariantViolation&)
+            {
+                BOOST_THROW_EXCEPTION(BCOS_ERROR(scheduler::SchedulerError::MPTStateUnavailable,
+                    "Selected block state is unavailable"));
+            }
+        };
 }
 template <class MultiLayerStorage, class Executor, class SchedulerImpl, class Ledger>
     requires BaselineSchedulerParams<MultiLayerStorage, Executor, SchedulerImpl, Ledger>
