@@ -27,6 +27,7 @@
 #include <bcos-boostssl/websocket/WsService.h>
 #include <bcos-framework/protocol/AMOPRequest.h>
 #include <bcos-framework/security/KeyEncryptInterface.h>
+#include <bcos-mempool/MemPoolImpl.h>
 #include <bcos-rpc/RpcFactory.h>
 #include <bcos-rpc/event/EventSubMatcher.h>
 #include <bcos-rpc/groupmgr/TarsGroupManager.h>
@@ -39,6 +40,8 @@
 #include <bcos-utilities/FileUtility.h>
 #include <bcos-utilities/LogStream.h>
 #include <bcos-utilities/NewTimer.h>
+#include <boost/asio/strand.hpp>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -539,13 +542,11 @@ bcos::rpc::Web3JsonRpcImpl::Ptr RpcFactory::buildWeb3JsonRpc(int sendTxTimeout,
 
                 // RPC_LOG(INFO) << "web3 websocket request" << LOG_KV("request", strRequest);
 
-                // the response message is constructed inside the async sender,
-                // raw messages carry no header fields, nothing needs to be preserved
-                web3JsonRpc->onRPCRequest(strRequest, session,
+                // Subscription IDs become active only when their raw response is queued.
+                web3JsonRpc->onWebSocketRequest(strRequest, session,
                     [session](bcos::bytes _respData, boost::beast::http::status) {
-                        bcos::boostssl::ws::WsMessage respMsg(session->rawMessage());
-                        respMsg.setPayload(bcos::bytes(std::move(_respData)));
-                        session->asyncSendMessage(respMsg);
+                        return session->isConnected() &&
+                               session->asyncSendRawResponse(std::move(_respData));
                     });
             });
 
@@ -622,8 +623,24 @@ Rpc::Ptr RpcFactory::buildLocalRpc(
 
         auto weakPtrWeb3JsonRpc = std::weak_ptr<Web3JsonRpcImpl>(web3JsonRpc);
 
-        auto web3Subscribe = std::make_shared<Web3Subscribe>(weakPtrWeb3JsonRpc);
+        auto* pendingPool = _nodeService->executorVersion() >= ledger::ETHEREUM_EXECUTOR_VERSION ?
+                                _nodeService->memPool() :
+                                nullptr;
+        auto pendingCutoff =
+            pendingPool ? std::make_shared<std::atomic<std::uint64_t>>(0) : nullptr;
+        auto web3Subscribe = std::make_shared<Web3Subscribe>(weakPtrWeb3JsonRpc, pendingCutoff);
         auto weakPtrWeb3Subscribe = std::weak_ptr<Web3Subscribe>(web3Subscribe);
+        if (pendingPool)
+        {
+            auto executor = boost::asio::make_strand(*m_ioServicePool->getIOService());
+            pendingPool->setPendingAdmissionNotifier(std::move(pendingCutoff),
+                [weakPtrWeb3Subscribe, executor](const crypto::HashType& hash, uint64_t cutoff) {
+                    if (auto subscriber = weakPtrWeb3Subscribe.lock())
+                    {
+                        subscriber->enqueuePendingTransaction(hash, cutoff, executor);
+                    }
+                });
+        }
         web3JsonRpc->setWeb3Subscribe(web3Subscribe);
 
         rpc->setWeb3Service(web3WsService);

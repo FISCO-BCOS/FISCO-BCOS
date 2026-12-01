@@ -26,6 +26,7 @@
 #include <bcos-task/Task.h>
 #include <json/json.h>
 #include <boost/beast/http/status.hpp>
+#include <span>
 namespace bcos::rpc
 {
 class Web3JsonRpcImpl : public std::enable_shared_from_this<Web3JsonRpcImpl>
@@ -34,6 +35,7 @@ public:
     using Ptr = std::shared_ptr<Web3JsonRpcImpl>;
     using WeakPtr = std::weak_ptr<Web3JsonRpcImpl>;
     using Sender = std::function<void(bcos::bytes, boost::beast::http::status)>;
+    using WebSocketSender = std::function<bool(bcos::bytes, boost::beast::http::status)>;
     Web3JsonRpcImpl(std::string const& _groupId, uint32_t _batchRequestSizeLimit,
         bcos::rpc::GroupManager::Ptr const& _groupManager, FilterSystem::Ptr filterSystem,
         bool syncTransaction, bool _enableOPEngine, bool _enableMinerApi = false,
@@ -51,6 +53,8 @@ public:
         std::shared_ptr<boostssl::ws::WsSession> _session, const Sender& _sender);
 
     void onRPCRequest(const bcos::boostssl::http::HttpRequest& _request, const Sender& _sender);
+    void onWebSocketRequest(std::string_view body, std::shared_ptr<boostssl::ws::WsSession> session,
+        const WebSocketSender& sender);
 
     void setWeb3Subscribe(Web3Subscribe::Ptr _web3Subscribe)
     {
@@ -61,16 +65,23 @@ public:
     Endpoints& endpoints() { return m_endpoints; }
 
 private:
+    using ResponseSender =
+        std::function<void(bcos::bytes, boost::beast::http::status, std::span<const std::string>)>;
+
     struct Response
     {
         Json::Value json;
-        std::string pendingHeadSubscription;
+        std::string pendingSubscriptionId;
     };
 
     task::Task<Response> handleRequest(
         Json::Value _request, std::shared_ptr<boostssl::ws::WsSession> _session);
+    void dispatchRequest(std::string_view body, std::shared_ptr<boostssl::ws::WsSession> session,
+        const ResponseSender& sender);
     void handleBatchRequest(Json::Value _request, std::shared_ptr<boostssl::ws::WsSession> _session,
-        const Sender& _sender);
+        const ResponseSender& _sender);
+    void sendResponse(const Json::Value& response, const ResponseSender& sender,
+        std::span<const std::string> pendingSubscriptions);
     Response handleSubscribeRequest(Json::Value _request, std::string const& _method,
         std::shared_ptr<boostssl::ws::WsSession> _session);
 
