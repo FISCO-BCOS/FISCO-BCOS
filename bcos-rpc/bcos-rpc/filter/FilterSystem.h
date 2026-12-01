@@ -67,7 +67,10 @@ public:
 
     FilterSystem(boost::asio::io_context& _ioService, GroupManager::Ptr groupManager,
         std::string groupId, FilterRequestFactory::Ptr factory, int filterTimeout,
-        int maxBlockProcessPerReq, int maxBlockRange, bool trackLogReorgs = false);
+        int maxBlockProcessPerReq, int maxBlockRange, bool trackLogReorgs = false,
+        size_t maxFilters = DEFAULT_MAX_ACTIVE_FILTERS,
+        size_t logHistoryBudgetBytes = LogFilterHistoryBudget::c_defaultCapacity,
+        size_t perFilterHistoryBytes = LogFilterHistoryBudget::c_defaultPerFilterCapacity);
     virtual ~FilterSystem() { m_cleanUpTimer->stop(); }
 
     // jsonrpc
@@ -162,6 +165,8 @@ protected:
         LogMatcher::BlockMatchOutcome const& outcome, int64_t fromBlock, int64_t toBlock);
 
     virtual int32_t InvalidParamsCode() = 0;
+    size_t removeExpiredFilters();
+    void ensureFilterSlotAvailable(std::string_view caller);
     uint64_t insertFilter(Filter::Ptr filter);
 
     Filter::Ptr getFilterByID(std::string_view groupId, u256 id)
@@ -197,12 +202,12 @@ protected:
     // length has to carry the budget rather than assume a small number of transactions per block.
     int64_t m_maxBlockRange = 1000;
     bool m_trackLogReorgs;
+    size_t m_maxFilters = DEFAULT_MAX_ACTIVE_FILTERS;
     GroupManager::Ptr m_groupManager;
     std::string m_group;
     LogMatcher::Ptr m_matcher;
     FilterRequestFactory::Ptr m_factory;
-    std::shared_ptr<LogFilterHistoryBudget> m_logHistoryBudget =
-        std::make_shared<LogFilterHistoryBudget>();
+    std::shared_ptr<LogFilterHistoryBudget> m_logHistoryBudget;
     FilterMap m_filters;
     // timer to clear up the expired filter in-period
     std::shared_ptr<Timer> m_cleanUpTimer;

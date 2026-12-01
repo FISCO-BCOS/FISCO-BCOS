@@ -269,6 +269,7 @@ public:
     {
         protocol::BlockNumber number;
         ViewType view;
+        protocol::BlockNumber finalizedNumber = -1;
 
         MutableStorage& ledgerAt(protocol::BlockNumber height) const
         {
@@ -292,7 +293,8 @@ public:
         {
             co_return std::nullopt;
         }
-        co_return WindowBlockView{it->second.number, readViewLocked(chainLayersLocked(it->second))};
+        co_return WindowBlockView{it->second.number, readViewLocked(chainLayersLocked(it->second)),
+            m_finalizedNumber.load()};
     }
 
     task::Task<std::optional<std::pair<protocol::BlockNumber, LayerPtr>>> windowBlockLedger(

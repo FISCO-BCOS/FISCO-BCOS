@@ -232,6 +232,9 @@ public:
     /// Eth Engine log filters retain returned logs through the configured rollback window.
     /// The Engine prewrite commits headers, transaction hashes and receipts in the same state
     /// batch. The provider reads those rows from one committed version.
+    // Caps newFilter({}) initial MultiGet and memory (~400 KiB/filter, well under the 4 MiB
+    // per-filter cap) even when [ethereum].reorg_window is set up to 100,000.
+    static constexpr protocol::BlockNumber c_maxEthLogReorgDepth = 4096;
     void setEthLogReorgPolicy(protocol::BlockNumber depth, StateStorageProvider snapshot) noexcept
     {
         m_ethLogReorgDepth = depth;

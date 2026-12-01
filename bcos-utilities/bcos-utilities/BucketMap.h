@@ -197,7 +197,11 @@ public:
         m_values.erase(it);
     }
 
-    size_t size() { return m_values.size(); }
+    size_t size() const
+    {
+        Guard guard(m_mutex, false);
+        return m_values.size();
+    }
     bool contains(const auto& key)
     {
         Guard guard(m_mutex, false);

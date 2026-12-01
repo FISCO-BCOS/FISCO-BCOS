@@ -32,6 +32,7 @@ static constexpr const uint64_t CLEANUP_FILTER_TIME = 3000;
 static constexpr const uint64_t MAX_TRAVERSE_FILTERS_COUNT = 10000;
 // the filter expiration time, default is 5 minutes
 static constexpr const uint64_t FILTER_DEFAULT_EXPIRATION_TIME = uint64_t(60 * 5 * 1000);
+static constexpr const size_t DEFAULT_MAX_ACTIVE_FILTERS = 1024;
 
 // Hard ceiling on the number of logs one one-shot query may return. The block-range cap alone
 // bounds how many blocks are read, not how much comes back: a range inside the cap can still

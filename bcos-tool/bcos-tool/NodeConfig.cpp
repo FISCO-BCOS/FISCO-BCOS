@@ -115,6 +115,8 @@ inline constexpr int DEFAULT_FILTER_MAX_PROCESS_BLOCK = 10;
 // chain is 172800 blocks. Operators who want a wider window raise this key; the error message
 // names the cap and the chunk size to retry with.
 inline constexpr int DEFAULT_FILTER_MAX_BLOCK_RANGE = 1'000;
+inline constexpr int DEFAULT_WEB3_FILTER_MAX_COUNT = 1024;
+inline constexpr int64_t DEFAULT_WEB3_FILTER_HISTORY_BUDGET_BYTES = 64LL * 1024 * 1024;
 
 // Both budgets are read as range bounds, and a non-positive value would make the corresponding
 // path reject everything (a resolved range is at least one block), so reject it at boot instead
@@ -1283,6 +1285,8 @@ void NodeConfig::loadWeb3RpcConfig(boost::property_tree::ptree const& _pt)
         filter_timeout=300
         filter_max_process_block=10
         filter_max_block_range=1000
+        filter_max_count=1024
+        filter_history_budget_bytes=67108864
         batch_request_size_limit=8
         ;request body size limit for web3 rpc, default is 10MB
         request_body_size_limit=10240000
@@ -1324,6 +1328,16 @@ void NodeConfig::loadWeb3RpcConfig(boost::property_tree::ptree const& _pt)
         _pt.get<int>("web3_rpc.filter_max_process_block", DEFAULT_FILTER_MAX_PROCESS_BLOCK));
     const int maxBlockRange = requirePositiveFilterBudget("web3_rpc", "filter_max_block_range",
         _pt.get<int>("web3_rpc.filter_max_block_range", DEFAULT_FILTER_MAX_BLOCK_RANGE));
+    const int filterMaxCount = requirePositiveFilterBudget("web3_rpc", "filter_max_count",
+        _pt.get<int>("web3_rpc.filter_max_count", DEFAULT_WEB3_FILTER_MAX_COUNT));
+    const int64_t filterHistoryBudgetBytes = _pt.get<int64_t>(
+        "web3_rpc.filter_history_budget_bytes", DEFAULT_WEB3_FILTER_HISTORY_BUDGET_BYTES);
+    if (filterHistoryBudgetBytes <= 0)
+    {
+        BOOST_THROW_EXCEPTION(InvalidConfig() << errinfo_comment(
+                                  "[web3_rpc].filter_history_budget_bytes must be positive, got " +
+                                  std::to_string(filterHistoryBudgetBytes)));
+    }
     const bool enableWeb3Rpc = _pt.get<bool>("web3_rpc.enable", false);
     const int batchRequestSizeLimit = _pt.get<int>("web3_rpc.batch_request_size_limit", 8);
     const int requestBodySizeLimit = _pt.get<int>("web3_rpc.request_body_size_limit", 10240000);
@@ -1351,6 +1365,8 @@ void NodeConfig::loadWeb3RpcConfig(boost::property_tree::ptree const& _pt)
     m_web3FilterTimeout = filterTimeout * 1000;  // to milliseconds
     m_web3MaxProcessBlock = maxProcessBlock;
     m_web3MaxBlockRange = maxBlockRange;
+    m_web3FilterMaxCount = static_cast<uint32_t>(filterMaxCount);
+    m_web3FilterHistoryBudgetBytes = static_cast<size_t>(filterHistoryBudgetBytes);
     m_web3BatchRequestSizeLimit = batchRequestSizeLimit;
     m_web3HttpBodySizeLimit = requestBodySizeLimit;
     m_web3EnableCors = enableCors;
@@ -1375,6 +1391,8 @@ void NodeConfig::loadWeb3RpcConfig(boost::property_tree::ptree const& _pt)
                          << LOG_KV("filterTimeout", filterTimeout)
                          << LOG_KV("maxProcessBlock", maxProcessBlock)
                          << LOG_KV("maxBlockRange", maxBlockRange)
+                         << LOG_KV("filterMaxCount", m_web3FilterMaxCount)
+                         << LOG_KV("filterHistoryBudgetBytes", m_web3FilterHistoryBudgetBytes)
                          << LOG_KV("batchRequestSizeLimit", batchRequestSizeLimit)
                          << LOG_KV("enableCors", enableCors)
                          << LOG_KV("corsAllowedOrigins", corsAllowedOrigins)
@@ -3361,6 +3379,16 @@ uint32_t NodeConfig::web3MaxProcessBlock() const
 uint32_t NodeConfig::web3MaxBlockRange() const
 {
     return m_web3MaxBlockRange;
+}
+
+uint32_t NodeConfig::web3FilterMaxCount() const
+{
+    return m_web3FilterMaxCount;
+}
+
+size_t NodeConfig::web3FilterHistoryBudgetBytes() const
+{
+    return m_web3FilterHistoryBudgetBytes;
 }
 
 uint32_t NodeConfig::web3BatchRequestSizeLimit() const

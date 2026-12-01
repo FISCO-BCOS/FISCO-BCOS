@@ -5,6 +5,7 @@
 #include "bcos-rpc/filter/FilterRequest.h"
 #include "bcos-utilities/Common.h"
 #include <boost/asio.hpp>
+#include <algorithm>
 #include <atomic>
 #include <map>
 #include <memory>
@@ -18,12 +19,36 @@ namespace rpc
 class LogFilterHistoryBudget
 {
 public:
-    bool replace(size_t before, size_t after) noexcept;
-    void release(size_t bytes) noexcept { m_bytes.fetch_sub(bytes, std::memory_order_relaxed); }
+    // Shared by all filters served by one listener; covers encoded logs and per-block metadata.
+    static constexpr size_t c_defaultCapacity = 64 * 1024 * 1024;
+    static constexpr size_t c_defaultPerFilterCapacity = 4 * 1024 * 1024;
+
+    explicit LogFilterHistoryBudget(size_t capacity = c_defaultCapacity,
+        size_t perFilterCapacity = c_defaultPerFilterCapacity) noexcept
+      : m_capacity(capacity), m_perFilterCapacity(std::min(perFilterCapacity, capacity))
+    {}
+
+    bool replace(size_t before, size_t after, size_t maxTotalBytes) noexcept;
+    bool replace(size_t before, size_t after) noexcept
+    {
+        return replace(before, after, m_capacity);
+    }
+    bool reserveForNewFilter(size_t bytes) noexcept
+    {
+        return bytes <= m_perFilterCapacity && replace(0, bytes, newFilterAdmissionLimit());
+    }
+    void release(size_t bytes) noexcept;
+
+    size_t usedBytes() const noexcept { return m_bytes.load(std::memory_order_relaxed); }
+    size_t capacity() const noexcept { return m_capacity; }
+    size_t perFilterCapacity() const noexcept { return m_perFilterCapacity; }
+    // Keeps half of the shared pool reserved for active pollers so idle eth_newFilter({}) calls
+    // cannot exhaust the budget and evict established filters.
+    size_t newFilterAdmissionLimit() const noexcept { return m_capacity / 2; }
 
 private:
-    // Shared by all filters served by one listener; covers encoded logs and per-block metadata.
-    static constexpr size_t c_capacity = 64 * 1024 * 1024;
+    size_t m_capacity;
+    size_t m_perFilterCapacity;
     std::atomic_size_t m_bytes{0};
 };
 
