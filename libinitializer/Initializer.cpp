@@ -1242,6 +1242,20 @@ void Initializer::initNotificationHandlers(bcos::rpc::RPCInterface::Ptr _rpc)
             });
     }
 
+    // Ethereum dev blocks are committed directly by the built-in consensus driver
+    // through EngineService, bypassing the scheduler's block-number callback.
+    if (m_singleNodeConsensus && m_executorVersion == bcos::ledger::ETHEREUM_EXECUTOR_VERSION)
+    {
+        m_singleNodeConsensus->setBlockNumberNotifier(
+            [weakRpc = std::weak_ptr<bcos::rpc::RPCInterface>(_rpc), groupID, nodeName](
+                bcos::protocol::BlockNumber number) {
+                if (auto rpc = weakRpc.lock())
+                {
+                    rpc->asyncNotifyBlockNumber(groupID, nodeName, number, [](bcos::Error::Ptr) {});
+                }
+            });
+    }
+
     // Notify RPC after a FINALIZED OP block (the ledger advanced). Head switches inside the
     // unfinalized window are the Engine tracker's; the RPC read plane follows
     // engineService()->trackedHead() for `latest`, not this notification.
