@@ -22,6 +22,7 @@
 #pragma once
 #include "../ledger/LedgerConfig.h"
 #include "../protocol/Block.h"
+#include "../transaction-executor/StateKey.h"
 #include "SchedulerTypeDef.h"
 #include "TransactionTrace.h"
 #include "bcos-task/Task.h"
@@ -31,6 +32,12 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+
+namespace bcos::storage2
+{
+template <class Key, class Value>
+class AnyStorage;
+}
 
 namespace bcos::scheduler
 {
@@ -71,6 +78,21 @@ public:
         std::function<void(Error::Ptr, protocol::TransactionReceipt::Ptr)> callback)
     {
         call(std::move(tx), std::move(callback));
+    }
+
+    using CallStateStorage = storage2::AnyStorage<executor_v1::StateKey, executor_v1::StateValue>;
+    using SelectedCall =
+        std::function<task::Task<protocol::TransactionReceipt::Ptr>(protocol::Transaction::Ptr)>;
+
+    /// Prepare a dry run against an exact header and retain its state between invocations.
+    /// On OP the caller passes the selected branch view; elsewhere the scheduler captures
+    /// its committed view. Each invocation starts with a fresh writable overlay.
+    virtual task::Task<SelectedCall> prepareCallAtState(
+        protocol::BlockHeader::Ptr, std::shared_ptr<CallStateStorage>)
+    {
+        BOOST_THROW_EXCEPTION(BCOS_ERROR(SchedulerError::InvalidStatus,
+            "Selected block state is unavailable for this scheduler"));
+        co_return SelectedCall{};
     }
 
     virtual void traceTransaction(crypto::HashType const&, TraceOptions,
