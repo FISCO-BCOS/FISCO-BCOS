@@ -481,16 +481,24 @@ bcos::task::Task<bool> mptStateRootExpectedAt(
     co_return co_await ledger::getFeature(ledger, Flag::feature_mpt_state_root, blockNumber - 1);
 }
 
-task::Task<bool> canReadFlatStateAtHead(NodeService const& node, protocol::BlockNumber blockNumber)
+task::Task<bool> canReadFlatStateAtHead(
+    NodeService& node, protocol::BlockNumber blockNumber, h256 stateRoot)
 {
     // On a Fisco block that predates MPT activation, flat state is only available at the
     // committed tip. Objects for MPT blocks retain the selected root even at the same height.
-    co_return node.executorVersion() < ledger::ETHEREUM_EXECUTOR_VERSION &&
-        !node.opCanonicalReader() &&
-        !(co_await mptStateRootExpectedAt(*node.ledger(), blockNumber));
+    if (node.executorVersion() >= ledger::ETHEREUM_EXECUTOR_VERSION || node.opCanonicalReader() ||
+        co_await mptStateRootExpectedAt(*node.ledger(), blockNumber))
+    {
+        co_return false;
+    }
+    // A root present in MPT storage also identifies an MPT block when the activation
+    // config is absent or could not be read.
+    auto const mptReader = node.mptNodeReader();
+    co_return !mptReader || stateRoot == ledger::mpt::emptyRootHash() ||
+        !(co_await storage2::readOne(*mptReader, stateRoot));
 }
 
-task::Task<void> requireFlatStateAtBlock(NodeService const& node, protocol::BlockNumber blockNumber)
+task::Task<void> requireFlatStateAtBlock(NodeService& node, protocol::BlockNumber blockNumber)
 {
     // Fisco's committed height only moves forward. If it moved while serving an object
     // selector through the flat path, we can no longer attribute the value to that block.
@@ -634,7 +642,8 @@ task::Task<void> EthEndpoint::getBalance(const Json::Value& request, Json::Value
     auto const [blockNumber, head, context] = co_await selectStateBlock(selector);
     auto const isLatest =
         head == blockNumber &&
-        (!selector.isObject() || co_await canReadFlatStateAtHead(*m_nodeService, blockNumber));
+        (!selector.isObject() || co_await canReadFlatStateAtHead(*m_nodeService, blockNumber,
+                                     context.block->blockHeader()->stateRoot()));
     if (c_fileLogLevel == TRACE)
     {
         WEB3_LOG(TRACE) << "eth_getBalance" << LOG_KV("address", address)
@@ -766,7 +775,8 @@ task::Task<void> EthEndpoint::getStorageAt(const Json::Value& request, Json::Val
     auto const [blockNumber, head, context] = co_await selectStateBlock(selector, &legacyLatest);
     auto const isLatest =
         head == blockNumber &&
-        (!selector.isObject() || co_await canReadFlatStateAtHead(*m_nodeService, blockNumber));
+        (!selector.isObject() || co_await canReadFlatStateAtHead(*m_nodeService, blockNumber,
+                                     context.block->blockHeader()->stateRoot()));
     if (c_fileLogLevel == TRACE)
     {
         WEB3_LOG(TRACE) << "eth_getStorageAt" << LOG_KV("address", address)
@@ -930,7 +940,8 @@ task::Task<void> EthEndpoint::getTransactionCount(const Json::Value& request, Js
     auto [blockNumber, head, context] = co_await selectStateBlock(selector, &legacyLatest);
     auto const isLatest =
         head == blockNumber &&
-        (!selector.isObject() || co_await canReadFlatStateAtHead(*m_nodeService, blockNumber));
+        (!selector.isObject() || co_await canReadFlatStateAtHead(*m_nodeService, blockNumber,
+                                     context.block->blockHeader()->stateRoot()));
     if (c_fileLogLevel == TRACE)
     {
         WEB3_LOG(TRACE) << "eth_getTransactionCount" << LOG_KV("address", address)
@@ -1124,7 +1135,8 @@ task::Task<void> EthEndpoint::getCode(const Json::Value& request, Json::Value& r
     auto const [blockNumber, head, context] = co_await selectStateBlock(selector, &legacyLatest);
     auto const isLatest =
         head == blockNumber &&
-        (!selector.isObject() || co_await canReadFlatStateAtHead(*m_nodeService, blockNumber));
+        (!selector.isObject() || co_await canReadFlatStateAtHead(*m_nodeService, blockNumber,
+                                     context.block->blockHeader()->stateRoot()));
     if (c_fileLogLevel == TRACE)
     {
         WEB3_LOG(TRACE) << "eth_getCode" << LOG_KV("address", address)
