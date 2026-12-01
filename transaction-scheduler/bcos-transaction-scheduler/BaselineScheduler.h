@@ -145,7 +145,7 @@ private:
         /// header row, not from here (buildMPTStateRoot), so this field is not a channel any
         /// consensus-path data flows through.
         std::optional<ledger::mpt::MPTDeltaLayer> m_mptDelta;
-        typename MultiLayerStorage::MutableStorage* m_mptStateLayer = nullptr;
+        std::shared_ptr<typename MultiLayerStorage::MutableStorage> m_mptStateLayer = nullptr;
         /// elapsed ms of this block's execution; the commit-time BlockStat prints it
         int64_t m_executeMs{-1};
     };

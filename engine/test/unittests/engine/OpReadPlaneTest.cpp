@@ -25,6 +25,7 @@
  */
 
 #include "OpReorgFixture.h"
+#include <bcos-crypto/hash/Keccak256.h>
 #include <bcos-framework/engine/OpCanonicalReader.h>
 #include <bcos-framework/storage/Entry.h>
 #include <bcos-rpc/groupmgr/GroupManager.h>
@@ -512,6 +513,8 @@ BOOST_AUTO_TEST_CASE(mpt_reader_survives_multi_block_finalize)
         bcos::task::syncWait(bcos::storage2::readOne(*mpt2b, s.b2b.executionPayload.stateRoot));
     BOOST_REQUIRE(rootNode.has_value());
     BOOST_CHECK(!rootNode->empty());
+    BOOST_CHECK(bcos::crypto::keccak256Hash(bcos::ref(*rootNode)) ==
+                s.b2b.executionPayload.stateRoot);
     // A request that already captured the sibling can decode its original header and trie
     // after pruning. A new request can no longer select it.
     auto block =

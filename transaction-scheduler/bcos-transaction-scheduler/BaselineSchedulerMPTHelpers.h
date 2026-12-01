@@ -203,10 +203,10 @@ task::Task<void> prepareMPTPruneRows(ledger::mpt::CommitObserver& commitObserver
 }
 
 /// Variant for the block's own mutable state layer. When the prepared batch contains a final row
-/// for every new node, the builder's provisional count=1 rows are physically removed after the
-/// final rows have been prepared. The backend sees one Put per node, and a later queued-layer
-/// drain cannot re-apply a provisional row over the prepared count. Observers returning an empty
-/// or partial batch keep the provisional rows, so probe-only observers cannot lose node data.
+/// for every new node, both the published layer and prewriteStorage receive that final row. The
+/// layer stays readable by later blocks and a queued-layer drain cannot restore count=1, while
+/// prewriteStorage keeps the current block's rows atomic even when FIFO merge pairs it with an
+/// older layer. Observers returning an empty or partial batch keep the provisional rows.
 template <class StateLayerType, class MutableStorageType>
 task::Task<void> prepareMPTPruneRowsForMerge(ledger::mpt::CommitObserver& commitObserver,
     protocol::BlockNumber blockNumber, ledger::mpt::MPTDeltaLayer const& mptDelta,
@@ -214,6 +214,7 @@ task::Task<void> prepareMPTPruneRowsForMerge(ledger::mpt::CommitObserver& commit
 {
     auto pruneRows = co_await commitObserver.coPreparePruneRows(blockNumber, mptDelta);
     bool replaceProvisional = commitObserver.needsRefCountDeltas() && !mptDelta.newNodes.empty();
+    std::unordered_set<bcos::executor_v1::StateKey> newNodeKeys;
     if (replaceProvisional)
     {
         std::unordered_set<bcos::executor_v1::StateKey> finalRows;
@@ -222,27 +223,32 @@ task::Task<void> prepareMPTPruneRowsForMerge(ledger::mpt::CommitObserver& commit
         {
             finalRows.insert(key);
         }
+        newNodeKeys.reserve(mptDelta.newNodes.size());
         for (auto const& [hash, raw] : mptDelta.newNodes)
         {
-            if (!finalRows.contains(bcos::storage2::mptNodeStateKey(hash)))
+            auto key = bcos::storage2::mptNodeStateKey(hash);
+            newNodeKeys.insert(key);
+            if (!finalRows.contains(key))
             {
                 replaceProvisional = false;
                 break;
             }
         }
     }
-    co_await applyMPTPruneRows(std::move(pruneRows), prewriteStorage);
     if (replaceProvisional)
     {
-        std::vector<bcos::executor_v1::StateKey> nodeKeys;
-        nodeKeys.reserve(mptDelta.newNodes.size());
-        for (auto const& [hash, raw] : mptDelta.newNodes)
+        std::vector<std::pair<bcos::executor_v1::StateKey, bcos::storage::Entry>> finalLayerRows;
+        finalLayerRows.reserve(newNodeKeys.size());
+        for (auto const& row : pruneRows.upserts)
         {
-            nodeKeys.push_back(bcos::storage2::mptNodeStateKey(hash));
+            if (newNodeKeys.contains(row.first))
+            {
+                finalLayerRows.push_back(row);
+            }
         }
-        co_await storage2::removeSome(
-            stateLayer, std::move(nodeKeys), storage2::BYPASS_LOGICAL_DELETE);
+        co_await storage2::writeSome(stateLayer, std::move(finalLayerRows));
     }
+    co_await applyMPTPruneRows(std::move(pruneRows), prewriteStorage);
 }
 
 }  // namespace bcos::scheduler_v1

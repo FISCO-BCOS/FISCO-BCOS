@@ -445,7 +445,7 @@ private:
         /// CommitObserver (MPT pruning) when the block commits; kept until the durable write
         /// succeeds, same rule as header/receipts, so a failed attempt's retry re-reads it.
         std::shared_ptr<const ledger::mpt::MPTDeltaLayer> mptDelta = nullptr;
-        typename ViewType::MutableStorage* mptStateLayer = nullptr;
+        std::shared_ptr<typename ViewType::MutableStorage> mptStateLayer = nullptr;
     };
 
     /// Per-method Engine API version windows. forkchoiceUpdated tops out at V3 (the
@@ -574,7 +574,7 @@ private:
         // block's in-flight layer (and could fail on it).
         bool stateLayerQueued = false;
         typename GlobalStateStorageType::MutableStorage prewriteStorage;
-        typename GlobalStateStorageType::MutableStorage* stateLayer = nullptr;
+        std::shared_ptr<typename GlobalStateStorageType::MutableStorage> stateLayer;
         protocol::Block::Ptr persistBlock;
         std::shared_ptr<protocol::ConstTransactions> blockTxs;
         // The committing block's MPT delta (null on the XOR-root path), borrowed from the
@@ -680,7 +680,7 @@ private:
                 stateLayer = it->second.mptStateLayer;
                 if (it->second.view)
                 {
-                    stateLayer = std::addressof(mutableStorage(*it->second.view));
+                    stateLayer = it->second.view->m_mutableStorage;
                     it->second.mptStateLayer = stateLayer;
                     m_globalStateStorage.get().pushView(std::move(*it->second.view));
                 }
@@ -849,6 +849,7 @@ private:
                 it->second.header.reset();
                 it->second.receipts.clear();
                 it->second.mptDelta.reset();
+                it->second.mptStateLayer.reset();
             }
             std::erase_if(m_blockHashToPayloadId,
                 [&](auto const& kv) { return kv.first != request.executionPayload.blockHash; });

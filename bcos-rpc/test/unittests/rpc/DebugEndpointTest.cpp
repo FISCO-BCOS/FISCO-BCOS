@@ -25,7 +25,10 @@
 #include <bcos-framework/ledger/LedgerTypeDef.h>
 #include <bcos-framework/storage2/AnyStorage.h>
 #include <bcos-framework/storage2/MemoryStorage.h>
+#include <bcos-framework/transaction-executor/StateKey.h>
+#include <bcos-ledger/mpt/MPTNodeReadStorage.h>
 #include <bcos-rlp-protocol/EthBlockHeader.h>
+#include <bcos-storage/KeyPrefixes.h>
 #include <bcos-rpc/jsonrpc/Common.h>
 #include <bcos-rpc/web3jsonrpc/Web3JsonRpcImpl.h>
 #include <bcos-rpc/web3jsonrpc/endpoints/EndpointsMapping.h>
@@ -360,6 +363,31 @@ BOOST_AUTO_TEST_CASE(DbGetStateNodeHappyPath)
     BOOST_TEST(!resp.isMember("error"));
     BOOST_REQUIRE(resp.isMember("result"));
     BOOST_CHECK(resp["result"].asString() == "0xdeadbeef");
+}
+
+BOOST_AUTO_TEST_CASE(DbGetRefcountedNodeReturnsHashPreimage)
+{
+    using StateRows = bcos::storage2::memory_storage::MemoryStorage<
+        bcos::executor_v1::StateKey, bcos::executor_v1::StateValue>;
+    auto rows = std::make_shared<StateRows>();
+    bcos::bytes const nodeRlp{0xC5, 0x84, 0xDE, 0xAD, 0xBE, 0xEF};
+    auto const nodeHash = bcos::crypto::keccak256Hash(bcos::ref(nodeRlp));
+    bcos::storage::Entry stored;
+    stored.set(bcos::ledger::mpt::encodeStoredNode(bcos::ref(nodeRlp), 7));
+    task::syncWait(bcos::storage2::writeOne(
+        *rows, bcos::storage2::mptNodeStateKey(nodeHash), std::move(stored)));
+    nodeService->setMPTNodeReader(bcos::storage2::makeMPTNodeReader(*rows, rows));
+
+    auto resp = call("debug_dbGet", [&] {
+        Json::Value p(Json::arrayValue);
+        p.append(nodeHash.hexPrefixed());
+        return p;
+    }());
+    BOOST_TEST(!resp.isMember("error"));
+    BOOST_REQUIRE(resp.isMember("result"));
+    auto returned = bcos::fromHexWithPrefix(resp["result"].asString());
+    BOOST_CHECK(returned == nodeRlp);
+    BOOST_CHECK(bcos::crypto::keccak256Hash(bcos::ref(returned)) == nodeHash);
 }
 
 // debug_dbGet on the 33-byte "c" + codeHash form returns the injected contract code.

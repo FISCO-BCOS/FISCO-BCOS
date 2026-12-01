@@ -772,8 +772,7 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
             stateLayerQueued = true;
             if (artifactIt->second.view)
             {
-                artifactIt->second.mptStateLayer =
-                    std::addressof(mutableStorage(*artifactIt->second.view));
+                artifactIt->second.mptStateLayer = artifactIt->second.view->m_mutableStorage;
                 localView = std::move(*artifactIt->second.view);
                 artifactIt->second.view.reset();
             }
@@ -856,7 +855,7 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
             }
         }
     }
-    auto* stateLayer = localArtifact ? localArtifact->mptStateLayer : nullptr;
+    auto stateLayer = localArtifact ? localArtifact->mptStateLayer : nullptr;
     if (localView)
     {
         m_globalStateStorage.pushView(std::move(*localView));

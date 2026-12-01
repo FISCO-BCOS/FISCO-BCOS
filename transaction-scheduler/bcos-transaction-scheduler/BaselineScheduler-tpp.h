@@ -444,7 +444,7 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coExecute
             assert(m_results.size() < MAX_PENDING_RESULTS);
 
             executeResult->m_mptStateLayer =
-                executeResult->m_mptDelta ? std::addressof(mutableStorage(view)) : nullptr;
+                executeResult->m_mptDelta ? view.m_mutableStorage : nullptr;
             m_multiLayerStorage.get().pushView(std::move(view));
             try
             {
@@ -615,9 +615,9 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
         // (c) m_results.back() cannot change here — m_commitMutex guarantees
         // a single committer.
         // With pruning disabled, the builder's trie-node rows ride the block's mutable layer.
-        // With pruning enabled, the helper below replaces those provisional rows with the
-        // observer's final rows in prewriteStorage. Both shapes land with flat state in one
-        // backend merge — one WriteBatch, one Write (RocksDBStorage2::merge).
+        // With pruning enabled, the helper below replaces those provisional rows in the published
+        // layer and also writes the final rows to prewriteStorage. Both shapes land with flat
+        // state in one backend merge — one WriteBatch, one Write (RocksDBStorage2::merge).
         //
         // MPT pruning (CommitObserver::coPreparePruneRows): the observer turns the block's
         // delta into node/metadata upserts, expired deletions and queue changes, applied to

@@ -1239,7 +1239,7 @@ public:
         //    contract). A commit
         //    that fails before onCommit is retried by the sync loop and simply re-runs
         //    the hook — the pruner's staged overlay is discarded and re-derived.
-        auto* stateLayer = mptDelta ? std::addressof(mutableStorage(view)) : nullptr;
+        auto stateLayer = mptDelta ? view.m_mutableStorage : nullptr;
         globalStateStorage.pushView(std::move(view));
         try
         {

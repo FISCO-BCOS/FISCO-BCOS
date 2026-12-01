@@ -612,7 +612,7 @@ public:
         //    BaselineSchedulerMPTHelpers.h serialization contract); onCommit fires only after
         //    the WriteBatch landed, outside the rollback scope.
         std::unique_lock commitLock(m_commitMutex);
-        auto* stateLayer = std::addressof(mutableStorage(view));
+        auto stateLayer = view.m_mutableStorage;
         m_multiLayerStorage->pushView(std::move(view));
         try
         {
