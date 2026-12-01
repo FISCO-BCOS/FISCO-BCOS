@@ -28,6 +28,7 @@
 #include "bcos-framework/protocol/Protocol.h"
 #include "bcos-framework/protocol/TransactionReceiptNormalize.h"
 #include "bcos-framework/testutils/GasCharacterization.h"
+#include "bcos-table/src/LegacyStorageWrapper.h"
 #include <bcos-codec/rlp/RLPDecode.h>
 #include <bcos-crypto/hash/Keccak256.h>
 #include <bcos-rlp-protocol/Web3Transaction.h>
@@ -1105,6 +1106,78 @@ BOOST_AUTO_TEST_CASE(scriptUnderEachConfiguration)
         run(config, blockNumberFor(config.name, c_configBlockIDs, firstBlock), recorder);
     }
     recorder.check(c_expected);
+}
+
+BOOST_AUTO_TEST_CASE(successfulSystemConfigAndTables)
+{
+    Recorder recorder;
+    constexpr protocol::BlockNumber firstBlock = 12'006'000;
+    for (auto const& config : successfulPrecompileConfigs())
+    {
+        BOOST_TEST_INFO_SCOPE(config.name);
+        const auto number = blockNumberFor(config.name, c_configBlockIDs, firstBlock);
+        bcostars::protocol::BlockHeaderImpl header;
+        header.setVersion(static_cast<uint32_t>(config.version));
+        header.setNumber(number);
+        header.calculateHash(*cryptoSuite->hashImpl());
+        ledger::LedgerConfig ledgerConfig;
+        ledgerConfig.setFeatures(config.features);
+        ledgerConfig.setGasLimit({c_chainGasLimit, 0});
+        MutableStorage storage;
+        bcos::storage::LegacyStorageWrapper legacyStorage(storage);
+        createSystemConfigTable(legacyStorage);
+
+        std::vector<protocol::TransactionReceipt::Ptr> receipts;
+        int contextID = 0;
+        runSuccessfulPrecompiles(
+            [&](Step const& step) {
+                BOOST_TEST_INFO_SCOPE(step.name);
+                auto tx = transaction(step, {}, contextID);
+                auto receipt = task::syncWait(executor.executeTransaction(
+                    storage, header, *tx, contextID++, ledgerConfig, false));
+                BOOST_REQUIRE_EQUAL(
+                    receipt->status(), static_cast<int32_t>(protocol::TransactionStatus::None));
+                recorder.add(config.name, step.name,
+                    {.status = receipt->status(),
+                        .gasUsed = static_cast<int64_t>(receipt->gasUsed()),
+                        .digest = digest(receipt->output(), receipt->contractAddress())});
+                auto output = receipt->output().toBytes();
+                receipts.push_back(std::move(receipt));
+                return output;
+            },
+            number);
+        recorder.add(config.name, "block",
+            {.status = 0,
+                .gasUsed = static_cast<int64_t>(protocol::normalizeReceipts(receipts)),
+                .digest = ""});
+        checkSuccessfulPrecompileState(legacyStorage, number);
+    }
+    recorder.check({
+        {"none", "bfs.init", 0, 21000, ""},
+        {"none", "sysConfig.set", 0, 21000, "290decd9548b62a8"},
+        {"none", "sysConfig.get", 0, 21000, "3d7f883df6d46d29"},
+        {"none", "table.create", 0, 37039, "290decd9548b62a8"},
+        {"none", "table.open", 0, 21212, "9edcdc23d73c1926"},
+        {"none", "table.insert", 0, 31030, "b10e2d527612073b"},
+        {"none", "table.select", 0, 21227, "654707a28691d031"},
+        {"none", "kvTable.create", 0, 37030, "290decd9548b62a8"},
+        {"none", "kvTable.open", 0, 21212, "1a600e89b86e7174"},
+        {"none", "kvTable.set", 0, 31003, "b10e2d527612073b"},
+        {"none", "kvTable.get", 0, 21233, "f03b21979d990578"},
+        {"none", "block", 0, 283986, ""},
+        {"none+intrinsic", "bfs.init", 0, 21064, ""},
+        {"none+intrinsic", "sysConfig.set", 0, 22096, "290decd9548b62a8"},
+        {"none+intrinsic", "sysConfig.get", 0, 21640, "febbddefc8874739"},
+        {"none+intrinsic", "table.create", 0, 38927, "290decd9548b62a8"},
+        {"none+intrinsic", "table.open", 0, 21792, "841909c84fefc0c4"},
+        {"none+intrinsic", "table.insert", 0, 32438, "b10e2d527612073b"},
+        {"none+intrinsic", "table.select", 0, 21747, "654707a28691d031"},
+        {"none+intrinsic", "kvTable.create", 0, 38462, "290decd9548b62a8"},
+        {"none+intrinsic", "kvTable.open", 0, 21756, "0ccc17fc5a599892"},
+        {"none+intrinsic", "kvTable.set", 0, 31991, "b10e2d527612073b"},
+        {"none+intrinsic", "kvTable.get", 0, 21753, "f03b21979d990578"},
+        {"none+intrinsic", "block", 0, 293666, ""},
+    });
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -30,6 +30,7 @@
  */
 #include "bcos-crypto/ChecksumAddress.h"
 #include "bcos-framework/executor/ExecutionMessage.h"
+#include "bcos-framework/ledger/EVMAccount.h"
 #include "bcos-framework/ledger/Features.h"
 #include "bcos-framework/protocol/Protocol.h"
 #include "bcos-framework/testutils/GasCharacterization.h"
@@ -44,6 +45,7 @@ namespace
 using namespace gas_characterization;
 
 constexpr std::string_view c_sender = "11ac3ca85a307ae2aff614e83949ab691ba019c5";
+constexpr uint64_t c_senderInitialBalance = 1'000'000;
 
 // The flags behind the gas rule fields this lane reads (ADR 0012, section "FiscoGasRules 字段").
 // The block version is the remaining input: 3.1.0 moves the GASLIMIT value and the built-in
@@ -108,18 +110,30 @@ struct GasCharacterizationV0Fixture : CompatExecutorSmokeFixture
     {
         BOOST_REQUIRE(!config.features.get(Flag::feature_evm_address));
         auto env = buildExecutorWithFeatures(config.features);
-        const auto senderTable = "/apps/" + std::string(c_sender);
+        seedBalance(env, c_sender, c_senderInitialBalance);
+        openBlock(env, config, number);
+        return env;
+    }
+
+    void seedBalance(ExecutorSmokeEnv& env, std::string_view address, uint64_t balance)
+    {
+        const auto tableName =
+            ledger::account::accountTableName(address, ledger::account::AddressTableMode::Hex);
         std::promise<bool> created;
-        env.storage->asyncCreateTable(senderTable, "value",
+        env.storage->asyncCreateTable(tableName, std::string(executor::STORAGE_VALUE),
             [&created](Error::UniquePtr&& error, std::optional<storage::Table>&& table) {
                 created.set_value(!error && table.has_value());
             });
         BOOST_REQUIRE(created.get_future().get());
         std::promise<bool> funded;
-        env.storage->asyncSetRow(senderTable, executor::ACCOUNT_BALANCE, storage::Entry("1000000"),
+        env.storage->asyncSetRow(tableName, executor::ACCOUNT_BALANCE,
+            storage::Entry(std::to_string(balance)),
             [&funded](Error::UniquePtr&& error) { funded.set_value(!error); });
         BOOST_REQUIRE(funded.get_future().get());
+    }
 
+    void openBlock(ExecutorSmokeEnv& env, Config const& config, protocol::BlockNumber number)
+    {
         task::syncWait(ledger::writeToStorage(config.features, *env.storage, number));
         auto blockHeader = std::make_shared<bcostars::protocol::BlockHeaderImpl>();
         blockHeader->setNumber(number);
@@ -127,13 +141,34 @@ struct GasCharacterizationV0Fixture : CompatExecutorSmokeFixture
         blockHeader->setParentInfo({.blockNumber = number - 1, .blockHash = h256(number - 1)});
         ledger->setBlockNumber(number - 1);
         blockHeader->calculateHash(*cryptoSuite->hashImpl());
-        std::promise<void> next;
-        env.executor->nextBlockHeader(0, blockHeader, [&next](Error::Ptr&& error) {
-            BOOST_CHECK(!error);
-            next.set_value();
-        });
-        next.get_future().get();
-        return env;
+        std::promise<Error::UniquePtr> next;
+        env.executor->nextBlockHeader(
+            0, blockHeader, [&next](Error::UniquePtr error) { next.set_value(std::move(error)); });
+        BOOST_REQUIRE(!next.get_future().get());
+    }
+
+    void commitBlock(ExecutorSmokeEnv& env, protocol::BlockNumber number)
+    {
+        protocol::TwoPCParams params{};
+        params.number = number;
+        std::promise<Error::Ptr> prepared;
+        env.executor->prepare(
+            params, [&prepared](Error::Ptr error) { prepared.set_value(std::move(error)); });
+        BOOST_REQUIRE(!prepared.get_future().get());
+        ledger->setBlockNumber(number);
+        std::promise<Error::Ptr> committed;
+        env.executor->commit(
+            params, [&committed](Error::Ptr error) { committed.set_value(std::move(error)); });
+        BOOST_REQUIRE(!committed.get_future().get());
+    }
+
+    u256 committedBalance(ExecutorSmokeEnv& env, std::string_view address)
+    {
+        const auto tableName =
+            ledger::account::accountTableName(address, ledger::account::AddressTableMode::Hex);
+        auto [error, entry] = env.storage->getRow(tableName, executor::ACCOUNT_BALANCE);
+        BOOST_REQUIRE(!error);
+        return entry ? u256(std::string(entry->get())) : u256(0);
     }
 
     // the message BlockExecutive::buildMessage hands the executor for a transaction
@@ -2407,6 +2442,174 @@ BOOST_AUTO_TEST_CASE(dmcScriptUnderEachConfiguration)
     Recorder recorder;
     runAll(Mode::dmc, 12'003'000, recorder);
     recorder.check(c_expectedDmc);
+}
+
+BOOST_AUTO_TEST_CASE(valueTransferBalancesAndContractRevert)
+{
+    using protocol::ExecutionMessage;
+    using protocol::TransactionStatus;
+    constexpr auto recipient = "2222222222222222222222222222222222222222";
+    constexpr uint64_t recipientInitialBalance = 40;
+    constexpr uint64_t transferValue = 7;
+    constexpr uint64_t revertValue = 11;
+    constexpr int64_t baseGas = 21'000;
+    constexpr int64_t revertExecutionGas = 20;
+    constexpr int64_t nonzeroCalldataGas = 16;
+    // SELFBALANCE, MSTORE at 0, and REVERT with the 32-byte word.
+    const Step deploy("deploy.balanceRevert", "", constant(initCodeFor("4760005260206000fd")));
+    const Step transfer("transfer.existingAccount", recipient, constant({}), Step::Lane::v0, "0x7");
+
+    protocol::BlockNumber number = 12'005'000;
+    for (auto mode : {Mode::serial, Mode::dmc})
+    {
+        for (bool intrinsic : {false, true})
+        {
+            BOOST_TEST_INFO_SCOPE("mode=" << static_cast<int>(mode) << " intrinsic=" << intrinsic);
+            Config config{.name = "valueTransfer", .features = {}};
+            config.features.set(Flag::feature_balance);
+            // The balance writes run in child account frames, including in DMC.
+            config.features.set(Flag::bugfix_revert);
+            config.features.set(Flag::bugfix_dmc_revert);
+            if (intrinsic)
+            {
+                config.features.set(Flag::bugfix_tx_intrinsic_gas);
+            }
+            auto env = chain(config, number);
+            seedBalance(env, recipient, recipientInitialBalance);
+            const auto execute = [&](Step const& step, int64_t contextID) {
+                auto params = message(step, {}, contextID, number);
+                return mode == Mode::serial ? serial(env, std::move(params)) :
+                                              dmc(env, std::move(params), number,
+                                                  config.features.get(Flag::bugfix_dmc_revert));
+            };
+
+            auto deployment = execute(deploy, 0);
+            BOOST_REQUIRE_EQUAL(
+                deployment->status(), static_cast<int32_t>(TransactionStatus::None));
+            const auto contract = std::string(deployment->newEVMContractAddress());
+            BOOST_REQUIRE(!contract.empty());
+
+            auto transferred = execute(transfer, 1);
+            BOOST_REQUIRE_EQUAL(transferred->type(), ExecutionMessage::FINISHED);
+            BOOST_REQUIRE_EQUAL(
+                transferred->status(), static_cast<int32_t>(TransactionStatus::None));
+            BOOST_CHECK_EQUAL(c_chainGasLimit - transferred->gasAvailable(), baseGas);
+            commitBlock(env, number++);
+            BOOST_CHECK_EQUAL(
+                committedBalance(env, c_sender), c_senderInitialBalance - transferValue);
+            BOOST_CHECK_EQUAL(
+                committedBalance(env, recipient), recipientInitialBalance + transferValue);
+            BOOST_CHECK_EQUAL(committedBalance(env, contract), 0);
+
+            openBlock(env, config, number);
+            // Nonempty calldata takes the contract execution path after the transfer.
+            const Step revert(
+                "call.balanceRevert", contract, constant({0x01}), Step::Lane::v0, "0xb");
+            auto reverted = execute(revert, 0);
+            BOOST_REQUIRE_EQUAL(reverted->type(), ExecutionMessage::REVERT);
+            BOOST_REQUIRE_EQUAL(
+                reverted->status(), static_cast<int32_t>(TransactionStatus::RevertInstruction));
+            BOOST_CHECK(reverted->data().toBytes() == uintWord(revertValue));
+            BOOST_CHECK_EQUAL(c_chainGasLimit - reverted->gasAvailable(),
+                baseGas + revertExecutionGas + (intrinsic ? nonzeroCalldataGas : 0));
+            commitBlock(env, number++);
+            BOOST_CHECK_EQUAL(
+                committedBalance(env, c_sender), c_senderInitialBalance - transferValue);
+            BOOST_CHECK_EQUAL(committedBalance(env, contract), 0);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(successfulSystemConfigAndTables)
+{
+    Recorder recorder;
+    for (auto mode : {Mode::serial, Mode::dmc})
+    {
+        const auto firstBlock = mode == Mode::serial ? 12'005'000 : 12'005'100;
+        for (auto const& config : successfulPrecompileConfigs())
+        {
+            const auto number = blockNumberFor(config.name, c_configBlockIDs, firstBlock);
+            const auto name = (mode == Mode::serial ? "serial:" : "dmc:") + config.name;
+            BOOST_TEST_INFO_SCOPE(name);
+            auto env = chain(config, number);
+            createSystemConfigTable(*env.storage);
+            int64_t contextID = 0;
+            runSuccessfulPrecompiles(
+                [&](Step const& step) {
+                    BOOST_TEST_INFO_SCOPE(step.name);
+                    auto params = message(step, {}, contextID++, number);
+                    auto result = mode == Mode::serial ? serial(env, std::move(params)) :
+                                                         dmc(env, std::move(params), number, false);
+                    BOOST_REQUIRE_EQUAL(result->type(), protocol::ExecutionMessage::FINISHED);
+                    BOOST_REQUIRE_EQUAL(
+                        result->status(), static_cast<int32_t>(protocol::TransactionStatus::None));
+                    recorder.add(name, step.name,
+                        {.status = result->status(),
+                            .gasUsed = c_chainGasLimit - result->gasAvailable(),
+                            .digest = digest(result->data(), result->newEVMContractAddress())});
+                    return result->takeData();
+                },
+                number);
+
+            const protocol::TwoPCParams params{.number = number, .primaryKey = {}};
+            std::promise<Error::Ptr> prepared;
+            env.executor->prepare(
+                params, [&prepared](Error::Ptr error) { prepared.set_value(std::move(error)); });
+            BOOST_REQUIRE(!prepared.get_future().get());
+            ledger->setBlockNumber(number);
+            std::promise<Error::Ptr> committed;
+            env.executor->commit(
+                params, [&committed](Error::Ptr error) { committed.set_value(std::move(error)); });
+            BOOST_REQUIRE(!committed.get_future().get());
+            checkSuccessfulPrecompileState(*env.storage, number);
+        }
+    }
+    recorder.check({
+        {"serial:none", "bfs.init", 0, 0, ""},
+        {"serial:none", "sysConfig.set", 0, 0, "290decd9548b62a8"},
+        {"serial:none", "sysConfig.get", 0, 0, "1032af14b766accc"},
+        {"serial:none", "table.create", 0, 16039, "290decd9548b62a8"},
+        {"serial:none", "table.open", 0, 212, "6a8bf99887977ce1"},
+        {"serial:none", "table.insert", 0, 10030, "b10e2d527612073b"},
+        {"serial:none", "table.select", 0, 227, "654707a28691d031"},
+        {"serial:none", "kvTable.create", 0, 16030, "290decd9548b62a8"},
+        {"serial:none", "kvTable.open", 0, 212, "d1427b3789937dcf"},
+        {"serial:none", "kvTable.set", 0, 10003, "b10e2d527612073b"},
+        {"serial:none", "kvTable.get", 0, 233, "f03b21979d990578"},
+        {"serial:none+intrinsic", "bfs.init", 0, 21064, ""},
+        {"serial:none+intrinsic", "sysConfig.set", 0, 22096, "290decd9548b62a8"},
+        {"serial:none+intrinsic", "sysConfig.get", 0, 21640, "5817c0974566e78d"},
+        {"serial:none+intrinsic", "table.create", 0, 38927, "290decd9548b62a8"},
+        {"serial:none+intrinsic", "table.open", 0, 21792, "6870537d832989e3"},
+        {"serial:none+intrinsic", "table.insert", 0, 32438, "b10e2d527612073b"},
+        {"serial:none+intrinsic", "table.select", 0, 21747, "654707a28691d031"},
+        {"serial:none+intrinsic", "kvTable.create", 0, 38462, "290decd9548b62a8"},
+        {"serial:none+intrinsic", "kvTable.open", 0, 21756, "799381c597da9794"},
+        {"serial:none+intrinsic", "kvTable.set", 0, 31991, "b10e2d527612073b"},
+        {"serial:none+intrinsic", "kvTable.get", 0, 21753, "f03b21979d990578"},
+        {"dmc:none", "bfs.init", 0, 0, ""},
+        {"dmc:none", "sysConfig.set", 0, 0, "290decd9548b62a8"},
+        {"dmc:none", "sysConfig.get", 0, 0, "cfaf00c3e1e5911f"},
+        {"dmc:none", "table.create", 0, 16039, "290decd9548b62a8"},
+        {"dmc:none", "table.open", 0, 212, "5e92742764d9c22c"},
+        {"dmc:none", "table.insert", 0, 10030, "b10e2d527612073b"},
+        {"dmc:none", "table.select", 0, 227, "654707a28691d031"},
+        {"dmc:none", "kvTable.create", 0, 16030, "290decd9548b62a8"},
+        {"dmc:none", "kvTable.open", 0, 212, "c3ac90f404910162"},
+        {"dmc:none", "kvTable.set", 0, 10003, "b10e2d527612073b"},
+        {"dmc:none", "kvTable.get", 0, 233, "f03b21979d990578"},
+        {"dmc:none+intrinsic", "bfs.init", 0, 21064, ""},
+        {"dmc:none+intrinsic", "sysConfig.set", 0, 22096, "290decd9548b62a8"},
+        {"dmc:none+intrinsic", "sysConfig.get", 0, 21640, "aef7e13da216be4f"},
+        {"dmc:none+intrinsic", "table.create", 0, 38927, "290decd9548b62a8"},
+        {"dmc:none+intrinsic", "table.open", 0, 21792, "3e0e7e3df244dba7"},
+        {"dmc:none+intrinsic", "table.insert", 0, 32438, "b10e2d527612073b"},
+        {"dmc:none+intrinsic", "table.select", 0, 21747, "654707a28691d031"},
+        {"dmc:none+intrinsic", "kvTable.create", 0, 38462, "290decd9548b62a8"},
+        {"dmc:none+intrinsic", "kvTable.open", 0, 21756, "7a0eb02030b7dc3a"},
+        {"dmc:none+intrinsic", "kvTable.set", 0, 31991, "b10e2d527612073b"},
+        {"dmc:none+intrinsic", "kvTable.get", 0, 21753, "f03b21979d990578"},
+    });
 }
 
 BOOST_AUTO_TEST_CASE(codeSizeLimitAcrossBlockVersions)
