@@ -146,6 +146,9 @@ public:
         bcos::bytes buffer;
     };
 
+private:
+    void handleMessage(WsMessage _message, CallBack::Ptr _callback);
+
 protected:
     IOServicePool::Ptr m_ioServicePool;
 
