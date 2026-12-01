@@ -358,21 +358,21 @@ inline void runSuccessfulPrecompiles(auto&& execute, protocol::BlockNumber block
 inline void checkSuccessfulPrecompileState(
     storage::StorageInterface& storage, protocol::BlockNumber blockNumber)
 {
-    const auto read = [&](std::string_view table, std::string_view key) {
+    const auto requireRow = [&](std::string_view table, std::string_view key) {
         auto [error, entry] = storage.getRow(table, key);
         BOOST_REQUIRE(!error);
         BOOST_REQUIRE(entry.has_value());
         return std::move(*entry);
     };
-    auto config = read(ledger::SYS_CONFIG, ledger::SYSTEM_KEY_TX_COUNT_LIMIT);
+    auto config = requireRow(ledger::SYS_CONFIG, ledger::SYSTEM_KEY_TX_COUNT_LIMIT);
     auto [value, enableBlock] = storage::serialize::decode<ledger::SystemConfigEntry>(config.get());
     BOOST_CHECK_EQUAL(value, c_gasConfigValue);
     BOOST_CHECK_EQUAL(enableBlock, blockNumber + 1);
 
-    auto row = read("u_/tables/" + c_gasTable, c_gasRowKey);
+    auto row = requireRow("u_/tables/" + c_gasTable, c_gasRowKey);
     BOOST_CHECK(storage::serialize::decode<std::vector<std::string>>(row.get()) ==
                 std::vector<std::string>{c_gasRowValue});
-    auto kv = read("u_/tables/" + c_gasKVTable, c_gasRowKey);
+    auto kv = requireRow("u_/tables/" + c_gasKVTable, c_gasRowKey);
     BOOST_CHECK_EQUAL(kv.get(), c_gasRowValue);
 }
 
