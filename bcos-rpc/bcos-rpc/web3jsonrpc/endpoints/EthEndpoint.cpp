@@ -494,8 +494,13 @@ task::Task<bool> canReadFlatStateAtHead(
     // A root present in MPT storage also identifies an MPT block when the activation
     // config is absent or could not be read.
     auto const mptReader = node.mptNodeReader();
-    co_return !mptReader || stateRoot == ledger::mpt::emptyRootHash() ||
-        !(co_await storage2::readOne(*mptReader, stateRoot));
+    // Keep the null-reader guard separate from the awaited lookup for GCC 16.
+    if (!mptReader || stateRoot == ledger::mpt::emptyRootHash())
+    {
+        co_return true;
+    }
+    auto const root = co_await storage2::readOne(*mptReader, stateRoot);
+    co_return !root;
 }
 
 task::Task<void> requireFlatStateAtBlock(NodeService& node, protocol::BlockNumber blockNumber)
