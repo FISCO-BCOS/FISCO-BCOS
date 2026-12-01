@@ -151,7 +151,11 @@ private:
         protocol::BlockNumber head;
         StateReadContext state;
     };
-    task::Task<SelectedStateBlock> selectStateBlock(Json::Value const& selector);
+    /// When legacyLatest is supplied, let the caller handle a legacy selector that names
+    /// the head. Preserve its captured OP view without loading a header or taking its readers.
+    /// Object selectors always load the state of the selected block.
+    task::Task<SelectedStateBlock> selectStateBlock(
+        Json::Value const& selector, std::optional<HeadReadView>* legacyLatest = nullptr);
     task::Task<SelectedStateBlock> selectStateBlockByHash(
         crypto::HashType hash, bool requireCanonical);
 
