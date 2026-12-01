@@ -2409,6 +2409,98 @@ BOOST_AUTO_TEST_CASE(dmcScriptUnderEachConfiguration)
     recorder.check(c_expectedDmc);
 }
 
+BOOST_AUTO_TEST_CASE(successfulSystemConfigAndTables)
+{
+    Recorder recorder;
+    for (auto mode : {Mode::serial, Mode::dmc})
+    {
+        const auto firstBlock = mode == Mode::serial ? 12'005'000 : 12'005'100;
+        for (auto const& config : successfulPrecompileConfigs())
+        {
+            const auto number = blockNumberFor(config.name, c_configBlockIDs, firstBlock);
+            const auto name = (mode == Mode::serial ? "serial:" : "dmc:") + config.name;
+            BOOST_TEST_INFO_SCOPE(name);
+            auto env = chain(config, number);
+            createSystemConfigTable(*env.storage);
+            int64_t contextID = 0;
+            runSuccessfulPrecompiles(
+                [&](Step const& step) {
+                    BOOST_TEST_INFO_SCOPE(step.name);
+                    auto params = message(step, {}, contextID++, number);
+                    auto result = mode == Mode::serial ? serial(env, std::move(params)) :
+                                                         dmc(env, std::move(params), number, false);
+                    BOOST_REQUIRE_EQUAL(result->type(), protocol::ExecutionMessage::FINISHED);
+                    BOOST_REQUIRE_EQUAL(
+                        result->status(), static_cast<int32_t>(protocol::TransactionStatus::None));
+                    recorder.add(name, step.name,
+                        {.status = result->status(),
+                            .gasUsed = c_chainGasLimit - result->gasAvailable(),
+                            .digest = digest(result->data(), result->newEVMContractAddress())});
+                    return result->takeData();
+                },
+                number);
+
+            const protocol::TwoPCParams params{.number = number};
+            std::promise<Error::Ptr> prepared;
+            env.executor->prepare(
+                params, [&prepared](Error::Ptr error) { prepared.set_value(std::move(error)); });
+            BOOST_REQUIRE(!prepared.get_future().get());
+            ledger->setBlockNumber(number);
+            std::promise<Error::Ptr> committed;
+            env.executor->commit(
+                params, [&committed](Error::Ptr error) { committed.set_value(std::move(error)); });
+            BOOST_REQUIRE(!committed.get_future().get());
+            checkSuccessfulPrecompileState(*env.storage, number);
+        }
+    }
+    recorder.check({
+        {"serial:none", "bfs.init", 0, 0, ""},
+        {"serial:none", "sysConfig.set", 0, 0, "290decd9548b62a8"},
+        {"serial:none", "sysConfig.get", 0, 0, "1032af14b766accc"},
+        {"serial:none", "table.create", 0, 16039, "290decd9548b62a8"},
+        {"serial:none", "table.open", 0, 212, "6a8bf99887977ce1"},
+        {"serial:none", "table.insert", 0, 10030, "b10e2d527612073b"},
+        {"serial:none", "table.select", 0, 227, "654707a28691d031"},
+        {"serial:none", "kvTable.create", 0, 16030, "290decd9548b62a8"},
+        {"serial:none", "kvTable.open", 0, 212, "d1427b3789937dcf"},
+        {"serial:none", "kvTable.set", 0, 10003, "b10e2d527612073b"},
+        {"serial:none", "kvTable.get", 0, 233, "f03b21979d990578"},
+        {"serial:none+intrinsic", "bfs.init", 0, 21064, ""},
+        {"serial:none+intrinsic", "sysConfig.set", 0, 22096, "290decd9548b62a8"},
+        {"serial:none+intrinsic", "sysConfig.get", 0, 21640, "5817c0974566e78d"},
+        {"serial:none+intrinsic", "table.create", 0, 38927, "290decd9548b62a8"},
+        {"serial:none+intrinsic", "table.open", 0, 21792, "6870537d832989e3"},
+        {"serial:none+intrinsic", "table.insert", 0, 32438, "b10e2d527612073b"},
+        {"serial:none+intrinsic", "table.select", 0, 21747, "654707a28691d031"},
+        {"serial:none+intrinsic", "kvTable.create", 0, 38462, "290decd9548b62a8"},
+        {"serial:none+intrinsic", "kvTable.open", 0, 21756, "799381c597da9794"},
+        {"serial:none+intrinsic", "kvTable.set", 0, 31991, "b10e2d527612073b"},
+        {"serial:none+intrinsic", "kvTable.get", 0, 21753, "f03b21979d990578"},
+        {"dmc:none", "bfs.init", 0, 0, ""},
+        {"dmc:none", "sysConfig.set", 0, 0, "290decd9548b62a8"},
+        {"dmc:none", "sysConfig.get", 0, 0, "cfaf00c3e1e5911f"},
+        {"dmc:none", "table.create", 0, 16039, "290decd9548b62a8"},
+        {"dmc:none", "table.open", 0, 212, "5e92742764d9c22c"},
+        {"dmc:none", "table.insert", 0, 10030, "b10e2d527612073b"},
+        {"dmc:none", "table.select", 0, 227, "654707a28691d031"},
+        {"dmc:none", "kvTable.create", 0, 16030, "290decd9548b62a8"},
+        {"dmc:none", "kvTable.open", 0, 212, "c3ac90f404910162"},
+        {"dmc:none", "kvTable.set", 0, 10003, "b10e2d527612073b"},
+        {"dmc:none", "kvTable.get", 0, 233, "f03b21979d990578"},
+        {"dmc:none+intrinsic", "bfs.init", 0, 21064, ""},
+        {"dmc:none+intrinsic", "sysConfig.set", 0, 22096, "290decd9548b62a8"},
+        {"dmc:none+intrinsic", "sysConfig.get", 0, 21640, "aef7e13da216be4f"},
+        {"dmc:none+intrinsic", "table.create", 0, 38927, "290decd9548b62a8"},
+        {"dmc:none+intrinsic", "table.open", 0, 21792, "3e0e7e3df244dba7"},
+        {"dmc:none+intrinsic", "table.insert", 0, 32438, "b10e2d527612073b"},
+        {"dmc:none+intrinsic", "table.select", 0, 21747, "654707a28691d031"},
+        {"dmc:none+intrinsic", "kvTable.create", 0, 38462, "290decd9548b62a8"},
+        {"dmc:none+intrinsic", "kvTable.open", 0, 21756, "7a0eb02030b7dc3a"},
+        {"dmc:none+intrinsic", "kvTable.set", 0, 31991, "b10e2d527612073b"},
+        {"dmc:none+intrinsic", "kvTable.get", 0, 21753, "f03b21979d990578"},
+    });
+}
+
 BOOST_AUTO_TEST_CASE(codeSizeLimitAcrossBlockVersions)
 {
     constexpr int64_t budget = 8'000'000;

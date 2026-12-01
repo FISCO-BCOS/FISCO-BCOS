@@ -31,7 +31,10 @@
 
 #include "bcos-framework/executor/PrecompiledTypeDef.h"
 #include "bcos-framework/ledger/Features.h"
+#include "bcos-framework/ledger/LedgerTypeDef.h"
 #include "bcos-framework/protocol/Protocol.h"
+#include "bcos-framework/storage/StorageInterface.h"
+#include "bcos-framework/storage/Table.h"
 #include <bcos-codec/abi/ContractABICodec.h>
 #include <bcos-crypto/hash/Keccak256.h>
 #include <bcos-utilities/Common.h>
@@ -42,6 +45,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <map>
 #include <span>
@@ -285,6 +289,92 @@ inline std::vector<Step> script()
     };
 }
 
+inline void createSystemConfigTable(storage::StorageInterface& storage)
+{
+    std::promise<bool> created;
+    storage.asyncCreateTable(std::string(ledger::SYS_CONFIG), "value",
+        [&created](Error::UniquePtr error, std::optional<storage::Table> table) {
+            created.set_value(!error && table.has_value());
+        });
+    BOOST_REQUIRE(created.get_future().get());
+}
+
+inline const std::string c_gasTable = "gas_table";
+inline const std::string c_gasKVTable = "gas_kv";
+inline const std::string c_gasRowKey = "item";
+inline const std::string c_gasRowValue = "apple";
+inline const std::string c_gasConfigValue = "1000";
+
+// Use the table manager's public openTable call to find each generated link address.
+inline void runSuccessfulPrecompiles(auto&& execute, protocol::BlockNumber blockNumber)
+{
+    using namespace precompiled;
+    const auto call = [&](std::string name, std::string_view target, bytes input) {
+        return execute(Step(std::move(name), std::string(target), constant(std::move(input))));
+    };
+    crypto::Keccak256 keccak;
+    codec::abi::ContractABICodec codec(keccak);
+    const auto openTable = [&](std::string name, std::string const& tableName) {
+        auto output = call(
+            std::move(name), TABLE_MANAGER_ADDRESS, codec.abiIn("openTable(string)", tableName));
+        Address address;
+        BOOST_REQUIRE(codec.abiOut(ref(output), address));
+        BOOST_REQUIRE(address != Address{});
+        return address.hex();
+    };
+    const std::string configKey(ledger::SYSTEM_KEY_TX_COUNT_LIMIT);
+    using TableEntry = std::tuple<std::string, std::vector<std::string>>;
+    const TableEntry tableSchema{"id", {"name"}};
+    const TableEntry tableEntry{c_gasRowKey, {c_gasRowValue}};
+
+    call("bfs.init", BFS_ADDRESS, codec.abiIn("initBfs()"));
+    BOOST_CHECK(call("sysConfig.set", SYS_CONFIG_ADDRESS,
+                    codec.abiIn("setValueByKey(string,string)", configKey, c_gasConfigValue)) ==
+                uintWord(0));
+    BOOST_CHECK(call("sysConfig.get", SYS_CONFIG_ADDRESS,
+                    codec.abiIn("getValueByKey(string)", configKey)) ==
+                codec.abiIn("", c_gasConfigValue, blockNumber + 1));
+
+    BOOST_CHECK(call("table.create", TABLE_MANAGER_ADDRESS,
+                    codec.abiIn("createTable(string,(string,string[]))", c_gasTable,
+                        tableSchema)) == uintWord(0));
+    const auto table = openTable("table.open", c_gasTable);
+    BOOST_CHECK(call("table.insert", table, codec.abiIn("insert((string,string[]))", tableEntry)) ==
+                uintWord(1));
+    BOOST_CHECK(call("table.select", table, codec.abiIn("select(string)", c_gasRowKey)) ==
+                codec.abiIn("", tableEntry));
+
+    BOOST_CHECK(call("kvTable.create", TABLE_MANAGER_ADDRESS,
+                    codec.abiIn("createKVTable(string,string,string)", c_gasKVTable,
+                        std::string("id"), std::string("name"))) == uintWord(0));
+    const auto kvTable = openTable("kvTable.open", c_gasKVTable);
+    BOOST_CHECK(call("kvTable.set", kvTable,
+                    codec.abiIn("set(string,string)", c_gasRowKey, c_gasRowValue)) == uintWord(1));
+    BOOST_CHECK(call("kvTable.get", kvTable, codec.abiIn("get(string)", c_gasRowKey)) ==
+                codec.abiIn("", true, c_gasRowValue));
+}
+
+inline void checkSuccessfulPrecompileState(
+    storage::StorageInterface& storage, protocol::BlockNumber blockNumber)
+{
+    const auto read = [&](std::string_view table, std::string_view key) {
+        auto [error, entry] = storage.getRow(table, key);
+        BOOST_REQUIRE(!error);
+        BOOST_REQUIRE(entry.has_value());
+        return std::move(*entry);
+    };
+    auto config = read(ledger::SYS_CONFIG, ledger::SYSTEM_KEY_TX_COUNT_LIMIT);
+    auto [value, enableBlock] = storage::serialize::decode<ledger::SystemConfigEntry>(config.get());
+    BOOST_CHECK_EQUAL(value, c_gasConfigValue);
+    BOOST_CHECK_EQUAL(enableBlock, blockNumber + 1);
+
+    auto row = read("u_/tables/" + c_gasTable, c_gasRowKey);
+    BOOST_CHECK(storage::serialize::decode<std::vector<std::string>>(row.get()) ==
+                std::vector<std::string>{c_gasRowValue});
+    auto kv = read("u_/tables/" + c_gasKVTable, c_gasRowKey);
+    BOOST_CHECK_EQUAL(kv.get(), c_gasRowValue);
+}
+
 // ------------------------------------------------------------------------- configurations
 struct Config
 {
@@ -292,6 +382,13 @@ struct Config
     ledger::Features features;
     protocol::BlockVersion version = protocol::BlockVersion::V3_18_0_VERSION;
 };
+
+inline std::array<Config, 2> successfulPrecompileConfigs()
+{
+    ledger::Features intrinsic;
+    intrinsic.set(Flag::bugfix_tx_intrinsic_gas);
+    return {{{.name = "none", .features = {}}, {.name = "none+intrinsic", .features = intrinsic}}};
+}
 
 // The index in each lane's append-only name list is its stable block offset. Keep removed
 // names as reserved slots so adding or removing a configuration cannot change existing rows.
