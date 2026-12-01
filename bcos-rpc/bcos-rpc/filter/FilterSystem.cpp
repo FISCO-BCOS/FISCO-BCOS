@@ -136,7 +136,8 @@ task::Task<std::string> FilterSystem::newFilter(std::string_view groupId, Filter
         FILTER_LOG(WARNING) << LOG_BADGE("newFilter") << LOG_DESC("invalid block range params")
                             << LOG_KV("fromBlock", params->fromBlock())
                             << LOG_KV("toBlock", params->toBlock());
-        BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParamsCode(), "invalid block range params"));
+        BOOST_THROW_EXCEPTION(
+            JsonRpcException(params->InvalidParamsCode(), "invalid block range params"));
     }
     auto nodeService = getNodeService(groupId, "newFilter");
     auto latestBlockNumber = co_await pollingTip(*nodeService);
@@ -414,7 +415,7 @@ task::Task<Json::Value> FilterSystem::getLogsImpl(std::string_view groupId,
                                 << LOG_DESC("invalid block range params")
                                 << LOG_KV("fromBlock", fromBlock) << LOG_KV("toBlock", toBlock);
             BOOST_THROW_EXCEPTION(
-                JsonRpcException(InvalidParamsCode(), "invalid block range params"));
+                JsonRpcException(params->InvalidParamsCode(), "invalid block range params"));
         }
         fromBlock = params->fromIsLatest() ? latestBlockNumber : fromBlock;
         toBlock = params->toIsLatest() ? latestBlockNumber : std::min(toBlock, latestBlockNumber);

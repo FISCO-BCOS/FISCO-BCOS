@@ -386,6 +386,15 @@ BOOST_AUTO_TEST_CASE(oneShotRangeCapIsIndependentOfPagingStep)
     // ~20 blocks is twice the paging step but well inside the cap, so it must be answered.
     auto const logs = task::syncWait(wideCap->getLogs(request));
     BOOST_TEST(logs.isArray());
+
+    auto narrowCap = std::make_shared<Web3FilterSystem>(*ioServicePool->getIOService(),
+        rpc->groupManager(), "test-group", 600000, /*maxBlockProcessPerReq=*/10,
+        /*maxBlockRange=*/2);
+    BOOST_CHECK_EXCEPTION(task::syncWait(narrowCap->getLogs(request)), JsonRpcException,
+        [](JsonRpcException const& error) {
+            return error.code() == Web3DefaultError &&
+                   error.msg().find("filter_max_block_range") != std::string::npos;
+        });
 }
 
 // EIP-234 makes blockHash an alternative to the {fromBlock, toBlock} pair, not an addition, so a
