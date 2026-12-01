@@ -38,7 +38,7 @@ bcos::rpc::Web3JsonRpcImpl::Web3JsonRpcImpl(std::string const& _groupId,
     RPC_LOG(INFO) << LOG_KV("[NEWOBJ][Web3JsonRpcImpl]", this);
 }
 
-task::Task<Json::Value> Web3JsonRpcImpl::handleRequest(
+task::Task<Web3JsonRpcImpl::Response> Web3JsonRpcImpl::handleRequest(
     Json::Value _request, std::shared_ptr<boostssl::ws::WsSession> _session)
 {
     Json::Value response;
@@ -89,7 +89,7 @@ task::Task<Json::Value> Web3JsonRpcImpl::handleRequest(
                             << LOG_KV("response", printJson(response));
         }
 
-        co_return response;
+        co_return Response{std::move(response), {}};
     }
     catch (const JsonRpcException& e)
     {
@@ -105,13 +105,13 @@ task::Task<Json::Value> Web3JsonRpcImpl::handleRequest(
             _request, InternalError, boost::current_exception_diagnostic_information(), response);
     }
 
-    co_return response;
+    co_return Response{std::move(response), {}};
 }
 
 void Web3JsonRpcImpl::handleBatchRequest(
     Json::Value _request, std::shared_ptr<boostssl::ws::WsSession> _session, const Sender& _sender)
 {
-    auto respJsonValuePtr = std::make_shared<Json::Value>(Json::arrayValue);
+    auto responses = std::make_shared<std::vector<Response>>(_request.size());
     auto leftRequestSize = std::make_shared<std::atomic<size_t>>(_request.size());
 
     auto startT = utcTime();
@@ -124,35 +124,47 @@ void Web3JsonRpcImpl::handleBatchRequest(
     Json::ArrayIndex requestIndex{0};
     for (auto& reqItem : _request)
     {
-        respJsonValuePtr->append(Json::Value(Json::nullValue));
-        task::wait([](Web3JsonRpcImpl* self, Json::Value req, auto session, auto respJsonValuePtr,
+        task::wait([](Web3JsonRpcImpl* self, Json::Value req, auto session, auto responses,
                        auto leftRequestSize, auto requestIndex, decltype(startT) startT,
                        Sender send) mutable -> task::Task<void> {
-            auto result = co_await self->handleRequest(std::move(req), std::move(session));
-            (*respJsonValuePtr)[requestIndex] = std::move(result);
+            (*responses)[requestIndex] =
+                co_await self->handleRequest(std::move(req), std::move(session));
             if (leftRequestSize->fetch_sub(1) > 1)
             {
                 // Not the last sub-request yet; wait for others to complete.
                 co_return;
             }
 
-            auto respBytes = toBytesResponse(*respJsonValuePtr);
-            send(std::move(respBytes), boost::beast::http::status::ok);
+            Json::Value response(Json::arrayValue);
+            std::vector<std::string> pendingSubscriptions;
+            for (auto& item : *responses)
+            {
+                response.append(std::move(item.json));
+                if (!item.pendingHeadSubscription.empty())
+                {
+                    pendingSubscriptions.push_back(std::move(item.pendingHeadSubscription));
+                }
+            }
+            send(toBytesResponse(response), boost::beast::http::status::ok);
+            if (!pendingSubscriptions.empty())
+            {
+                self->m_web3Subscribe->activateNewHeadSubscriptions(pendingSubscriptions);
+            }
 
             auto endT = utcTime();
             if (c_fileLogLevel == TRACE) [[unlikely]]
             {
                 WEB3_LOG(TRACE) << LOG_BADGE("handleBatchRequest") << LOG_DESC("end")
                                 << LOG_KV("costMs", endT - startT)
-                                << LOG_KV("response", printJson(*respJsonValuePtr));
+                                << LOG_KV("response", printJson(response));
             }
-        }(this, std::move(reqItem), _session, respJsonValuePtr, leftRequestSize, requestIndex,
-                                                startT, _sender));
+        }(this, std::move(reqItem), _session, responses, leftRequestSize, requestIndex, startT,
+                                                _sender));
         ++requestIndex;
     }
 }
 
-Json::Value Web3JsonRpcImpl::handleSubscribeRequest(Json::Value _request,
+Web3JsonRpcImpl::Response Web3JsonRpcImpl::handleSubscribeRequest(Json::Value _request,
     std::string const& _method, std::shared_ptr<boostssl::ws::WsSession> _session)
 {
     if (!_session)
@@ -169,8 +181,10 @@ Json::Value Web3JsonRpcImpl::handleSubscribeRequest(Json::Value _request,
 
     if (_method == Web3Subscribe::SUBSCRIBE_METHOD)
     {
-        Json::Value result = m_web3Subscribe->onSubscribeRequest(std::move(_request), _session);
+        auto pending = m_web3Subscribe->onSubscribeRequest(std::move(_request), _session);
+        Json::Value result(pending);
         buildJsonContent(result, response);
+        return {std::move(response), std::move(pending)};
     }
     else if (_method == Web3Subscribe::UNSUBSCRIBE_METHOD)
     {
@@ -182,7 +196,7 @@ Json::Value Web3JsonRpcImpl::handleSubscribeRequest(Json::Value _request,
         BOOST_THROW_EXCEPTION(JsonRpcException(InvalidRequest, "Invalid subscribe method"));
     }
 
-    return response;
+    return {std::move(response), {}};
 }
 
 void Web3JsonRpcImpl::onRPCRequest(std::string_view _requestBody, const Sender& _sender)
@@ -281,7 +295,12 @@ void Web3JsonRpcImpl::onRPCRequest(std::string_view _requestBody,
         task::wait([](Web3JsonRpcImpl* self, Json::Value req, auto session,
                        Sender send) mutable -> task::Task<void> {
             auto result = co_await self->handleRequest(std::move(req), std::move(session));
-            send(toBytesResponse(result), boost::beast::http::status::ok);
+            send(toBytesResponse(result.json), boost::beast::http::status::ok);
+            if (!result.pendingHeadSubscription.empty())
+            {
+                self->m_web3Subscribe->activateNewHeadSubscriptions(
+                    {&result.pendingHeadSubscription, 1});
+            }
         }(this, std::move(request), std::move(_session), _sender));
         return;
     }
