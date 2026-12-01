@@ -46,11 +46,13 @@
 #include <bcos-task/Task.h>
 #include <bcos-utilities/DataConvertUtility.h>
 #include <boost/test/unit_test.hpp>
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <future>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -68,13 +70,20 @@ using LogSnapshotRows = storage2::memory_storage::MemoryStorage<LogSnapshotKey, 
 struct ObservedLogSnapshot : LogSnapshotRows
 {
     std::function<void(std::string_view)> onRead;
+    std::function<void(std::string_view)> onPointRead;
+    std::function<void(std::string_view)> onBatchRead;
 
     task::Task<std::optional<LogSnapshotValue>> readOne(LogSnapshotKey key)
     {
         auto row = co_await LogSnapshotRows::readOne(key);
+        auto const table = executor_v1::StateKeyView{key}.m_table;
         if (onRead)
         {
-            onRead(executor_v1::StateKeyView{key}.m_table);
+            onRead(table);
+        }
+        if (onPointRead)
+        {
+            onPointRead(table);
         }
         co_return row;
     }
@@ -82,11 +91,27 @@ struct ObservedLogSnapshot : LogSnapshotRows
     auto readSome(std::ranges::input_range auto keys)
         -> task::Task<std::vector<std::optional<LogSnapshotValue>>>
     {
-        auto rows = co_await LogSnapshotRows::readSome(std::move(keys));
-        if (onRead)
+        std::vector<LogSnapshotKey> keyVec;
+        for (auto&& key : keys)
         {
-            // The log-block flags batch-read only receipts. Header and tx hashes use readOne.
-            onRead(ledger::SYS_HASH_2_RECEIPT);
+            keyVec.emplace_back(std::forward<decltype(key)>(key));
+        }
+        std::string table;
+        if (!keyVec.empty())
+        {
+            table = std::string(executor_v1::StateKeyView{keyVec.front()}.m_table);
+        }
+        auto rows = co_await LogSnapshotRows::readSome(std::move(keyVec));
+        if (!table.empty())
+        {
+            if (onRead)
+            {
+                onRead(table);
+            }
+            if (onBatchRead)
+            {
+                onBatchRead(table);
+            }
         }
         co_return rows;
     }
@@ -114,8 +139,19 @@ struct FakeReader : engine::OpCanonicalReader
 
         task::Task<protocol::Block::Ptr> block(protocol::BlockNumber number, int32_t) override
         {
+            ++reader.windowBlockReads;
             reader.notifyWindowRead(number);
             co_return copyBlock(reader.blockFactory, *blocks.at(number));
+        }
+        task::Task<std::optional<h256>> blockHash(protocol::BlockNumber number) override
+        {
+            ++reader.windowHashReads;
+            auto it = blocks.find(number);
+            if (it == blocks.end() || !it->second || !it->second->blockHeader())
+            {
+                co_return std::nullopt;
+            }
+            co_return protocol::canonicalBlockHash(*it->second->blockHeader());
         }
         task::Task<std::optional<protocol::BlockNumber>> blockNumber(h256 hash) override
         {
@@ -162,6 +198,8 @@ struct FakeReader : engine::OpCanonicalReader
     /// resolves the tag and fetches the block out of ONE capture shows 0 head() and 1 capture.
     int headReads = 0;
     int headViewCaptures = 0;
+    size_t windowBlockReads = 0;
+    size_t windowHashReads = 0;
     /// A hash the window still LISTS (unfinalizedNumberOf answers) but no longer HOLDS
     /// (unfinalizedBlock null): the finalize race between an endpoint's two lookups.
     std::optional<BlockRef> evicted;
@@ -1612,6 +1650,187 @@ BOOST_AUTO_TEST_CASE(RawBlockLatestComesFromOneCapturedHead)
         hashA.hexPrefixed());
     // The head really did move, so the assertion above is discriminating.
     BOOST_CHECK_EQUAL(blockByNumber("latest")["hash"].asString(), hashB.hexPrefixed());
+}
+
+BOOST_AUTO_TEST_CASE(DefaultNewFilterReadsHashesWithoutDecodingBlocks)
+{
+    auto const blocksBefore = reader->windowBlockReads;
+    auto const hashesBefore = reader->windowHashReads;
+
+    auto const resp = call("eth_newFilter", params({Json::Value(Json::objectValue)}));
+    BOOST_REQUIRE(!resp.isMember("error"));
+    BOOST_CHECK(!resp["result"].asString().empty());
+    BOOST_CHECK_EQUAL(reader->windowBlockReads, blocksBefore);
+    BOOST_CHECK_EQUAL(reader->windowHashReads, hashesBefore + 1);
+}
+
+BOOST_AUTO_TEST_CASE(EthSnapshotNewFilterBatchesUnfinalizedHashes)
+{
+    nodeService->setOpCanonicalReader(nullptr);
+    nodeService->setExecutorVersion(ledger::ETHEREUM_EXECUTOR_VERSION);
+
+    auto const b2 = windowBlock(0xb2, 100, engine::OpCanonicalReader::BlockRef{hashB, tip + 1});
+    auto const b3 = windowBlock(0xb3, 100, engine::OpCanonicalReader::BlockRef{b2.hash, tip + 2});
+    ObservedLogSnapshot snapshot;
+    for (auto const& blk : {b, b2, b3})
+    {
+        auto rows = ledger::buildPrewriteBlockRows(
+            blk.block, nullptr, *m_blockFactory, blk.hash, /*writeNonces=*/false);
+        for (auto& [key, entry] : rows.rows)
+        {
+            task::syncWait(storage2::writeOne(snapshot, std::move(key), std::move(entry)));
+        }
+    }
+    std::vector<std::string> readOneTables;
+    std::vector<std::string> readSomeTables;
+    snapshot.onPointRead = [&](std::string_view table) { readOneTables.emplace_back(table); };
+    snapshot.onBatchRead = [&](std::string_view table) { readSomeTables.emplace_back(table); };
+    auto sharedSnapshot =
+        storage2::makeOwningAnyStorage<LogSnapshotKey, LogSnapshotValue>(std::move(snapshot));
+    nodeService->setEthLogReorgPolicy(2, [sharedSnapshot] { return sharedSnapshot; });
+
+    auto const resp = call("eth_newFilter", params({Json::Value(Json::objectValue)}));
+    BOOST_REQUIRE(!resp.isMember("error"));
+    BOOST_CHECK_EQUAL(readSomeTables.size(), 1U);
+    BOOST_CHECK_EQUAL(readSomeTables[0], std::string(ledger::SYS_NUMBER_2_HASH));
+    BOOST_CHECK(std::none_of(readOneTables.begin(), readOneTables.end(),
+        [](std::string const& table) { return table == ledger::SYS_NUMBER_2_HASH; }));
+}
+
+BOOST_AUTO_TEST_CASE(NewFilterAdmissionHeadroomAndCapProtectActivePollers)
+{
+    struct TestFilters : rpc::Web3FilterSystem
+    {
+        using FilterSystem::m_logHistoryBudget;
+        using Web3FilterSystem::Web3FilterSystem;
+    };
+    auto const blockBytes = rpc::LogFilterCursor::Block{}.historyBytes();
+    auto const b2 = windowBlock(0xb2, 100, engine::OpCanonicalReader::BlockRef{hashB, tip + 1});
+    reader->window[b2.hash] = b2.block;
+    reader->headRef = {b2.hash, tip + 2};
+    reader->headChain.emplace(tip + 2, b2.hash);
+
+    auto groupManager = std::make_shared<rpc::AirGroupManager>(chainId, groupInfo, nodeService);
+    auto filters = std::make_shared<TestFilters>(*ioServicePool->getIOService(), groupManager,
+        groupId, /*filterTimeout=*/10'000, /*maxBlockProcessPerReq=*/10, /*maxBlockRange=*/10,
+        /*maxFilters=*/4, /*logHistoryBudgetBytes=*/blockBytes * 4,
+        /*perFilterHistoryBytes=*/blockBytes * 3);
+    auto latestReq = filters->requestFactory()->create();
+    Json::Value latestParams(Json::objectValue);
+    latestParams["topics"].append(h256(99U).hexPrefixed());
+    latestReq->fromJson(latestParams, tip + 2, 0, 0, std::nullopt, std::nullopt, false);
+
+    // First default filter consumes 2 * blockBytes (50% admission limit).
+    auto const activeId = u256(task::syncWait(filters->newFilter(latestReq)));
+    BOOST_CHECK_EQUAL(filters->m_logHistoryBudget->usedBytes(), blockBytes * 2);
+
+    // Second default filter is rejected at the 50% admission limit without evicting activeId.
+    BOOST_CHECK_THROW(task::syncWait(filters->newFilter(latestReq)), rpc::JsonRpcException);
+
+    // Active filter can still poll a new block up to perFilterHistoryBytes (3 * blockBytes).
+    auto const b3 = windowBlock(0xb3, 100, engine::OpCanonicalReader::BlockRef{b2.hash, tip + 2});
+    reader->window[b3.hash] = b3.block;
+    reader->headRef = {b3.hash, tip + 3};
+    reader->headChain.emplace(tip + 3, b3.hash);
+    auto const polled = task::syncWait(filters->getFilterChanges(activeId));
+    BOOST_CHECK(polled.isArray());
+    BOOST_CHECK(polled.empty());
+    BOOST_CHECK_EQUAL(filters->m_logHistoryBudget->usedBytes(), blockBytes * 3);
+
+    // A 4th unfinalized block pushes activeId past perFilterHistoryBytes and expires it cleanly.
+    auto const b4 = windowBlock(0xb4, 100, engine::OpCanonicalReader::BlockRef{b3.hash, tip + 3});
+    reader->window[b4.hash] = b4.block;
+    reader->headRef = {b4.hash, tip + 4};
+    reader->headChain.emplace(tip + 4, b4.hash);
+    BOOST_CHECK_THROW(task::syncWait(filters->getFilterChanges(activeId)), rpc::JsonRpcException);
+    BOOST_CHECK_EQUAL(filters->m_logHistoryBudget->usedBytes(), 0U);
+
+    // Max active filter count caps total filters and allows new installs after uninstall.
+    auto cappedFilters = std::make_shared<TestFilters>(*ioServicePool->getIOService(), groupManager,
+        groupId, /*filterTimeout=*/10'000, /*maxBlockProcessPerReq=*/10, /*maxBlockRange=*/10,
+        /*maxFilters=*/2);
+    auto rangeReq = cappedFilters->requestFactory()->create();
+    Json::Value range(Json::objectValue);
+    range["fromBlock"] = toQuantity(tip + 1);
+    rangeReq->fromJson(range, tip + 4, 0, 0, std::nullopt, std::nullopt, false);
+    auto const id1 = u256(task::syncWait(cappedFilters->newFilter(rangeReq)));
+    auto const id2 = u256(task::syncWait(cappedFilters->newFilter(rangeReq)));
+    BOOST_CHECK_THROW(task::syncWait(cappedFilters->newFilter(rangeReq)), rpc::JsonRpcException);
+    BOOST_REQUIRE(task::syncWait(cappedFilters->uninstallFilter(id1)));
+    auto const id3 = u256(task::syncWait(cappedFilters->newFilter(rangeReq)));
+    BOOST_CHECK(id3 != id2);
+}
+
+BOOST_AUTO_TEST_CASE(PartialBlockFailsClosedOnPollAndRangeQueries)
+{
+    Json::Value filter(Json::objectValue);
+    filter["fromBlock"] = toQuantity(tip + 1);
+    auto const id = call("eth_newFilter", params({filter}))["result"].asString();
+    BOOST_REQUIRE(!id.empty());
+
+    b.block->clearReceipts();
+    auto const pollErr = call("eth_getFilterChanges", params({id}));
+    BOOST_CHECK(!pollErr.isMember("result"));
+    BOOST_CHECK_EQUAL(pollErr["error"]["code"].asInt(), -32603);
+
+    Json::Value range(Json::objectValue);
+    range["fromBlock"] = toQuantity(tip + 1);
+    range["toBlock"] = toQuantity(tip + 1);
+    auto const rangeErr = call("eth_getLogs", params({range}));
+    BOOST_CHECK(!rangeErr.isMember("result"));
+    BOOST_CHECK_EQUAL(rangeErr["error"]["code"].asInt(), -32603);
+
+    b.block->appendReceipt(b.receipt);
+    auto const recovered = call("eth_getFilterChanges", params({id}))["result"];
+    BOOST_REQUIRE_EQUAL(recovered.size(), 1U);
+    BOOST_CHECK_EQUAL(recovered[0U]["blockHash"].asString(), hashB.hexPrefixed());
+    BOOST_CHECK(call("eth_getFilterChanges", params({id}))["result"].empty());
+}
+
+BOOST_AUTO_TEST_CASE(BlockHashFilterDoesNotReserveHistoryOrPollOtherBlocks)
+{
+    struct TestFilters : rpc::Web3FilterSystem
+    {
+        using FilterSystem::m_logHistoryBudget;
+        using Web3FilterSystem::Web3FilterSystem;
+    };
+    auto groupManager = std::make_shared<rpc::AirGroupManager>(chainId, groupInfo, nodeService);
+    auto filters = std::make_shared<TestFilters>(*ioServicePool->getIOService(), groupManager,
+        groupId, /*filterTimeout=*/10'000, /*maxBlockProcessPerReq=*/10, /*maxBlockRange=*/10);
+    auto req = filters->requestFactory()->create();
+    Json::Value filter(Json::objectValue);
+    filter["blockHash"] = hashB.hexPrefixed();
+    req->fromJson(filter, tip + 1, 0, 0, std::nullopt, std::nullopt, false);
+    auto const id = u256(task::syncWait(filters->newFilter(req)));
+    BOOST_CHECK_EQUAL(filters->m_logHistoryBudget->usedBytes(), 0U);
+
+    auto const a2 = windowBlock(0xa2, 100, engine::OpCanonicalReader::BlockRef{hashA, tip + 1});
+    reader->window[a2.hash] = a2.block;
+    reader->headRef = {a2.hash, tip + 2};
+    reader->headChain = {{tip + 1, hashA}, {tip + 2, a2.hash}};
+
+    auto const changes = task::syncWait(filters->getFilterChanges(id));
+    BOOST_CHECK(changes.isArray());
+    BOOST_CHECK(changes.empty());
+
+    auto const logs = task::syncWait(filters->getFilterLogs(id));
+    BOOST_REQUIRE_EQUAL(logs.size(), 1U);
+    BOOST_CHECK_EQUAL(logs[0U]["blockHash"].asString(), hashB.hexPrefixed());
+}
+
+BOOST_AUTO_TEST_CASE(LogFilterHistoryBudgetPreventsUnsignedUnderflow)
+{
+    rpc::LogFilterHistoryBudget budget(1024, 512);
+    BOOST_CHECK(!budget.replace(100, 10));
+    BOOST_CHECK_EQUAL(budget.usedBytes(), 0U);
+
+    BOOST_CHECK(budget.replace(0, 10));
+    BOOST_CHECK_EQUAL(budget.usedBytes(), 10U);
+    budget.release(100);
+    BOOST_CHECK_EQUAL(budget.usedBytes(), 0U);
+
+    BOOST_CHECK(budget.replace(0, 10));
+    BOOST_CHECK_EQUAL(budget.usedBytes(), 10U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

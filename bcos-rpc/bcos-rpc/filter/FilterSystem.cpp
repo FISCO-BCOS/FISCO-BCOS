@@ -1,7 +1,10 @@
 #include "bcos-rpc/filter/FilterSystem.h"
 #include "bcos-rpc/jsonrpc/Common.h"
 #include "bcos-rpc/web3jsonrpc/utils/util.h"
+#include <bcos-framework/ledger/LedgerTypeDef.h>
 #include <bcos-framework/protocol/ReceiptBlockPosition.h>
+#include <bcos-framework/storage2/Storage.h>
+#include <bcos-framework/transaction-executor/StateKey.h>
 #include <bcos-mempool/MemPoolImpl.h>
 #include <bcos-rlp-protocol/BlockHeaderHash.h>
 #include <algorithm>
@@ -19,12 +22,21 @@ using namespace bcos;
 using namespace bcos::rpc;
 using namespace bcos::rpc::filter;
 
-bool LogFilterHistoryBudget::replace(size_t before, size_t after) noexcept
+bool LogFilterHistoryBudget::replace(size_t before, size_t after, size_t maxTotalBytes) noexcept
 {
+    auto const limit = std::min(maxTotalBytes, m_capacity);
     auto used = m_bytes.load(std::memory_order_relaxed);
     do
     {
-        if (after > c_capacity - (used - before))
+        if (used < before)
+        {
+            FILTER_LOG(WARNING) << LOG_DESC("history budget underflow prevented")
+                                << LOG_KV("usedBytes", used) << LOG_KV("before", before)
+                                << LOG_KV("after", after);
+            return false;
+        }
+        auto const base = used - before;
+        if (base > limit || after > limit - base)
         {
             return false;
         }
@@ -33,17 +45,42 @@ bool LogFilterHistoryBudget::replace(size_t before, size_t after) noexcept
     return true;
 }
 
+void LogFilterHistoryBudget::release(size_t bytes) noexcept
+{
+    if (bytes == 0)
+    {
+        return;
+    }
+    auto used = m_bytes.load(std::memory_order_relaxed);
+    bool underflow = false;
+    size_t next = 0;
+    do
+    {
+        underflow = used < bytes;
+        next = underflow ? size_t{0} : used - bytes;
+    } while (!m_bytes.compare_exchange_weak(used, next, std::memory_order_relaxed));
+    if (underflow)
+    {
+        FILTER_LOG(WARNING) << LOG_DESC("history budget over-release saturated to zero")
+                            << LOG_KV("usedBytes", used) << LOG_KV("releaseBytes", bytes);
+    }
+}
+
 FilterSystem::FilterSystem(boost::asio::io_context& _ioService, GroupManager::Ptr groupManager,
     std::string groupId, FilterRequestFactory::Ptr factory, int filterTimeout,
-    int maxBlockProcessPerReq, int maxBlockRange, bool trackLogReorgs)
+    int maxBlockProcessPerReq, int maxBlockRange, bool trackLogReorgs, size_t maxFilters,
+    size_t logHistoryBudgetBytes, size_t perFilterHistoryBytes)
   : m_filterTimeout(filterTimeout),
     m_maxBlockProcessPerReq(maxBlockProcessPerReq),
     m_maxBlockRange(maxBlockRange),
     m_trackLogReorgs(trackLogReorgs),
+    m_maxFilters(maxFilters),
     m_groupManager(std::move(groupManager)),
     m_group(std::move(groupId)),
     m_matcher(std::make_shared<LogMatcher>()),
     m_factory(std::move(factory)),
+    m_logHistoryBudget(
+        std::make_shared<LogFilterHistoryBudget>(logHistoryBudgetBytes, perFilterHistoryBytes)),
     m_filters(CPU_CORES)
 {
     // Trigger a filter cleanup operation every 3s
@@ -60,23 +97,37 @@ uint64_t FilterSystem::insertFilter(Filter::Ptr filter)
     while (true)
     {
         id = generator();
+        filter->setId(id);
+        filter->updateLastAccessTime();
         FilterMap::WriteAccessor accessor;
         if (m_filters.insert(accessor, {KeyType(filter->group(), id), filter}))
         {
             break;
         }
     }
-    filter->setId(id);
-    filter->updateLastAccessTime();
+    if (m_filters.size() > m_maxFilters)
+    {
+        if (FilterMap::WriteAccessor accessor;
+            m_filters.find(accessor, KeyType(filter->group(), id)))
+        {
+            m_filters.remove(accessor);
+        }
+        FILTER_LOG(WARNING) << LOG_BADGE("insertFilter") << LOG_DESC("too many active filters")
+                            << LOG_KV("activeFilters", m_filters.size())
+                            << LOG_KV("maxFilters", m_maxFilters)
+                            << LOG_KV("historyBudgetBytes", m_logHistoryBudget->usedBytes())
+                            << LOG_KV("historyBudgetCapacity", m_logHistoryBudget->capacity());
+        BOOST_THROW_EXCEPTION(
+            JsonRpcException(InvalidParamsCode(), "too many active filters; retry later"));
+    }
     return id;
 }
 
-void FilterSystem::cleanUpExpiredFilters()
+size_t FilterSystem::removeExpiredFilters()
 {
-    m_cleanUpTimer->restart();
     if (m_filters.empty())
     {
-        return;
+        return 0;
     }
     size_t traversedFiltersNum = 0;
     uint64_t currentTime = utcTime();
@@ -94,9 +145,48 @@ void FilterSystem::cleanUpExpiredFilters()
         }
     }
     m_filters.batchRemove(expiredFilters);
-    FILTER_LOG(INFO) << LOG_DESC("cleanUpExpiredFilters") << LOG_KV("filters", m_filters.size())
-                     << LOG_KV("erasedFilters", expiredFilters.size())
-                     << LOG_KV("traversedFiltersNum", traversedFiltersNum);
+    if (expiredFilters.empty())
+    {
+        FILTER_LOG(DEBUG) << LOG_DESC("cleanUpExpiredFilters")
+                          << LOG_KV("filters", m_filters.size())
+                          << LOG_KV("erasedFilters", expiredFilters.size())
+                          << LOG_KV("traversedFiltersNum", traversedFiltersNum)
+                          << LOG_KV("historyBudgetBytes", m_logHistoryBudget->usedBytes())
+                          << LOG_KV("historyBudgetCapacity", m_logHistoryBudget->capacity());
+    }
+    else
+    {
+        FILTER_LOG(INFO) << LOG_DESC("cleanUpExpiredFilters") << LOG_KV("filters", m_filters.size())
+                         << LOG_KV("erasedFilters", expiredFilters.size())
+                         << LOG_KV("traversedFiltersNum", traversedFiltersNum)
+                         << LOG_KV("historyBudgetBytes", m_logHistoryBudget->usedBytes())
+                         << LOG_KV("historyBudgetCapacity", m_logHistoryBudget->capacity());
+    }
+    return expiredFilters.size();
+}
+
+void FilterSystem::cleanUpExpiredFilters()
+{
+    m_cleanUpTimer->restart();
+    removeExpiredFilters();
+}
+
+void FilterSystem::ensureFilterSlotAvailable(std::string_view caller)
+{
+    if (m_filters.size() >= m_maxFilters)
+    {
+        removeExpiredFilters();
+    }
+    if (m_filters.size() >= m_maxFilters)
+    {
+        FILTER_LOG(WARNING) << LOG_BADGE(caller) << LOG_DESC("too many active filters")
+                            << LOG_KV("activeFilters", m_filters.size())
+                            << LOG_KV("maxFilters", m_maxFilters)
+                            << LOG_KV("historyBudgetBytes", m_logHistoryBudget->usedBytes())
+                            << LOG_KV("historyBudgetCapacity", m_logHistoryBudget->capacity());
+        BOOST_THROW_EXCEPTION(
+            JsonRpcException(InvalidParamsCode(), "too many active filters; retry later"));
+    }
 }
 
 NodeService::Ptr FilterSystem::getNodeService(
@@ -169,14 +259,56 @@ struct LogPollView
     {
         if (op)
         {
-            auto header = (co_await block(number, ledger::HEADER))->blockHeader();
-            co_return protocol::canonicalBlockHash(*header);
+            co_return co_await op->window->blockHash(number);
         }
         if (snapshot)
         {
             co_return co_await ledger::getBlockHash(*snapshot, number, ledger::fromStorage);
         }
         co_return co_await ledger::getBlockHash(*node.ledger(), number);
+    }
+
+    task::Task<std::vector<std::optional<crypto::HashType>>> hashesInRange(
+        protocol::BlockNumber from, protocol::BlockNumber to) const
+    {
+        std::vector<std::optional<crypto::HashType>> hashes;
+        if (to < from)
+        {
+            co_return hashes;
+        }
+        auto const count = static_cast<size_t>(to - from + 1);
+        hashes.reserve(count);
+        if (snapshot)
+        {
+            std::vector<executor_v1::StateKey> keys;
+            keys.reserve(count);
+            for (auto number = from; number <= to; ++number)
+            {
+                keys.emplace_back(ledger::SYS_NUMBER_2_HASH, std::to_string(number));
+            }
+            auto entries = co_await storage2::readSome(*snapshot, std::move(keys));
+            for (auto const& entry : entries)
+            {
+                if (!entry)
+                {
+                    hashes.emplace_back(std::nullopt);
+                    continue;
+                }
+                auto const value = entry->get();
+                if (value.size() != crypto::HashType::SIZE)
+                {
+                    hashes.emplace_back(std::nullopt);
+                    continue;
+                }
+                hashes.emplace_back(crypto::HashType(value, crypto::HashType::FromBinary));
+            }
+            co_return hashes;
+        }
+        for (auto number = from; number <= to; ++number)
+        {
+            hashes.push_back(co_await hashAt(number));
+        }
+        co_return hashes;
     }
 
     task::Task<std::optional<protocol::BlockNumber>> pinnedBlockNumber(
@@ -294,10 +426,21 @@ LogFilterCursor::Blocks::iterator appendRemovalPage(Json::Value& changes,
     }
     return next;
 }
+
+void requireCompleteLogBlock(protocol::Block::Ptr const& block)
+{
+    if (!block || !block->blockHeader() ||
+        block->receiptsSize() !=
+            std::max(block->transactionsMetaDataSize(), block->transactionsSize()))
+    {
+        BOOST_THROW_EXCEPTION(JsonRpcException(InternalError, "incomplete log block read"));
+    }
+}
 }  // namespace
 
 task::Task<std::string> FilterSystem::newBlockFilter(std::string_view groupId)
 {
+    ensureFilterSlotAvailable("newBlockFilter");
     auto nodeService = getNodeService(groupId, "newBlockFilter");
     auto latestBlockNumber = co_await pollingTip(*nodeService);
     auto filter = std::make_shared<Filter>(
@@ -315,6 +458,7 @@ task::Task<std::string> FilterSystem::newPendingTxFilter(std::string_view groupI
 
 task::Task<std::string> FilterSystem::newPendingTxFilter(std::string_view groupId, bool web3)
 {
+    ensureFilterSlotAvailable("newPendingTxFilter");
     auto nodeService = getNodeService(groupId, "newPendingTxFilter");
     if (web3 && nodeService->executorVersion() >= ledger::ETHEREUM_EXECUTOR_VERSION)
     {
@@ -343,7 +487,17 @@ task::Task<std::string> FilterSystem::newFilter(std::string_view groupId, Filter
         BOOST_THROW_EXCEPTION(
             JsonRpcException(params->InvalidParamsCode(), "invalid block range params"));
     }
+    ensureFilterSlotAvailable("newFilter");
     auto nodeService = getNodeService(groupId, "newFilter");
+    if (!params->blockHash().empty())
+    {
+        auto filter = std::make_shared<Filter>(LogsSubscription, 0, params, false, 0, groupId);
+        filter->logCursor().budget = m_logHistoryBudget;
+        auto id = insertFilter(filter);
+        FILTER_LOG(TRACE) << LOG_BADGE("newFilter") << LOG_KV("id", id)
+                          << LOG_KV("blockHash", params->blockHash());
+        co_return toQuantity(id);
+    }
     auto view = co_await captureLogPollView(*nodeService, m_trackLogReorgs);
     auto filter =
         std::make_shared<Filter>(LogsSubscription, 0, params, false, view.head + 1, groupId);
@@ -356,22 +510,37 @@ task::Task<std::string> FilterSystem::newFilter(std::string_view groupId, Filter
         // replacement starts at the first changed height without retracting unseen logs.
         auto const count = static_cast<size_t>(view.head - view.stableThrough);
         auto const bytes = count * LogFilterCursor::Block{}.historyBytes();
-        if (!cursor.budget->replace(0, bytes))
+        if (!cursor.budget->reserveForNewFilter(bytes))
         {
+            FILTER_LOG(WARNING) << LOG_BADGE("newFilter")
+                                << LOG_DESC("log filter history capacity exhausted")
+                                << LOG_KV("requestedBytes", bytes)
+                                << LOG_KV("usedBytes", cursor.budget->usedBytes())
+                                << LOG_KV("capacity", cursor.budget->capacity())
+                                << LOG_KV("perFilterCapacity", cursor.budget->perFilterCapacity())
+                                << LOG_KV(
+                                       "admissionLimit", cursor.budget->newFilterAdmissionLimit())
+                                << LOG_KV("windowBlocks", count);
             BOOST_THROW_EXCEPTION(JsonRpcException(
                 InvalidParamsCode(), "log filter history capacity exhausted; retry later"));
         }
         cursor.historyBytes = bytes;
-        for (auto number = view.stableThrough + 1; number <= view.head; ++number)
+        auto hashes = co_await view.hashesInRange(view.stableThrough + 1, view.head);
+        if (hashes.size() != count)
         {
-            auto hash = co_await view.hashAt(number);
-            if (!hash)
+            BOOST_THROW_EXCEPTION(
+                JsonRpcException(InvalidParamsCode(), "filter installation block not found"));
+        }
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (!hashes[i])
             {
                 BOOST_THROW_EXCEPTION(
                     JsonRpcException(InvalidParamsCode(), "filter installation block not found"));
             }
+            auto const number = view.stableThrough + 1 + static_cast<protocol::BlockNumber>(i);
             cursor.observed.emplace_hint(
-                cursor.observed.end(), number, LogFilterCursor::Block{*hash, {}});
+                cursor.observed.end(), number, LogFilterCursor::Block{*hashes[i], {}});
         }
     }
     auto id = insertFilter(filter);
@@ -523,7 +692,11 @@ task::Task<Json::Value> FilterSystem::getLogChangeImpl(std::string_view groupId,
         uninstallFilterImpl(groupId, filter->id());
         FILTER_LOG(WARNING) << LOG_BADGE("getLogChangeImpl")
                             << LOG_DESC("log filter expired at history capacity")
-                            << LOG_KV("id", filter->id());
+                            << LOG_KV("id", filter->id())
+                            << LOG_KV("historyBudgetBytes", m_logHistoryBudget->usedBytes())
+                            << LOG_KV("historyBudgetCapacity", m_logHistoryBudget->capacity())
+                            << LOG_KV("perFilterHistoryCapacity",
+                                   m_logHistoryBudget->perFilterCapacity());
         BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParamsCode(),
             "log filter history exhausted; reinstall the filter and backfill with eth_getLogs"));
     }
@@ -533,6 +706,10 @@ task::Task<Json::Value> FilterSystem::collectLogChanges(
     NodeService& node, FilterRequest::ConstPtr params, LogFilterCursor& cursor)
 {
     Json::Value changes(Json::arrayValue);
+    if (!params->blockHash().empty())
+    {
+        co_return changes;
+    }
     // Only one poll may read and update a cursor at a time. A coroutine can resume on a
     // different thread, so use a guard that does not depend on thread ownership.
     if (cursor.polling.exchange(true, std::memory_order_acquire))
@@ -581,6 +758,7 @@ task::Task<Json::Value> FilterSystem::collectLogChanges(
     for (auto limit = next + count; next < limit; ++next)
     {
         auto block = co_await view.block(next, flags);
+        requireCompleteLogBlock(block);
         auto const hash = protocol::canonicalBlockHash(*block->blockHeader());
         protocol::stampReceiptBlockPositions(*block);
         Json::Value logs(Json::arrayValue);
@@ -599,7 +777,9 @@ task::Task<Json::Value> FilterSystem::collectLogChanges(
             changes.append(std::move(log));
         }
     }
-    if (retained != cursor.historyBytes && !cursor.budget->replace(cursor.historyBytes, retained))
+    if (retained != cursor.historyBytes &&
+        (retained > cursor.budget->perFilterCapacity() ||
+            !cursor.budget->replace(cursor.historyBytes, retained)))
     {
         cursor.expired = true;
         throw LogFilterHistoryFull{};
@@ -698,11 +878,7 @@ task::Task<Json::Value> FilterSystem::getLogsImpl(std::string_view groupId,
             // Do not answer with whatever currently sits at the height the hash used to map to.
             BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParamsCode(), "unknown block"));
         }
-        if (usePinnedRead && block->receiptsSize() != std::max(block->transactionsMetaDataSize(),
-                                                          block->transactionsSize()))
-        {
-            BOOST_THROW_EXCEPTION(JsonRpcException(InternalError, "incomplete log block read"));
-        }
+        requireCompleteLogBlock(block);
         Json::Value jArray(Json::arrayValue);
         // Derive the block position before matching: the matcher reads logIndex off the receipts,
         // and a stored value is not authoritative (historical rows may predate the field).
@@ -791,6 +967,7 @@ task::Task<Json::Value> FilterSystem::getLogsInternal(
     {
         auto block = co_await (view ? blockInView(*view, number, flags) :
                                       ledger::getBlockData(*nodeService.ledger(), number, flags));
+        requireCompleteLogBlock(block);
         // Derive the block position before matching: the matcher reads logIndex off the receipts,
         // and a stored value is not authoritative (historical rows may predate the field).
         protocol::stampReceiptBlockPositions(*block);

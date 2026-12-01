@@ -694,4 +694,49 @@ BOOST_AUTO_TEST_CASE(reader_falls_back_to_finalized_when_tracked_head_is_pruned)
     BOOST_CHECK_EQUAL(t.blockByNumber("safe", false)["hash"].asString(), s.h2b.hexPrefixed());
 }
 
+BOOST_AUTO_TEST_CASE(read_view_block_hash_and_default_log_filter)
+{
+    ReadPlaneFixture t;
+    auto c = setupB1B2a(t.f);
+    auto s = deriveB2b(t.f, c);
+
+    auto headView = bcos::task::syncWait(t.reader->captureHeadView());
+    BOOST_CHECK(!bcos::task::syncWait(headView.window->blockHash(-1)).has_value());
+    BOOST_CHECK(!bcos::task::syncWait(headView.window->blockHash(headView.head + 1)).has_value());
+    BOOST_CHECK_EQUAL(
+        bcos::task::syncWait(headView.window->blockHash(1)).value_or(bcos::h256{}).hex(),
+        c.h1.hex());
+    BOOST_CHECK_EQUAL(
+        bcos::task::syncWait(headView.window->blockHash(2)).value_or(bcos::h256{}).hex(),
+        s.h2b.hex());
+
+    auto sideView = bcos::task::syncWait(t.reader->captureWindowView(c.h2a));
+    BOOST_REQUIRE(sideView.has_value());
+    BOOST_CHECK_EQUAL(
+        bcos::task::syncWait(sideView->window->blockHash(1)).value_or(bcos::h256{}).hex(),
+        c.h1.hex());
+    BOOST_CHECK_EQUAL(
+        bcos::task::syncWait(sideView->window->blockHash(2)).value_or(bcos::h256{}).hex(),
+        c.h2a.hex());
+
+    auto const created =
+        t.call(&bcos::rpc::EthEndpoint::newFilter, t.params({Json::Value(Json::objectValue)}));
+    BOOST_REQUIRE(!created.isMember("error"));
+    auto const filterId = created["result"].asString();
+    BOOST_REQUIRE(!filterId.empty());
+
+    auto const initialChanges =
+        t.call(&bcos::rpc::EthEndpoint::getFilterChanges, t.params({filterId}));
+    BOOST_REQUIRE(!initialChanges.isMember("error"));
+    BOOST_CHECK(initialChanges["result"].isArray());
+    BOOST_CHECK(initialChanges["result"].empty());
+
+    BOOST_REQUIRE(
+        t.f.fcu(t.f.fc(c.h2a, c.h1, c.h1)).payloadStatus.status == PayloadValidationStatus::Valid);
+    auto const reorgChanges =
+        t.call(&bcos::rpc::EthEndpoint::getFilterChanges, t.params({filterId}));
+    BOOST_REQUIRE(!reorgChanges.isMember("error"));
+    BOOST_CHECK(reorgChanges["result"].isArray());
+}
+
 BOOST_AUTO_TEST_SUITE_END()
