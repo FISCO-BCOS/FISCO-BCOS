@@ -29,5 +29,6 @@ namespace bcos::rpc
 {
 void combineReceiptResponse(Json::Value& result, protocol::TransactionReceipt& receipt,
     const bcos::protocol::Transaction& tx, const crypto::HashType& blockHash,
+    bool recoverEthCreateAddress = false,
     std::optional<u256> const& ethBlockBaseFee = std::nullopt);
 }  // namespace bcos::rpc
