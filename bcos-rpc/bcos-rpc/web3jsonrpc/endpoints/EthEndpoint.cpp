@@ -2429,8 +2429,13 @@ task::Task<void> EthEndpoint::getLogs(const Json::Value& request, Json::Value& r
     const Json::Value& jParams = request[0U];
     auto params = m_filterSystem->requestFactory()->create();
     std::optional<HeadReadView> view;
-    if (auto const& reader = m_nodeService->opCanonicalReader();
-        reader && !FilterRequest::blockHashSelector(jParams))
+    if (FilterRequest::blockHashSelector(jParams))
+    {
+        // A hash query resolves the block in FilterSystem. The parser rejects range tags
+        // alongside a hash, so it does not need another head view.
+        params->fromJson(jParams, 0, 0, 0, std::nullopt, std::nullopt, false);
+    }
+    else if (auto const& reader = m_nodeService->opCanonicalReader())
     {
         view = co_await reader->captureHeadView();
         params->fromJson(jParams, view->head, 0, 0, view->safe, view->finalized, false);

@@ -178,6 +178,20 @@ struct LogPollView
         }
         co_return co_await ledger::getBlockHash(*node.ledger(), number);
     }
+
+    task::Task<std::optional<protocol::BlockNumber>> pinnedBlockNumber(
+        crypto::HashType const& hash) const
+    {
+        if (op)
+        {
+            co_return co_await op->window->blockNumber(hash);
+        }
+        if (snapshot)
+        {
+            co_return co_await ledger::getBlockNumber(*snapshot, hash, ledger::fromStorage);
+        }
+        co_return std::nullopt;
+    }
 };
 
 task::Task<LogPollView> captureLogPollView(NodeService& node, bool trackLogReorgs)
@@ -326,7 +340,8 @@ task::Task<std::string> FilterSystem::newFilter(std::string_view groupId, Filter
         FILTER_LOG(WARNING) << LOG_BADGE("newFilter") << LOG_DESC("invalid block range params")
                             << LOG_KV("fromBlock", params->fromBlock())
                             << LOG_KV("toBlock", params->toBlock());
-        BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParamsCode(), "invalid block range params"));
+        BOOST_THROW_EXCEPTION(
+            JsonRpcException(params->InvalidParamsCode(), "invalid block range params"));
     }
     auto nodeService = getNodeService(groupId, "newFilter");
     auto view = co_await captureLogPollView(*nodeService, m_trackLogReorgs);
@@ -627,24 +642,31 @@ task::Task<Json::Value> FilterSystem::getLogsImpl(std::string_view groupId,
         auto matcher = m_matcher;
         auto const requestedHash =
             bcos::crypto::HashType(params->blockHash(), bcos::crypto::HashType::FromHex);
-        // EIP-234: a successful result must belong to the requested hash. The ledger resolves a
-        // hash to a height and reads the block at that height in two independent reads with no
-        // request-wide snapshot, so a legitimate reorg between them can make the second read
-        // return a different block (or none) for the same height. Answering it would report
-        // another block's logs under the hash the caller asked for. Re-resolve once with a fresh
-        // mapping and fail closed if the header still does not match: this closes the interleaving
-        // that returns another block's logs. It checks the header only; assembling the header,
-        // transaction list and receipts from one read snapshot is the complete fix and is tracked
-        // separately, because it needs a ledger/storage API this layer does not have.
+        // EIP-234 pins the identity, not just the height. Read the hash index, header, ordered
+        // transactions and receipts through the same retained Op branch or committed view.
+        // The legacy non-reorg path keeps the existing retry and hash check.
+        auto const& opReader = nodeService->opCanonicalReader();
+        auto const usePinnedRead =
+            m_trackLogReorgs && (opReader || nodeService->ethLogReorgDepth() > 0);
+        auto const attempts = usePinnedRead ? 1 : 2;
         protocol::Block::Ptr block;
-        for (int attempt = 0; attempt < 2; ++attempt)
+        for (int attempt = 0; attempt < attempts; ++attempt)
         {
             constexpr auto flags = ledger::HEADER | ledger::RECEIPTS | ledger::TRANSACTIONS_HASH;
-            if (auto const& reader = nodeService->opCanonicalReader())
+            if (opReader)
             {
-                block = co_await reader->unfinalizedBlock(requestedHash, flags);
+                block = co_await opReader->unfinalizedBlock(requestedHash, flags);
             }
-            if (!block)
+            if (!block && usePinnedRead)
+            {
+                auto pinned = co_await captureLogPollView(*nodeService, m_trackLogReorgs);
+                if (auto number = co_await pinned.pinnedBlockNumber(requestedHash);
+                    number && *number >= 0 && *number <= pinned.head)
+                {
+                    block = co_await pinned.block(*number, flags);
+                }
+            }
+            else if (!block)
             {
                 auto const ledger = nodeService->ledger();
                 protocol::BlockNumber blockNumber;
@@ -658,19 +680,28 @@ task::Task<Json::Value> FilterSystem::getLogsImpl(std::string_view groupId,
                 }
                 block = co_await ledger::getBlockData(*ledger, blockNumber, flags);
             }
-            if (block && protocol::canonicalBlockHash(*block->blockHeader()) == requestedHash)
+            if (block && block->blockHeader() &&
+                protocol::canonicalBlockHash(*block->blockHeader()) == requestedHash)
             {
                 break;
             }
-            FILTER_LOG(WARNING) << LOG_BADGE("getLogsImpl") << LOG_DESC("block hash changed")
-                                << LOG_KV("requestedHash", requestedHash.hex())
-                                << LOG_KV("attempt", attempt);
+            if (block)
+            {
+                FILTER_LOG(WARNING)
+                    << LOG_BADGE("getLogsImpl") << LOG_DESC("block hash changed")
+                    << LOG_KV("requestedHash", requestedHash.hex()) << LOG_KV("attempt", attempt);
+            }
             block = nullptr;
         }
         if (block == nullptr)
         {
             // Do not answer with whatever currently sits at the height the hash used to map to.
             BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParamsCode(), "unknown block"));
+        }
+        if (usePinnedRead && block->receiptsSize() != std::max(block->transactionsMetaDataSize(),
+                                                          block->transactionsSize()))
+        {
+            BOOST_THROW_EXCEPTION(JsonRpcException(InternalError, "incomplete log block read"));
         }
         Json::Value jArray(Json::arrayValue);
         // Derive the block position before matching: the matcher reads logIndex off the receipts,
@@ -699,7 +730,7 @@ task::Task<Json::Value> FilterSystem::getLogsImpl(std::string_view groupId,
                                 << LOG_DESC("invalid block range params")
                                 << LOG_KV("fromBlock", fromBlock) << LOG_KV("toBlock", toBlock);
             BOOST_THROW_EXCEPTION(
-                JsonRpcException(InvalidParamsCode(), "invalid block range params"));
+                JsonRpcException(params->InvalidParamsCode(), "invalid block range params"));
         }
         fromBlock = params->fromIsLatest() ? latestBlockNumber : fromBlock;
         toBlock = params->toIsLatest() ? latestBlockNumber : std::min(toBlock, latestBlockNumber);
