@@ -63,7 +63,9 @@ struct Capability
 // RLP: [version, name, [[name, version], ...], listenPort, id]
 struct HelloMessage
 {
-    uint64_t version{5};
+    static constexpr uint64_t c_protocolVersion = 5;
+
+    uint64_t version{c_protocolVersion};
     std::string clientId;
     std::vector<Capability> capabilities;
     uint64_t listenPort{0};

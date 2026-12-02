@@ -71,7 +71,6 @@ EstablishedSession exchangeHandshake(
 
     // --- Hello exchange ---
     HelloMessage hello;
-    hello.version = 5;
     hello.clientId = _config.clientId;
     for (auto const& cap : eth::ethCapabilities())
     {
