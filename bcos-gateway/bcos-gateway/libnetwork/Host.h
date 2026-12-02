@@ -10,6 +10,7 @@
 #include "bcos-gateway/libnetwork/Message.h"
 #include "bcos-gateway/libnetwork/PeerBlackWhitelist.h"
 #include "bcos-gateway/libnetwork/SessionCallback.h"
+#include "bcos-task/Channel.h"
 #include "bcos-task/Task.h"
 #include "bcos-utilities/Common.h"
 #include <openssl/x509.h>
@@ -98,6 +99,14 @@ public:
     virtual void setConnectionHandler(
         std::function<void(NetworkException, P2PInfo const&, std::shared_ptr<SessionFace>)>
             connectionHandler);
+
+    struct AcceptedConnection
+    {
+        P2PInfo p2pInfo;
+        std::shared_ptr<SessionFace> session;
+    };
+    virtual task::Task<AcceptedConnection> acceptSession();
+    constexpr static std::size_t MAX_ACCEPT_QUEUE_SIZE = 1024;
 
     virtual std::function<bool(X509* x509, std::string& pubHex)> sslContextPubHandler();
 
@@ -324,6 +333,7 @@ protected:
     /// representing to the network state
     std::shared_ptr<ASIOInterface> m_asioInterface;
     std::shared_ptr<SessionFactory> m_sessionFactory;
+    task::Channel<AcceptedConnection> m_acceptChannel;
     int m_connectTimeThre = 50000;
 
     std::set<NodeIPEndpoint> m_pendingConns;

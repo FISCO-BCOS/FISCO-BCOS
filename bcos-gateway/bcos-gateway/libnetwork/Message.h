@@ -87,6 +87,7 @@ public:
     const std::vector<bytes>& dstNodeIDs() const;
     void setDstNodeIDs(std::vector<bytes> _dstNodeIDs);
     std::vector<bytes>& mutableDstNodeIDs();
+    std::size_t ownedStorageBytes() const;
 
 protected:
     std::string m_groupID;
@@ -167,6 +168,7 @@ public:
 
     bytesConstRef payload() const;
     void setPayload(bytes _payload);
+    std::size_t ownedStorageBytes() const;
 
     void setRespPacket();
     // Deprecated: the send path encodes the header with encodeHeader and passes the payload as

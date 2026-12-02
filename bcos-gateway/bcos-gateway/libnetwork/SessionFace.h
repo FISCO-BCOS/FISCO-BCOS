@@ -21,6 +21,7 @@
 #include <bcos-utilities/AnyView.h>
 #include <boost/asio.hpp>
 #include <optional>
+#include <stdexcept>
 
 
 namespace bcos::gateway
@@ -41,6 +42,11 @@ public:
 
     virtual void start() = 0;
     virtual void disconnect(DisconnectReason) = 0;
+    virtual void cancelReceive(NetworkException /*_error*/) {}
+    virtual task::Task<Message> recvMessage()
+    {
+        throw std::logic_error("recvMessage is not implemented");
+    }
 
     virtual task::Task<std::optional<Message>> fastSendMessage(
         const Message& header, ::ranges::any_view<bytesConstRef> payloads, Options options) = 0;
