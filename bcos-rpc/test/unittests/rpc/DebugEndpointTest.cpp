@@ -28,11 +28,11 @@
 #include <bcos-framework/transaction-executor/StateKey.h>
 #include <bcos-ledger/mpt/MPTNodeReadStorage.h>
 #include <bcos-rlp-protocol/EthBlockHeader.h>
-#include <bcos-storage/KeyPrefixes.h>
 #include <bcos-rpc/jsonrpc/Common.h>
 #include <bcos-rpc/web3jsonrpc/Web3JsonRpcImpl.h>
 #include <bcos-rpc/web3jsonrpc/endpoints/EndpointsMapping.h>
 #include <bcos-rpc/web3jsonrpc/utils/util.h>
+#include <bcos-storage/KeyPrefixes.h>
 #include <bcos-tars-protocol/protocol/BlockHeaderImpl.h>
 #include <bcos-tars-protocol/tars/Block.h>
 #include <bcos-task/Wait.h>
@@ -367,8 +367,8 @@ BOOST_AUTO_TEST_CASE(DbGetStateNodeHappyPath)
 
 BOOST_AUTO_TEST_CASE(DbGetRefcountedNodeReturnsHashPreimage)
 {
-    using StateRows = bcos::storage2::memory_storage::MemoryStorage<
-        bcos::executor_v1::StateKey, bcos::executor_v1::StateValue>;
+    using StateRows = bcos::storage2::memory_storage::MemoryStorage<bcos::executor_v1::StateKey,
+        bcos::executor_v1::StateValue>;
     auto rows = std::make_shared<StateRows>();
     bcos::bytes const nodeRlp{0xC5, 0x84, 0xDE, 0xAD, 0xBE, 0xEF};
     auto const nodeHash = bcos::crypto::keccak256Hash(bcos::ref(nodeRlp));
