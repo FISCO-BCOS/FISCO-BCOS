@@ -362,9 +362,9 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
     // evaluated at the chain head's timestamp — LedgerConfigState is republished with every
     // committed block (MultiVersionScheduler's commitBlock wrapper, the engine services' commit
     // lanes, and the devp2p sync loop in EthereumSyncInitializer) and carries the head header's
-    // millisecond timestamp. OP (executor_version>=3) keeps ChainKind::L2 (no fee market, blobs
-    // refused) while applying the same capacity/lifetime/per-sender bounds; older versions keep
-    // the unbounded L2 pool defaults.
+    // millisecond timestamp. The OP lane (executor_version >= 3) runs the same fee market
+    // without blob transactions and sizes the pool from the same keys; the FISCO lanes keep
+    // the default pool (no fee market, blobs refused, first come first served).
     bcos::txpool::MemPoolConfig memPoolConfig;
     if (m_executorVersion == bcos::ledger::ETHEREUM_EXECUTOR_VERSION)
     {
@@ -387,10 +387,10 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
             };
         }
     }
-    else if (m_executorVersion >= bcos::ledger::OPSTACK_EXECUTOR_VERSION)
+    else if (bcos::ledger::isOpLaneVersion(m_executorVersion))
     {
-        // OP keeps pooled txs through L1 finality for rewind; bound the pool so finality stalls
-        // cannot grow it without limit while keeping ChainKind::L2 (no blobs / no L1 replacement).
+        // OP keeps pooled txs through finality for rewinds. Bound their retention.
+        memPoolConfig.chainKind = bcos::txpool::ChainKind::Op;
         memPoolConfig.capacity = m_nodeConfig->ethereumMempoolCapacity();
         memPoolConfig.txLifetimeMs = m_nodeConfig->ethereumMempoolTxLifetimeMinutes() * 60 * 1000;
         memPoolConfig.maxTxsPerSender = m_nodeConfig->ethereumMempoolMaxTxsPerSender();
