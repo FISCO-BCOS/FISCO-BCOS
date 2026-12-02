@@ -24,6 +24,7 @@
 #include <bcos-framework/storage2/MemoryStorage.h>
 #include <bcos-framework/txpool/TxPoolTypeDef.h>
 #include <concepts>
+#include <functional>
 #include <ranges>
 
 namespace bcos::txvalidator
@@ -91,19 +92,16 @@ class Web3NonceChecker
 {
 public:
     using Ptr = std::shared_ptr<Web3NonceChecker>;
-    enum class CommittedNonceSource
-    {
-        Cache,
-        Ledger
-    };
+    using CommittedNonceReader =
+        std::function<task::Task<std::optional<u256>>(std::string_view sender)>;
 
-    explicit Web3NonceChecker(bcos::ledger::LedgerInterface::Ptr ledger,
-        CommittedNonceSource committedNonceSource = CommittedNonceSource::Cache)
+    explicit Web3NonceChecker(
+        bcos::ledger::LedgerInterface::Ptr ledger, CommittedNonceReader committedNonceReader = {})
       : m_ledgerStateNonces(DefaultBucketSize),
         m_memoryNonces(DefaultBucketSize),
         m_maxNonces(DefaultBucketSize),
         m_ledger(std::move(ledger)),
-        m_committedNonceSource(committedNonceSource)
+        m_committedNonceReader(std::move(committedNonceReader))
     {}
     virtual ~Web3NonceChecker() = default;
     Web3NonceChecker(const Web3NonceChecker&) = delete;
@@ -219,7 +217,8 @@ public:
     virtual task::Task<std::optional<u256>> getPendingNonce(std::string_view sender);
 
     /// The account's nonce as of the last committed block. The PBFT pool maintains a monotonic
-    /// cache as blocks commit. A ledger reader follows the current nonce even after a rollback.
+    /// cache as blocks commit; Engine/mempool lanes inject a CommittedNonceReader that follows
+    /// the current committed state across both advances and rollbacks.
     ///
     /// @param sender RAW 20 bytes, as Transaction::sender() returns them -- not hex. Used
     /// verbatim as the m_ledgerStateNonces key and hex-encoded once for the ledger read, which
@@ -293,6 +292,6 @@ private:
         storage2::memory_storage::LRU | storage2::memory_storage::CONCURRENT>
         m_maxNonces;
     bcos::ledger::LedgerInterface::Ptr m_ledger;
-    CommittedNonceSource m_committedNonceSource;
+    CommittedNonceReader m_committedNonceReader;
 };
 }  // namespace bcos::txvalidator

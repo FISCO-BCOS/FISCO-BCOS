@@ -27,6 +27,7 @@
 #include "Initializer.h"
 #include "AuthInitializer.h"
 #include "BfsInitializer.h"
+#include "CommittedNonceReader.h"
 #include "EngineServiceInitializer.h"
 #include "EthereumBlockHashLookup.h"
 #include "EthereumSyncInitializer.h"
@@ -1102,16 +1103,18 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
     // (sender, nonce) with MemPoolImpl::tryAdd.
     //
     // These modes carry only Web3 transactions, so they omit the BCOS replay-protection
-    // checker. Ethereum EL reads the committed nonce on every admission because it can
-    // change in either direction and the mempool has no txpool commit-time nonce hook.
+    // checker. Non-OP mempool lanes (Eth EL and v1 DebugSelfProduce) have no txpool
+    // commit-time updateNonceCache hook, so they read the committed NONCE from GlobalStateStorage's
+    // LRU-backed committed view (following both advances and rollbacks).
     // OP admission reads the nonce from its selected canonical head view.
     if (blockDriver == bcos::tool::BlockDriver::DebugSelfProduce || m_nodeConfig->servesEngineApi())
     {
-        using NonceChecker = bcos::txvalidator::Web3NonceChecker;
-        auto const nonceSource = m_executorVersion == bcos::ledger::ETHEREUM_EXECUTOR_VERSION ?
-                                     NonceChecker::CommittedNonceSource::Ledger :
-                                     NonceChecker::CommittedNonceSource::Cache;
-        auto web3NonceChecker = std::make_shared<NonceChecker>(m_ledger, nonceSource);
+        auto nonceReader =
+            m_executorVersion < bcos::ledger::OPSTACK_EXECUTOR_VERSION ?
+                makeCommittedNonceReader(m_globalStateStorageInitializer, m_executorVersion) :
+                bcos::txvalidator::Web3NonceChecker::CommittedNonceReader{};
+        auto web3NonceChecker =
+            std::make_shared<bcos::txvalidator::Web3NonceChecker>(m_ledger, std::move(nonceReader));
         // executor_version==2 (the pure-Ethereum executor): admission must match the pool —
         // blob transactions are let through instead of refused. A v2 genesis additionally
         // bounds them by the same schedule the mempool enforces; executor_version 2 under

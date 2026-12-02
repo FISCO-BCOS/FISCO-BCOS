@@ -5,6 +5,7 @@
 #include "bcos-framework/ledger/EVMAccount.h"
 #include "bcos-framework/storage/LegacyStorageMethods.h"
 #include "bcos-framework/storage/Serialize.h"
+#include "bcos-framework/testutils/ScopedNodeAddressTableMode.h"
 #include "bcos-framework/testutils/faker/FakeBlock.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-framework/txpool/Constant.h"
@@ -42,8 +43,18 @@ public:
         auto configState = std::make_shared<bcos::ledger::LedgerConfigState>();
         configState->set(std::move(config));
 
-        auto nonceChecker = std::make_shared<Web3NonceChecker>(
-            ledger, Web3NonceChecker::CommittedNonceSource::Ledger);
+        auto nonceChecker = std::make_shared<Web3NonceChecker>(ledger,
+            [storage = m_storage](std::string_view sender) -> task::Task<std::optional<u256>> {
+                auto const table = bcos::ledger::account::ethLaneAccountTableName(
+                    Address{sender, Address::FromBinary, Address::AcquireEqual});
+                auto const entry = co_await storage2::readOne(*storage,
+                    executor_v1::StateKeyView{table, bcos::ledger::ACCOUNT_TABLE_FIELDS::NONCE});
+                if (!entry)
+                {
+                    co_return std::nullopt;
+                }
+                co_return u256(entry->get());
+            });
         m_validator = std::make_unique<TxValidator>(
             std::move(cryptoSuite), std::move(ledger), std::move(configState), nullptr,
             std::move(nonceChecker), [](Transaction const&) { return false; }, "group0", "chain0",
@@ -56,6 +67,13 @@ public:
     {
         writeRow(m_accountTable, bcos::ledger::ACCOUNT_TABLE_FIELDS::NONCE,
             storage::Entry{std::to_string(nonce)});
+    }
+
+    void clearCommittedNonce()
+    {
+        storage::Entry deleted;
+        deleted.setStatus(storage::Entry::DELETED);
+        writeRow(m_accountTable, bcos::ledger::ACCOUNT_TABLE_FIELDS::NONCE, std::move(deleted));
     }
 
     TransactionStatus admit(uint64_t nonce)
@@ -72,6 +90,7 @@ private:
             executor_v1::StateKey{std::string(table), std::string(key)}, std::move(entry)));
     }
 
+    ScopedNodeAddressTableMode m_modeGuard{bcos::ledger::account::AddressTableMode::Hex};
     std::string m_accountTable =
         bcos::ledger::account::ethLaneAccountTableName(Address{AdmitHarness::senderHex()});
     std::shared_ptr<storage::StateStorage> m_storage =
@@ -106,6 +125,10 @@ BOOST_AUTO_TEST_CASE(admissionUsesRevertedNonceAfterRollback)
     setCommittedNonce(7);
     BOOST_CHECK(admit(7) == TransactionStatus::None);
     BOOST_CHECK(admit(6) == TransactionStatus::NonceCheckFail);
+
+    clearCommittedNonce();
+    BOOST_CHECK(admit(0) == TransactionStatus::None);
+    BOOST_CHECK(admit(DEFAULT_WEB3_NONCE_CHECK_LIMIT + 1) == TransactionStatus::None);
 }
 
 BOOST_AUTO_TEST_CASE(admissionLeavesNonceWindowUndecidedWithoutCommittedNonce)

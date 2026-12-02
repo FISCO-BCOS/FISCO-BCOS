@@ -35,6 +35,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -517,6 +518,13 @@ public:
     // after both are loaded — deliberately NOT part of the config.ini loaders, because tools
     // load config.ini before config.genesis.
     void validateELModeInvariants() const;
+
+    // Reject storage_security.enable=true on executor_version >= 1 (RocksDBStorage2 commits
+    // unencrypted rows while the legacy Ledger reads the same RocksDB through RocksDBStorage and
+    // attempts decryption). Shared by validateELModeInvariants() (config.genesis) and
+    // LedgerInitializer::build() (on-chain executor_version for upgraded v0 chains).
+    void validateStorageSecurityForExecutorVersion(
+        int executorVersion, std::string_view source = "executor.version") const;
 
 private:
     bcos::consensus::ConsensusNodeList parseConsensusNodeList(

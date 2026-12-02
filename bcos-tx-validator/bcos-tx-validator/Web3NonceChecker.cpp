@@ -19,7 +19,6 @@
  */
 
 #include "Web3NonceChecker.h"
-#include "bcos-framework/ledger/LedgerTypeDef.h"
 #include "bcos-framework/txpool/TxPoolTypeDef.h"
 #include "bcos-task/Wait.h"
 #include <bcos-framework/storage2/Storage.h>
@@ -120,16 +119,9 @@ task::Task<bool> Web3NonceChecker::insertMemoryNonce(std::string sender, std::st
 
 task::Task<std::optional<u256>> Web3NonceChecker::committedNonce(std::string_view sender)
 {
-    if (m_committedNonceSource == CommittedNonceSource::Ledger)
+    if (m_committedNonceReader)
     {
-        auto const senderHex = toHex(sender);
-        auto const nonce =
-            co_await m_ledger->getStorageAt(senderHex, ledger::ACCOUNT_TABLE_FIELDS::NONCE, 0);
-        if (!nonce)
-        {
-            co_return std::nullopt;
-        }
-        co_return u256(nonce->get());
+        co_return co_await m_committedNonceReader(sender);
     }
 
     auto const senderView = std::string(sender);

@@ -157,27 +157,26 @@ BOOST_AUTO_TEST_CASE(v2V3WithOnlyEngineRpcServeItsListener)
     }
 }
 
-BOOST_AUTO_TEST_CASE(storageSecurityIsRejectedOnEthAndOpLanes)
+BOOST_AUTO_TEST_CASE(storageSecurityIsRejectedForExecutorVersionAtLeastOne)
 {
-    constexpr auto reason = "storage_security.enable=true is unsupported on the Eth and Op lanes";
+    constexpr auto reason = "storage_security.enable=true is unsupported for executor.version >= 1";
+    refuses(1, c_storageSecurity, reason);
+    refuses(1, std::string(c_storageSecurity) + c_selfProduce, reason);
     refuses(2, c_storageSecurity, reason);
     refuses(2, std::string(c_storageSecurity) + c_selfProduce, reason);
     refuses(3, c_storageSecurity, reason);
     refuses(3, std::string(c_storageSecurity) + c_followDevp2p, reason);
 
-    for (auto version : {2, 3})
+    for (auto version : {1, 2, 3})
     {
         auto cfg = starts(version, "[storage_security]\nenable=false\n");
         BOOST_CHECK(!cfg->storageSecurityEnable());
     }
 }
 
-BOOST_AUTO_TEST_CASE(storageSecurityIsAcceptedOnFiscoLane)
+BOOST_AUTO_TEST_CASE(storageSecurityIsAcceptedOnExecutorVersionZero)
 {
-    for (auto version : {0, 1})
-    {
-        BOOST_CHECK(starts(version, c_storageSecurity)->storageSecurityEnable());
-    }
+    BOOST_CHECK(starts(0, c_storageSecurity)->storageSecurityEnable());
 }
 
 // v2 with no mode declaration in either file is the L1 EL: the Engine driver, the Engine

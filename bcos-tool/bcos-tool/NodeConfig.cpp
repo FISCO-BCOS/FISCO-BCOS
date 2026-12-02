@@ -884,6 +884,18 @@ void NodeConfig::validateL2Invariants()
     }
 }
 
+void NodeConfig::validateStorageSecurityForExecutorVersion(
+    int executorVersion, std::string_view source) const
+{
+    if (executorVersion >= 1 && m_storageSecurityEnable)
+    {
+        BOOST_THROW_EXCEPTION(
+            InvalidConfig() << errinfo_comment("storage_security.enable=true is unsupported for " +
+                                               std::string(source) +
+                                               " >= 1: block commits write unencrypted rows"));
+    }
+}
+
 // Cross-file invariants: config.ini settings whose legality depends on the lane
 // (config.genesis executor.version) or on genesis sections. This hook reads BOTH files'
 // members, so it must run after both are loaded: the node initializers call it explicitly.
@@ -894,14 +906,7 @@ void NodeConfig::validateELModeInvariants() const
 {
     auto const driver = blockDriver();
     auto const lane = laneForExecutorVersion(m_genesisConfig.m_executorVersion);
-    if (lane != ChainLane::Fisco && m_storageSecurityEnable)
-    {
-        // Both lanes commit through RocksDBStorage2, while the legacy ledger reads
-        // the same database through RocksDBStorage and would try to decrypt those rows.
-        BOOST_THROW_EXCEPTION(InvalidConfig() << errinfo_comment(
-                                  "storage_security.enable=true is unsupported on the Eth and "
-                                  "Op lanes: block commits write unencrypted rows"));
-    }
+    validateStorageSecurityForExecutorVersion(m_genesisConfig.m_executorVersion);
     // Both v2 drivers (Engine and DebugSelfProduce) build and verify every block through
     // EthereumBlockVerifier (Initializer injects it into the EngineService), which derives the
     // EVM revision and the header rules from the block timestamp against [fork_timestamps];
