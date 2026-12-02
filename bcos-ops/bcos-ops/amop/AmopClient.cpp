@@ -111,14 +111,9 @@ public:
 
     void drainReplies(std::chrono::milliseconds _limit) override
     {
-        // reply() does not touch the write queue: WsSession::asyncSendMessage posts
-        // WsSession::send onto the session's executor. The SDK runs a single io thread
-        // (SdkFactory: IOServicePool(1, "sdk")), so a barrier posted now runs after every send
-        // posted before it. Past the barrier, WsSession::send has queued the reply and started
-        // the head write under x_writeQueue, and asio hands a starting write to the kernel at
-        // once (its speculative send), which std::_Exit does not discard. So an empty queue
-        // after the barrier means every reply left; one only waits there behind a write that
-        // was already in flight
+        // The SDK posts sends on a single I/O thread. The barrier lets those posts reach
+        // the queue before we check it. The last frame can still be in an async write after
+        // it leaves the queue, so wait for in-flight writes too before the CLI exits.
         std::vector<std::weak_ptr<bcos::boostssl::ws::WsSession>> sessions;
         {
             std::lock_guard<std::mutex> lock(m_replied->mutex);
@@ -128,20 +123,26 @@ public:
         for (auto const& weak : sessions)
         {
             auto session = weak.lock();
-            if (!session || !session->isConnected())
+            if (!session)
             {
                 continue;
             }
-            auto barrier = std::make_shared<std::promise<void>>();
+            auto barrier = std::make_shared<std::promise<bool>>();
             auto passed = barrier->get_future();
-            boost::asio::post(session->wsStreamDelegate()->tcpStream().get_executor(),
-                [barrier]() { barrier->set_value(); });
+            boost::asio::post(
+                session->wsStreamDelegate()->tcpStream().get_executor(), [barrier, weak]() {
+                    auto current = weak.lock();
+                    barrier->set_value(current && current->isConnected());
+                });
             if (passed.wait_until(deadline) != std::future_status::ready)
             {
                 return;
             }
-            while (session->isConnected() && session->writeQueueSize() != 0 &&
-                   std::chrono::steady_clock::now() < deadline)
+            if (!passed.get())
+            {
+                continue;
+            }
+            while (session->hasPendingWrites() && std::chrono::steady_clock::now() < deadline)
             {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
