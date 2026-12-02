@@ -26,6 +26,7 @@
 #include <ranges>
 #include <string_view>
 #include <unordered_set>
+#include <vector>
 
 namespace bcos::txpool
 {
@@ -225,6 +226,10 @@ private:
     /// admission that carries them and dropped at every eviction point below, so the map
     /// can never hold a sidecar whose transaction is gone. Guarded by m_mutex.
     std::unordered_map<crypto::HashType, engine::BlobTxSidecar> m_blobSidecars;
+    // Allocate the shared history when its first consumer starts listening. The pool mutex
+    // protects both the admission decision and publication, so hashes are ordered by admission.
+    std::vector<crypto::HashType> m_pendingAdmissions;
+    uint64_t m_nextPendingAdmission = 0;
     // mutable: the const query entries (blobSidecar / blobsByVersionedHashes) lock it too.
     mutable std::mutex m_mutex;
     MemPoolConfig m_config;
@@ -413,6 +418,15 @@ public:
     /// seal could pick the transaction without its sidecar.
     protocol::TransactionStatus tryAdd(protocol::Transaction::Ptr transaction,
         std::optional<engine::BlobTxSidecar> sidecar = std::nullopt);
+
+    static constexpr size_t PENDING_ADMISSION_HISTORY_CAPACITY = 4096;
+
+    /// Start reading successful tryAdd() events at the next admission. Each consumer owns its
+    /// cursor. Once enabled, the pool retains at most PENDING_ADMISSION_HISTORY_CAPACITY hashes.
+    uint64_t pendingAdmissionCursor();
+
+    /// Read from the caller's cursor, inclusive. nullopt means the requested history is gone.
+    std::optional<std::vector<crypto::HashType>> pendingAdmissions(uint64_t cursor) const;
 
     /// The most the sender's pooled transactions can cost together (Σ protocol::costAt on
     /// @p basis, 512-bit), leaving out the one at @p excludeNonce (the slot an incoming transaction
@@ -662,6 +676,21 @@ public:
             ++nonce;
         }
         return nonce;
+    }
+
+    /// Own a copy of the hash-index entry across subsequent state and ledger reads.
+    std::optional<TransactionData> findTransaction(crypto::HashType const& hash) const
+    {
+        std::lock_guard lock(m_mutex);
+        auto const& index = m_transactions.get<1>();
+        auto const it = index.find(hash);
+        return it == index.end() ? std::nullopt : std::optional{*it};
+    }
+
+    /// As in snapshotPendingQueued, hide transactions whose nonce @p state has consumed.
+    static bool isUnconfirmed(TransactionData const& transaction, auto& state)
+    {
+        return transaction.nonce() >= accountNonce(state, transaction.sender());
     }
 
     /// The txpool RPC snapshot against @p state. Pending is the sender's gapless run from its

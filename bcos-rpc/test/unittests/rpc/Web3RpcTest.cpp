@@ -35,6 +35,7 @@
 #include <bcos-rpc/web3jsonrpc/utils/Common.h>
 #include <bcos-task/Task.h>
 #include <boost/test/unit_test.hpp>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -796,6 +797,35 @@ BOOST_AUTO_TEST_CASE(handleEngineNotAvailableTest)
     BOOST_TEST(response.isMember("error"));
     BOOST_TEST(response["error"]["code"].asInt() == MethodNotFound);
     BOOST_TEST(response["error"]["message"].asString() == "Method not found");
+}
+
+BOOST_AUTO_TEST_CASE(executionStateMethodsReportAnUnknownHeightAsBlockNotFound)
+{
+    nodeService->setExecutorVersion(ledger::ETHEREUM_EXECUTOR_VERSION);
+    constexpr auto address = R"("0x1234567890123456789012345678901234567890")";
+    const std::array methods{std::pair{"eth_getBalance", std::string(address)},
+        std::pair{"eth_getTransactionCount", std::string(address)},
+        std::pair{"eth_getCode", std::string(address)},
+        std::pair{"eth_getStorageAt", std::string(address) + R"(,"0x0")"},
+        std::pair{"eth_getProof", std::string(address) + ",[]"},
+        std::pair{"eth_call", std::string(R"({"to":)") + address + R"(,"gas":"0x100000"})"}};
+    for (auto const& [method, params] : methods)
+    {
+        const auto prefix = std::string(R"({"jsonrpc":"2.0","id":1,"method":")") + method +
+                            R"(","params":[)" + params + ',';
+        const auto missing = onRPCRequestWrapper(prefix + R"("0x100"]})");
+        const auto invalid = onRPCRequestWrapper(prefix + R"("invalid"]})");
+        BOOST_TEST_CONTEXT(method)
+        {
+            BOOST_REQUIRE(missing.isMember("error"));
+            BOOST_CHECK_EQUAL(missing["error"]["code"].asInt(), InvalidParams);
+            BOOST_CHECK_EQUAL(missing["error"]["message"].asString(), "Block not found");
+            BOOST_REQUIRE(invalid.isMember("error"));
+            BOOST_CHECK_EQUAL(invalid["error"]["code"].asInt(), InvalidParams);
+            BOOST_CHECK_EQUAL(
+                invalid["error"]["message"].asString(), "Invalid Block Number: invalid");
+        }
+    }
 }
 
 BOOST_AUTO_TEST_CASE(handleEngineV2PayloadParsingAndSerializationTest)

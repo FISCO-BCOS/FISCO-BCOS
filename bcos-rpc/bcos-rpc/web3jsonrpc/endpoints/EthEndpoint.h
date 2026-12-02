@@ -87,7 +87,7 @@ public:
     task::Task<void> blobBaseFee(const Json::Value&, Json::Value&);
     task::Task<void> feeHistory(const Json::Value&, Json::Value&);
     task::Task<void> getBlockReceipts(const Json::Value&, Json::Value&);
-    // OP lane only (requireOpStackLane): the OP mempool snapshot the batcher/proposer call.
+    // Ethereum/OP lanes: the local mempool snapshot grouped by sender and nonce.
     task::Task<void> txpoolStatus(const Json::Value&, Json::Value&);
     task::Task<void> txpoolContent(const Json::Value&, Json::Value&);
     task::Task<void> getProof(const Json::Value&, Json::Value&);
@@ -99,8 +99,8 @@ private:
 
     /// eth_getTransactionReceipt's result for @p hash; throws when the tx or receipt is absent.
     task::Task<Json::Value> receiptJson(crypto::HashType const& hash);
-    /// The OP mempool split by sealability (empty when this node has no mempool).
-    task::Task<std::vector<txpool::PooledTransaction>> pooledTransactions();
+    /// The Eth or Op mempool split by sealability (empty when this node has no mempool).
+    task::Task<std::vector<txpool::PooledTransaction>> pooledTransactions(std::string_view method);
 
     /// Everything one block-tag resolution needs, gathered once so eth_getBlockByNumber,
     /// eth_getLogs / eth_newFilter and the state endpoints cannot diverge: `latest`, the
@@ -122,7 +122,8 @@ private:
     task::Task<TagContext> tagContext();
 
     using HeadReadView = engine::OpCanonicalReader::HeadReadView;
-    task::Task<protocol::BlockNumber> ledgerBlockNumberByHash(crypto::HashType hash);
+    task::Task<protocol::BlockNumber> ledgerBlockNumberByHash(
+        crypto::HashType hash, int32_t notFoundCode);
     task::Task<protocol::BlockNumber> blockNumberInView(
         std::string_view blockTag, HeadReadView const& view);
 
@@ -138,11 +139,25 @@ private:
     struct StateReadContext
     {
         protocol::Block::Ptr block;
-        std::shared_ptr<NodeService::MPTNodeReader> mptReader;
+        std::shared_ptr<NodeService::MPTNodeReader> mptReader{};
         std::shared_ptr<NodeService::StateStorage> stateStorage{};
     };
     task::Task<StateReadContext> stateReadContext(
         protocol::BlockNumber blockNumber, std::optional<HeadReadView>* selected = nullptr);
+
+    struct SelectedStateBlock
+    {
+        protocol::BlockNumber number;
+        protocol::BlockNumber head;
+        StateReadContext state;
+    };
+    /// When legacyLatest is supplied, let the caller handle a legacy selector that names
+    /// the head. Preserve its captured OP view without loading a header or taking its readers.
+    /// Object selectors always load the state of the selected block.
+    task::Task<SelectedStateBlock> selectStateBlock(
+        Json::Value const& selector, std::optional<HeadReadView>* legacyLatest = nullptr);
+    task::Task<SelectedStateBlock> selectStateBlockByHash(
+        crypto::HashType hash, bool requireCanonical);
 
     /// The flat state plane behind `latest`: the OP head chain's view, else the node's
     /// committed-plane provider (NodeService::stateStorageProvider); null when neither is

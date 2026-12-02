@@ -24,6 +24,7 @@
 #include <rocksdb/db.h>
 #include <rocksdb/iterator.h>
 #include <rocksdb/utilities/stackable_db.h>
+#include <boost/filesystem/operations.hpp>
 #include <boost/test/unit_test.hpp>
 #include <filesystem>
 
@@ -58,10 +59,11 @@ public:
 
 struct DetectTempRocksDB
 {
-    DetectTempRocksDB() : dir(std::filesystem::temp_directory_path() / "addr_mode_detect_test")
+    DetectTempRocksDB()
+      : dir(std::filesystem::temp_directory_path() /
+            boost::filesystem::unique_path("addr-mode-detect-%%%%-%%%%-%%%%-%%%%").string())
     {
-        std::filesystem::remove_all(dir);
-        std::filesystem::create_directories(dir);
+        BOOST_REQUIRE(std::filesystem::create_directory(dir));
         rocksdb::Options options;
         options.create_if_missing = true;
         rocksdb::DB* raw = nullptr;

@@ -141,7 +141,8 @@ public:
         return value;
     }
 
-    Json::Value getProof(std::vector<std::string> const& keys)
+    Json::Value getProof(
+        std::vector<std::string> const& keys, Json::Value selector = Json::Value("latest"))
     {
         Json::Value req;
         req["jsonrpc"] = "2.0";
@@ -155,7 +156,7 @@ public:
             keysJson.append(key);
         }
         params.append(keysJson);
-        params.append("latest");
+        params.append(std::move(selector));
         req["params"] = params;
         return request(printJson(req));
     }
@@ -198,6 +199,30 @@ BOOST_AUTO_TEST_CASE(ColdSlotFlatValueNoProof)
     BOOST_REQUIRE(cold["proof"].isArray());
     BOOST_TEST(cold["proof"].size() == 0U);
     BOOST_TEST(!cold["inMPT"].asBool());
+}
+
+BOOST_AUTO_TEST_CASE(BlockObjectRequiresSlotStateFromTheSelectedTrie)
+{
+    setFlatValue(slotCold, h256{0x1337U});
+    Json::Value selector(Json::objectValue);
+    selector["blockNumber"] = toQuantity(m_ledger->blockNumber());
+
+    auto const hot = getProof({slotHot.hexPrefixed()}, selector);
+    BOOST_REQUIRE(hot.isMember("result"));
+    BOOST_CHECK_EQUAL(hot["result"]["storageProof"][0U]["value"].asString(), "0x2a");
+    auto const cold = getProof({slotCold.hexPrefixed()}, selector);
+    BOOST_CHECK_EQUAL(cold["error"]["code"].asInt(), -32004);
+
+    Json::Value req;
+    req["jsonrpc"] = "2.0";
+    req["id"] = 1;
+    req["method"] = "eth_getStorageAt";
+    req["params"] = Json::Value(Json::arrayValue);
+    req["params"].append(address.hexPrefixed());
+    req["params"].append(slotCold.hexPrefixed());
+    req["params"].append(std::move(selector));
+    auto const slot = request(printJson(req));
+    BOOST_CHECK_EQUAL(slot["error"]["code"].asInt(), -32004);
 }
 
 // Scenario A, cold slot with NO flat entry: the authoritative value is zero — still no proof.

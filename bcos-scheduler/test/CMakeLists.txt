@@ -22,6 +22,12 @@ set_source_files_properties("testDmcRealExecutorE2E.cpp" PROPERTIES SKIP_UNITY_B
 set_source_files_properties("Issue5772_SendBackSeqTest.cpp" "GasCharacterization_SchedulerTest.cpp"
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
-add_test(NAME test-scheduler WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} COMMAND ${TEST_BINARY_NAME})
+# Run the callback-driven DMC case in a process with its own deadline.
+set(NATIVE_DMC_GAS_CASE GasCharacterization_SchedulerTest/nativeDmcMatchesSerial)
+add_test(NAME test-scheduler WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+    COMMAND ${TEST_BINARY_NAME} "--run_test=!${NATIVE_DMC_GAS_CASE}")
+add_test(NAME test-scheduler-native-dmc-gas WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+    COMMAND ${TEST_BINARY_NAME} "--run_test=${NATIVE_DMC_GAS_CASE}")
+set_tests_properties(test-scheduler-native-dmc-gas PROPERTIES TIMEOUT 30)
 # include(SearchTestCases)
 # config_test_cases("" "${SOURCES}" ${TEST_BINARY_NAME} "${EXCLUDE_SUITES}")
