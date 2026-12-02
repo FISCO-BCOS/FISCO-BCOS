@@ -1636,6 +1636,24 @@ bool Ledger::buildGenesisBlock(
                 existsGenesisData = std::string(genesisBlockHeader->extraData().toStringView());
             }
 
+            auto genesisMatches = existsGenesisData == genesisData;
+            if (!genesisMatches && !ethLane && genesis.m_leaderSwitchPeriod != 1 &&
+                genesis.m_compatibilityVersion ==
+                    static_cast<uint32_t>(protocol::BlockVersion::V3_18_0_VERSION))
+            {
+                // Early 3.18 builds always pinned leader_period=1. Accept that exact legacy
+                // pin on restart and keep the stored SYS_CONFIG leader period authoritative.
+                auto legacyGenesis = genesis;
+                legacyGenesis.m_leaderSwitchPeriod = 1;
+                genesisMatches =
+                    existsGenesisData == generateGenesisData(legacyGenesis, ledgerConfig);
+                if (genesisMatches)
+                {
+                    LEDGER_LOG(WARNING) << LOG_DESC("using stored genesis leader period pin")
+                                        << LOG_KV("configured", genesis.m_leaderSwitchPeriod);
+                }
+            }
+
             // generateGenesisData() (hence extraData) covers chainID / groupID /
             // smCrypto / [features] / consensus / version / executor /
             // tx / nodes, but NOT the allocs. The allocs are pinned by the
@@ -1648,8 +1666,7 @@ bool Ledger::buildGenesisBlock(
             // non-empty -> empty alloc drift is caught too. Legacy
             // (non-Ethereum-lane) chains carry no allocs and leave the genesis
             // stateRoot zero — the comparison does not apply to them.
-            if (existsGenesisData == genesisData && ethLane &&
-                genesisBlockHeader->stateRoot() != ethStateTrie.root)
+            if (genesisMatches && ethLane && genesisBlockHeader->stateRoot() != ethStateTrie.root)
             {
                 LEDGER_LOG(FATAL) << LOG_BADGE("buildGenesisBlock")
                                   << LOG_DESC("genesis allocs changed since first init")
@@ -1664,11 +1681,11 @@ bool Ledger::buildGenesisBlock(
                         " computed=" + ethStateTrie.root.hex()));
             }
 
-            if (existsGenesisData == genesisData && ethLane)
+            if (genesisMatches && ethLane)
             {
                 co_return true;
             }
-            if (existsGenesisData == genesisData)
+            if (genesisMatches)
             {
                 auto version = genesis.m_compatibilityVersion;
                 if (version > (uint32_t)protocol::BlockVersion::MAX_VERSION ||
