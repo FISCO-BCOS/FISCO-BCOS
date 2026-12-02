@@ -4,6 +4,7 @@
 #include <bcos-utilities/Common.h>
 #include <boost/test/unit_test.hpp>
 #include <magic_enum/magic_enum.hpp>
+#include <ranges>
 
 using namespace bcos::ledger;
 
@@ -195,7 +196,6 @@ BOOST_AUTO_TEST_CASE(feature)
         "feature_balance_precompiled",
         "feature_balance_policy1",
         "feature_paillier_add_raw",
-        "feature_evm_eip2929",
         "feature_evm_cancun",
         "feature_evm_prague",
         "feature_evm_osaka",
@@ -208,6 +208,7 @@ BOOST_AUTO_TEST_CASE(feature)
         "feature_mpt_state_root",
         "bugfix_nonce_ordering",
         "bugfix_eip161_1052_account_semantics",
+        "bugfix_tx_intrinsic_gas",
     };
     // clang-format on
     BOOST_CHECK_EQUAL(keys.size(), compareKeys.size());
@@ -239,6 +240,21 @@ BOOST_AUTO_TEST_CASE(retiredNamesAreRejected)
     }
 }
 
+BOOST_AUTO_TEST_CASE(featureDependenciesRequireEnabledFlag)
+{
+    Features features;
+    BOOST_CHECK_THROW(
+        features.validate("feature_balance_precompiled"), bcos::tool::InvalidSetFeature);
+    BOOST_CHECK_THROW(features.validate("feature_balance_policy1"), bcos::tool::InvalidSetFeature);
+
+    features.set(Features::Flag::feature_balance);
+    BOOST_CHECK_NO_THROW(features.validate("feature_balance_precompiled"));
+    BOOST_CHECK_THROW(features.validate("feature_balance_policy1"), bcos::tool::InvalidSetFeature);
+
+    features.set(Features::Flag::feature_balance_precompiled);
+    BOOST_CHECK_NO_THROW(features.validate("feature_balance_policy1"));
+}
+
 BOOST_AUTO_TEST_CASE(evmForkFlagsRequireThePreviousFork)
 {
     Features features;
@@ -263,8 +279,8 @@ BOOST_AUTO_TEST_CASE(flagCountWithinReflectionRange)
 auto validFlags(const Features& features)
 {
     return features.flags() |
-           ::ranges::views::filter([](auto feature) { return std::get<2>(feature); }) |
-           ::ranges::to<std::vector>();
+           std::ranges::views::filter([](auto feature) { return std::get<2>(feature); }) |
+           std::ranges::to<std::vector>();
 }
 
 BOOST_AUTO_TEST_CASE(upgrade)
@@ -437,6 +453,18 @@ BOOST_AUTO_TEST_CASE(upgrade)
     features16.setUpgradeFeatures(bcos::protocol::BlockVersion::V3_16_5_VERSION,
         bcos::protocol::BlockVersion::V3_17_0_VERSION);
     BOOST_CHECK_EQUAL(validFlags(features16).size(), expect12.size());
+
+    // 3.17.0 to 3.18.0: the two fixes that change gas or account semantics on the FISCO lanes
+    Features features17;
+    features17.setUpgradeFeatures(bcos::protocol::BlockVersion::V3_17_0_VERSION,
+        bcos::protocol::BlockVersion::V3_18_0_VERSION);
+    auto expect17 = std::to_array<std::string_view>(
+        {"bugfix_eip161_1052_account_semantics", "bugfix_tx_intrinsic_gas"});
+    BOOST_CHECK_EQUAL(validFlags(features17).size(), expect17.size());
+    for (auto feature : expect17)
+    {
+        BOOST_CHECK(features17.get(feature));
+    }
 }
 
 BOOST_AUTO_TEST_CASE(genesis)

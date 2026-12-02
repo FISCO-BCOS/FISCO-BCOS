@@ -79,14 +79,15 @@ public:
     task::Task<std::tuple<protocol::BlockNumber, bool>> getBlockNumberByTag(
         std::string_view blockTag);
     task::Task<std::tuple<protocol::BlockNumber, protocol::BlockNumber>> getBlockNumberAndHeadByTag(
-        std::string_view blockTag);
+        std::string_view blockTag,
+        std::optional<engine::OpCanonicalReader::HeadReadView>* selected = nullptr);
     task::Task<void> maxPriorityFeePerGas(const Json::Value&, Json::Value&);
     // Ethereum/OP lane only (requireEthereumLane / executor_version >= 2): geth-standard
     // methods with no meaning on the legacy FISCO lane.
     task::Task<void> blobBaseFee(const Json::Value&, Json::Value&);
     task::Task<void> feeHistory(const Json::Value&, Json::Value&);
     task::Task<void> getBlockReceipts(const Json::Value&, Json::Value&);
-    // OP lane only (requireOpStackLane): the OP mempool snapshot the batcher/proposer call.
+    // Ethereum/OP lanes: the local mempool snapshot grouped by sender and nonce.
     task::Task<void> txpoolStatus(const Json::Value&, Json::Value&);
     task::Task<void> txpoolContent(const Json::Value&, Json::Value&);
     task::Task<void> getProof(const Json::Value&, Json::Value&);
@@ -98,19 +99,82 @@ private:
 
     /// eth_getTransactionReceipt's result for @p hash; throws when the tx or receipt is absent.
     task::Task<Json::Value> receiptJson(crypto::HashType const& hash);
-    /// The OP mempool split by sealability (empty when this node has no mempool).
-    task::Task<std::vector<txpool::PooledTransaction>> pooledTransactions();
+    /// The Eth or Op mempool split by sealability (empty when this node has no mempool).
+    task::Task<std::vector<txpool::PooledTransaction>> pooledTransactions(std::string_view method);
 
-    // The engine lane's forkchoice safe/finalized heads, plus whether the engine is wired
-    // (which switches safe/finalized to fail-closed rather than the static-depth fallback).
-    // Shared by getBlockNumberByTag and the filter endpoints so one tag has one resolver.
-    struct ForkchoiceContext
+    /// Everything one block-tag resolution needs, gathered once so eth_getBlockByNumber,
+    /// eth_getLogs / eth_newFilter and the state endpoints cannot diverge: `latest`, the
+    /// static [web3_rpc] depths, the engine lane's forkchoice safe/finalized and whether an
+    /// unset forkchoice value fails closed. On the OP lane (NodeService::opCanonicalReader,
+    /// D1 §10.2) latest is the tracker head, safe/finalized are the tracker's with the
+    /// finalized (backend) tip as their fallback and the depths are ignored; on the Eth
+    /// engine lane an unset value fails closed (-32000 header not found); off the engine
+    /// lanes the static depths apply.
+    struct TagContext
     {
+        protocol::BlockNumber latest = 0;
+        protocol::BlockNumber safeDepth = 0;
+        protocol::BlockNumber finalizedDepth = 0;
         std::optional<protocol::BlockNumber> safe;
         std::optional<protocol::BlockNumber> finalized;
-        bool engineLane = false;
+        bool failClosedOnMissingForkchoice = false;
     };
-    ForkchoiceContext forkchoiceContext() const;
+    task::Task<TagContext> tagContext();
+
+    using HeadReadView = engine::OpCanonicalReader::HeadReadView;
+    task::Task<protocol::BlockNumber> ledgerBlockNumberByHash(
+        crypto::HashType hash, int32_t notFoundCode);
+    task::Task<protocol::BlockNumber> blockNumberInView(
+        std::string_view blockTag, HeadReadView const& view);
+
+    /// OP reads the transaction, receipt and requested block rows from one canonical view.
+    /// Other lanes look up the transaction and receipt through the ledger.
+    task::Task<std::optional<bcos::engine::OpCanonicalReader::ChainTransaction>> lookupTransaction(
+        crypto::HashType const& hash, int32_t blockFlags);
+
+    /// The (header block, MPT node reader) pair a state read at @p blockNumber resolves its
+    /// root and trie from: the ledger row and the committed-plane reader at or below the
+    /// finalized tip (or off the OP lane), the head chain's window block and a reader over
+    /// its chain view above it.
+    struct StateReadContext
+    {
+        protocol::Block::Ptr block;
+        std::shared_ptr<NodeService::MPTNodeReader> mptReader{};
+        std::shared_ptr<NodeService::StateStorage> stateStorage{};
+    };
+    task::Task<StateReadContext> stateReadContext(
+        protocol::BlockNumber blockNumber, std::optional<HeadReadView>* selected = nullptr);
+
+    struct SelectedStateBlock
+    {
+        protocol::BlockNumber number;
+        protocol::BlockNumber head;
+        StateReadContext state;
+    };
+    /// When legacyLatest is supplied, let the caller handle a legacy selector that names
+    /// the head. Preserve its captured OP view without loading a header or taking its readers.
+    /// Object selectors always load the state of the selected block.
+    task::Task<SelectedStateBlock> selectStateBlock(
+        Json::Value const& selector, std::optional<HeadReadView>* legacyLatest = nullptr);
+    task::Task<SelectedStateBlock> selectStateBlockByHash(
+        crypto::HashType hash, bool requireCanonical);
+
+    /// The flat state plane behind `latest`: the OP head chain's view, else the node's
+    /// committed-plane provider (NodeService::stateStorageProvider); null when neither is
+    /// wired (tars-built NodeService).
+    task::Task<std::shared_ptr<NodeService::StateStorage>> latestStateStorage();
+
+    /// Read a flat account field from the same block selected for the latest MPT read.
+    task::Task<std::optional<storage::Entry>> latestAccountField(
+        StateReadContext const& context, std::string_view address, std::string_view field);
+
+    /// An OP window block by hash (any branch), with @p blockFlag rows.
+    task::Task<protocol::Block::Ptr> unfinalizedBlockByHash(
+        crypto::HashType const& blockHash, int32_t blockFlag);
+    /// eth_getTransactionByBlock*AndIndex's result from a block's own transaction and
+    /// receipt rows; null for an index out of range.
+    static Json::Value transactionAtIndex(
+        protocol::Block& block, uint64_t transactionIndex, crypto::HashType const& blockHash);
 
     /// @param gasUsed when non-null, set to the receipt's gasUsed.
     /// @param isEstimate true for eth_estimateGas (sizes the budget from the target header and

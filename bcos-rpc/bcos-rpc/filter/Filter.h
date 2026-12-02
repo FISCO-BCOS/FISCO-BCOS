@@ -6,6 +6,7 @@
 #include "bcos-utilities/Common.h"
 #include <boost/asio.hpp>
 #include <memory>
+#include <optional>
 
 namespace bcos
 {
@@ -45,7 +46,26 @@ public:
 
     void updateLastAccessTime() { m_lastAccessTime.store(utcTime()); }
     void setStartBlockNumber(int64_t number) { m_startBlockNumber.store(number); }
+    bool advanceStartBlockNumber(int64_t expected, int64_t next)
+    {
+        return m_startBlockNumber.compare_exchange_strong(expected, next);
+    }
     void setId(u256 id) { m_id = id; }
+
+    void setPendingAdmissionCursor(uint64_t cursor) { m_pendingAdmissionCursor.emplace(cursor); }
+    std::optional<uint64_t> pendingAdmissionCursor() const
+    {
+        if (m_pendingAdmissionCursor)
+        {
+            return m_pendingAdmissionCursor->load();
+        }
+        return std::nullopt;
+    }
+    bool advancePendingAdmissionCursor(uint64_t expected, uint64_t next)
+    {
+        return m_pendingAdmissionCursor &&
+               m_pendingAdmissionCursor->compare_exchange_strong(expected, next);
+    }
 
 private:
     bool m_fullTx;
@@ -53,6 +73,7 @@ private:
     u256 m_id;
     FilterRequest::Ptr m_params;
     std::atomic<int64_t> m_startBlockNumber;
+    std::optional<std::atomic<uint64_t>> m_pendingAdmissionCursor;
     std::atomic<uint64_t> m_lastAccessTime;
     std::string m_group;
 };

@@ -49,6 +49,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <ranges>
 #include <string>
 #include <thread>
 
@@ -87,11 +88,11 @@ bcos::bytes el1bSign(bcos::rpc::Web3Transaction& w3, crypto::KeyPairInterface co
 {
     crypto::Secp256k1Crypto secp;
     auto const sig = secp.sign(keyPair, w3.hashForSign(), false);
-    BOOST_REQUIRE(sig);
-    BOOST_REQUIRE_EQUAL(sig->size(), 65);
-    w3.signatureR.assign(sig->begin(), sig->begin() + 32);
-    w3.signatureS.assign(sig->begin() + 32, sig->begin() + 64);
-    w3.signatureV = (*sig)[64];  // typed transactions carry yParity directly
+    BOOST_REQUIRE(!sig.empty());
+    BOOST_REQUIRE_EQUAL(sig.size(), 65);
+    w3.signatureR.assign(sig.begin(), sig.begin() + 32);
+    w3.signatureS.assign(sig.begin() + 32, sig.begin() + 64);
+    w3.signatureV = sig[64];  // typed transactions carry yParity directly
     return w3.encode();
 }
 
@@ -363,6 +364,9 @@ struct FaultyBackendStorage : RealGlobalStateBackendStorage
 {
     std::shared_ptr<std::atomic<int>> accountReadThrowRemaining =
         std::make_shared<std::atomic<int>>(0);
+    /// Account reads to let through before accountReadThrowRemaining starts counting.
+    std::shared_ptr<std::atomic<int>> accountReadSkipRemaining =
+        std::make_shared<std::atomic<int>>(0);
     std::shared_ptr<std::atomic<bool>> accountReadGate = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<bool>> accountReadGateOpen =
         std::make_shared<std::atomic<bool>>(true);
@@ -390,6 +394,11 @@ struct FaultyBackendStorage : RealGlobalStateBackendStorage
                 std::this_thread::yield();
             }
         }
+        if (accountReadSkipRemaining->load(std::memory_order_acquire) > 0)
+        {
+            accountReadSkipRemaining->fetch_sub(1, std::memory_order_acq_rel);
+            return;
+        }
         int remaining = accountReadThrowRemaining->load(std::memory_order_acquire);
         while (remaining > 0 && !accountReadThrowRemaining->compare_exchange_weak(
                                     remaining, remaining - 1, std::memory_order_acq_rel))
@@ -408,7 +417,7 @@ struct FaultyBackendStorage : RealGlobalStateBackendStorage
             key, std::forward<decltype(args)>(args)...);
     }
 
-    auto readSomeRaw(::ranges::input_range auto keys, auto&&... args)
+    auto readSomeRaw(std::ranges::input_range auto keys, auto&&... args)
         -> task::Task<std::vector<DataValue>>
     {
         if (accountReadGate->load(std::memory_order_acquire) ||
@@ -430,7 +439,7 @@ struct FaultyBackendStorage : RealGlobalStateBackendStorage
             std::move(key), std::forward<decltype(args)>(args)...);
     }
 
-    auto readSome(::ranges::input_range auto keys, auto&&... args)
+    auto readSome(std::ranges::input_range auto keys, auto&&... args)
         -> task::Task<std::vector<std::optional<bcos::storage::Entry>>>
     {
         if (accountReadGate->load(std::memory_order_acquire) ||
@@ -502,7 +511,7 @@ struct EL1BFaultNode
 };
 
 /// A ledger stub whose prewrite persists the SYS_HASH_2_NUMBER row the self-built
-/// commit lane's fail-closed guard reads (the way the real Ledger::asyncPrewriteBlock
+/// commit lane's fail-closed guard reads (the way the real Ledger::prewriteBlock
 /// writes it); prewriteCount pins how often the commit section ran.
 class El1bPersistingLedger : public bcos::test::FakeLedger
 {
@@ -511,14 +520,12 @@ public:
 
     std::atomic<unsigned> prewriteCount{0};
 
-    void asyncPrewriteBlock(bcos::storage::StorageInterface::Ptr storage,
+    task::Task<std::string> prewriteBlock(bcos::storage::StorageInterface::Ptr storage,
         bcos::protocol::ConstTransactionsPtr, bcos::protocol::Block::ConstPtr block,
-        std::function<void(std::string, Error::Ptr&&)> callback, bool writeTxsAndReceipts,
-        std::optional<bcos::ledger::Features> features,
-        std::optional<bcos::crypto::HashType> blockHashOverride, bool writeNonces) override
+        bool writeTxsAndReceipts, std::optional<bcos::crypto::HashType> blockHashOverride,
+        bool writeNonces) override
     {
         (void)writeTxsAndReceipts;
-        (void)features;
         (void)blockHashOverride;
         (void)writeNonces;
         if (block)
@@ -531,11 +538,11 @@ public:
                 [](auto&&) {});
         }
         ++prewriteCount;
-        callback("", nullptr);
+        co_return std::string{};
     }
 };
 
-/// El1bPersistingLedger whose asyncPrewriteBlock can be armed to fail (counted down, so
+/// El1bPersistingLedger whose prewriteBlock can be armed to fail (counted down, so
 /// a test can arm exactly one failure): a throw INSIDE the commit section, after
 /// pushView has consumed the executed view — the round-4 F1 path. Same injection shape
 /// as EngineServiceTest's FlakyLedger.
@@ -546,11 +553,10 @@ public:
 
     std::shared_ptr<std::atomic<int>> prewriteFailRemaining = std::make_shared<std::atomic<int>>(0);
 
-    void asyncPrewriteBlock(bcos::storage::StorageInterface::Ptr storage,
+    task::Task<std::string> prewriteBlock(bcos::storage::StorageInterface::Ptr storage,
         bcos::protocol::ConstTransactionsPtr txs, bcos::protocol::Block::ConstPtr block,
-        std::function<void(std::string, Error::Ptr&&)> callback, bool writeTxsAndReceipts,
-        std::optional<bcos::ledger::Features> features,
-        std::optional<bcos::crypto::HashType> blockHashOverride, bool writeNonces) override
+        bool writeTxsAndReceipts, std::optional<bcos::crypto::HashType> blockHashOverride,
+        bool writeNonces) override
     {
         int remaining = prewriteFailRemaining->load(std::memory_order_acquire);
         while (remaining > 0 && !prewriteFailRemaining->compare_exchange_weak(
@@ -559,13 +565,11 @@ public:
         }
         if (remaining > 0)
         {
-            callback("injected", BCOS_ERROR_PTR(bcos::ledger::LedgerError::ErrorArgument,
-                                     "injected prewrite failure"));
-            return;
+            BOOST_THROW_EXCEPTION(
+                BCOS_ERROR(bcos::ledger::LedgerError::ErrorArgument, "injected prewrite failure"));
         }
-        El1bPersistingLedger::asyncPrewriteBlock(std::move(storage), std::move(txs),
-            std::move(block), std::move(callback), writeTxsAndReceipts, std::move(features),
-            std::move(blockHashOverride), writeNonces);
+        co_return co_await El1bPersistingLedger::prewriteBlock(std::move(storage), std::move(txs),
+            std::move(block), writeTxsAndReceipts, std::move(blockHashOverride), writeNonces);
     }
 };
 
@@ -1167,7 +1171,7 @@ BOOST_FIXTURE_TEST_CASE(selfBuiltCommitJournalsForShallowReorg, EL1BReorgFixture
     BOOST_CHECK(committedA.status == PayloadValidationStatus::Valid);
     BOOST_CHECK_EQUAL(
         task::syncWait(el1bBalance(nodeA.storage.latestBackend(), recipient)), u256(2000000000));
-    // FakeLedger::asyncPrewriteBlock is a no-op: write the ledger metadata rows the real
+    // FakeLedger::prewriteBlock is a no-op: write the ledger metadata rows the real
     // Ledger::prewriteBlock would have written (the established pattern of
     // TestEthereumChainRollback / TestMPTPrunerSyncWiring).
     el1bWriteCurrentNumber(nodeA.backendStorage, 1);
@@ -1482,6 +1486,73 @@ BOOST_FIXTURE_TEST_CASE(buildLaneStorageFaultFailsBuildWithoutCommit, EL1BFaultF
     BOOST_CHECK_EQUAL(task::syncWait(el1bBalance(nodeA.backendStorage, recipient)), u256(0));
 }
 
+// A failed account read during execution looks like nonce 0, balance 0: the transaction would
+// read as invalid. Whichever read fails, the build must fail and the transaction stay pooled,
+// so a disk hiccup cannot empty the pool. The sweep fails each account read in turn until a
+// build gets through; at least one of them must have been execution's (EthStorageError), the
+// earlier ones are the pool's own nonce reads.
+BOOST_FIXTURE_TEST_CASE(buildLaneStorageFaultKeepsPooledTransaction, EL1BFaultFixture)
+{
+    auto& hashImpl = *nodeA.cryptoSuite->hashImpl();
+    crypto::Secp256k1Crypto secp;
+    auto key = secp.generateKeyPair();
+    auto const recipient = el1bEvmcAddress(0x2b);
+    bcos::rpc::Web3Transaction tx;
+    tx.type = bcos::rpc::TransactionType::EIP1559;
+    tx.chainId = 1;
+    tx.nonce = 0;
+    tx.maxPriorityFeePerGas = u256(100000000);
+    tx.maxFeePerGas = u256(2000000000);
+    tx.gasLimit = 21000;
+    tx.to = bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
+    tx.value = u256(1);
+    auto const raw = el1bSign(tx, *key);
+    auto const hash =
+        bcos::rpc::decodeWeb3RawTransaction(bcos::bytesConstRef(raw.data(), raw.size()), hashImpl)
+            ->hash();
+
+    auto parent = el1bParentHeader(u256(0), u256(0), u256(0));
+    nodeA.seedGenesis(parent, {{el1bEvmcAddress(key->address(nodeA.cryptoSuite->hashImpl())),
+                                  u256(1000000000000000000ULL)}});
+    el1bPoolAdd(memPool, hashImpl, raw);
+
+    ForkchoiceState state{c_genesisHash, h256{}, h256{}};
+    auto attributes = makePayloadAttributesV3(c_blockTimestampMs);
+    int executionFaults = 0;
+    bool built = false;
+    std::optional<PayloadID> payloadId;
+    for (int skip = 0; skip < 200 && !built; ++skip)
+    {
+        nodeA.backendStorage.accountReadSkipRemaining->store(skip);
+        nodeA.backendStorage.accountReadThrowRemaining->store(1);
+        try
+        {
+            payloadId = task::syncWait(serviceA.updateForkchoice(state, &attributes, 3)).payloadId;
+            built = payloadId.has_value();
+        }
+        catch (executor_v1::eth::EthStorageError const&)
+        {
+            ++executionFaults;
+        }
+        catch (std::runtime_error const&)
+        {
+            // The pool's own read failed before execution started.
+        }
+        BOOST_CHECK(memPool.get(std::vector{hash}).front());
+    }
+    // The build that got through saw no fault at all (none was swallowed), and it kept the
+    // transaction: a fault that reached it would have ended the sweep early.
+    BOOST_CHECK(built);
+    BOOST_CHECK_EQUAL(nodeA.backendStorage.accountReadThrowRemaining->load(), 1);
+    nodeA.backendStorage.accountReadSkipRemaining->store(0);
+    nodeA.backendStorage.accountReadThrowRemaining->store(0);
+    BOOST_REQUIRE(payloadId.has_value());
+    auto data = task::syncWait(serviceA.getPayload(*payloadId, 3));
+    BOOST_REQUIRE(data);
+    BOOST_CHECK_EQUAL(data->executionPayload.transactions.size(), 1);
+    BOOST_CHECK_GT(executionFaults, 0);
+}
+
 // R6 (verify lane): the same swallowed fault during verifyAndCommit must THROW
 // EthStorageError out of the verifier — mapped by the caller to SYNCING / a failed sync
 // round — and never surface as `result.valid == false`: a storage fault must not judge
@@ -1528,8 +1599,8 @@ BOOST_FIXTURE_TEST_CASE(verifyLaneStorageFaultThrowsInsteadOfInvalid, EL1BFaultF
 // R7 (seal side): the L1 seal filter enforces the fork schedule's per-block blob
 // maximum — the static pool falls back to the Cancun cap of 6. Seven pooled one-blob
 // transactions from one sender build a block with exactly six; the seventh stays
-// pooled (with its sidecar) for a later block instead of entering the block with a
-// validation-failure receipt, and the capped block still verifies.
+// pooled (with its sidecar) for a later block instead of being evicted by the build,
+// and the capped block still verifies.
 BOOST_FIXTURE_TEST_CASE(sealCapsBlockBlobsAtScheduleMaximum, EL1BFixture)
 {
     auto& hashImpl = *nodeA.cryptoSuite->hashImpl();
@@ -1661,6 +1732,382 @@ BOOST_FIXTURE_TEST_CASE(selfBuiltCommitDropsExecutedTransactions, EL1BFixture)
     auto committed = task::syncWait(service.newPayload(request, 3));
     BOOST_REQUIRE(committed.status == PayloadValidationStatus::Valid);
     BOOST_CHECK(!memPool.get(std::vector{txHash}).front());
+}
+
+// A pooled transaction whose sender can no longer pay must not fail every forkchoiceUpdated
+// until the pool evicts it: the builder leaves it and the sender's later nonce out, evicts
+// the first (the later one only failed on the gap, and waits behind it) and rebuilds. The
+// funded transaction stays, and the block
+// round-trips through newPayload, which recomputes the state root: the failed pass's writes
+// were discarded, or the funded transfer would apply twice.
+BOOST_FIXTURE_TEST_CASE(buildDropsInvalidPooledTransactionAndRebuilds, EL1BFixture)
+{
+    auto& hashImpl = *nodeA.cryptoSuite->hashImpl();
+    crypto::Secp256k1Crypto secp;
+    auto funded = secp.generateKeyPair();
+    auto broke = secp.generateKeyPair();
+    auto const fundedAddress = el1bEvmcAddress(funded->address(nodeA.cryptoSuite->hashImpl()));
+    auto const recipient = el1bEvmcAddress(0x23);
+
+    auto transfer = [&](uint64_t nonce, u256 tip, auto const& key) {
+        bcos::rpc::Web3Transaction tx;
+        tx.type = bcos::rpc::TransactionType::EIP1559;
+        tx.chainId = 1;
+        tx.nonce = nonce;
+        tx.maxPriorityFeePerGas = tip;
+        tx.maxFeePerGas = u256(2000000000);
+        tx.gasLimit = 21000;
+        tx.to = bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
+        tx.value = u256(1);
+        return el1bSign(tx, key);
+    };
+    auto hashOf = [&](bcos::bytes const& raw) {
+        return bcos::rpc::decodeWeb3RawTransaction(
+            bcos::bytesConstRef(raw.data(), raw.size()), hashImpl)
+            ->hash();
+    };
+    auto const fundedRaw = transfer(0, u256(100000000), *funded);
+    // A higher tip seals the broke sender ahead of the funded one.
+    auto const brokeRaw0 = transfer(0, u256(200000000), *broke);
+    auto const brokeRaw1 = transfer(1, u256(200000000), *broke);
+
+    auto parent = el1bParentHeader(u256(0), u256(0), u256(0));
+    nodeA.seedGenesis(parent, {{fundedAddress, u256(1000000000000000000ULL)}});
+    el1bPoolAdd(memPool, hashImpl, fundedRaw);
+    el1bPoolAdd(memPool, hashImpl, brokeRaw0);
+    el1bPoolAdd(memPool, hashImpl, brokeRaw1);
+
+    ForkchoiceState state{c_genesisHash, h256{}, h256{}};
+    auto attributes = makePayloadAttributesV3(c_blockTimestampMs);
+    auto fcu = task::syncWait(service.updateForkchoice(state, &attributes, 3));
+    BOOST_REQUIRE(fcu.payloadId.has_value());
+    auto data = task::syncWait(service.getPayload(*fcu.payloadId, 3));
+    BOOST_REQUIRE(data);
+    BOOST_REQUIRE_EQUAL(data->executionPayload.transactions.size(), 1);
+    BOOST_CHECK(data->executionPayload.transactions.front().raw == fundedRaw);
+    BOOST_CHECK_EQUAL(data->executionPayload.gasUsed, u256(21000));
+
+    BOOST_CHECK(!memPool.get(std::vector{hashOf(brokeRaw0)}).front());
+    BOOST_CHECK(memPool.get(std::vector{hashOf(brokeRaw1)}).front());
+    BOOST_CHECK(memPool.get(std::vector{hashOf(fundedRaw)}).front());
+
+    NewPayloadRequest request;
+    request.executionPayload = data->executionPayload;
+    request.parentBeaconBlockRoot = data->parentBeaconBlockRoot;
+    auto committed = task::syncWait(service.newPayload(request, 3));
+    BOOST_CHECK(committed.status == PayloadValidationStatus::Valid);
+    BOOST_CHECK_EQUAL(task::syncWait(el1bBalance(nodeA.backendStorage, recipient)), u256(1));
+}
+
+// Only invalid transactions pooled: the rebuild leaves an empty block, not a failed build.
+BOOST_FIXTURE_TEST_CASE(buildWithOnlyInvalidPooledTransactionsIsEmpty, EL1BFixture)
+{
+    auto& hashImpl = *nodeA.cryptoSuite->hashImpl();
+    crypto::Secp256k1Crypto secp;
+    auto broke = secp.generateKeyPair();
+    bcos::rpc::Web3Transaction tx;
+    tx.type = bcos::rpc::TransactionType::EIP1559;
+    tx.chainId = 1;
+    tx.nonce = 0;
+    tx.maxPriorityFeePerGas = u256(100000000);
+    tx.maxFeePerGas = u256(2000000000);
+    tx.gasLimit = 21000;
+    auto const recipient = el1bEvmcAddress(0x24);
+    tx.to = bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
+    tx.value = u256(1);
+    auto const raw = el1bSign(tx, *broke);
+
+    auto parent = el1bParentHeader(u256(0), u256(0), u256(0));
+    nodeA.seedGenesis(parent, {});
+    el1bPoolAdd(memPool, hashImpl, raw);
+
+    ForkchoiceState state{c_genesisHash, h256{}, h256{}};
+    auto attributes = makePayloadAttributesV3(c_blockTimestampMs);
+    auto fcu = task::syncWait(service.updateForkchoice(state, &attributes, 3));
+    BOOST_REQUIRE(fcu.payloadId.has_value());
+    auto data = task::syncWait(service.getPayload(*fcu.payloadId, 3));
+    BOOST_REQUIRE(data);
+    BOOST_CHECK(data->executionPayload.transactions.empty());
+
+    NewPayloadRequest request;
+    request.executionPayload = data->executionPayload;
+    request.parentBeaconBlockRoot = data->parentBeaconBlockRoot;
+    BOOST_CHECK(
+        task::syncWait(service.newPayload(request, 3)).status == PayloadValidationStatus::Valid);
+}
+
+// A transaction the CL forced into the attributes is not the pool's to drop: the build must
+// not silently differ from the request, and INVALID is terminal where -32603 is resubmitted.
+BOOST_FIXTURE_TEST_CASE(buildAnswersInvalidForForcedInvalidTransaction, EL1BFixture)
+{
+    crypto::Secp256k1Crypto secp;
+    auto broke = secp.generateKeyPair();
+    bcos::rpc::Web3Transaction tx;
+    tx.type = bcos::rpc::TransactionType::EIP1559;
+    tx.chainId = 1;
+    tx.nonce = 0;
+    tx.maxPriorityFeePerGas = u256(100000000);
+    tx.maxFeePerGas = u256(2000000000);
+    tx.gasLimit = 21000;
+    auto const recipient = el1bEvmcAddress(0x25);
+    tx.to = bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
+    tx.value = u256(1);
+
+    auto parent = el1bParentHeader(u256(0), u256(0), u256(0));
+    nodeA.seedGenesis(parent, {});
+
+    ForkchoiceState state{c_genesisHash, h256{}, h256{}};
+    auto attributes = makePayloadAttributesV3(c_blockTimestampMs);
+    attributes.transactions =
+        std::vector<std::string>{bcos::toHexStringWithPrefix(el1bSign(tx, *broke))};
+    auto fcu = task::syncWait(service.updateForkchoice(state, &attributes, 3));
+    BOOST_CHECK(fcu.payloadStatus.status == PayloadValidationStatus::Invalid);
+    BOOST_CHECK(!fcu.payloadId.has_value());
+    BOOST_REQUIRE(fcu.payloadStatus.validationError.has_value());
+    BOOST_CHECK(fcu.payloadStatus.validationError->find("forced payload transaction is invalid") !=
+                std::string::npos);
+}
+
+// A forced transaction shifts the pool's positions: the broke pooled transaction is position 1
+// in the block, and the eviction must hit it, not a neighbour, and keep the forced one.
+BOOST_FIXTURE_TEST_CASE(buildEvictsThePooledTransactionBehindAForcedOne, EL1BFixture)
+{
+    auto& hashImpl = *nodeA.cryptoSuite->hashImpl();
+    crypto::Secp256k1Crypto secp;
+    auto forcedKey = secp.generateKeyPair();
+    auto brokeKey = secp.generateKeyPair();
+    auto fundedKey = secp.generateKeyPair();
+    auto const recipient = el1bEvmcAddress(0x26);
+    auto transfer = [&](auto const& key) {
+        bcos::rpc::Web3Transaction tx;
+        tx.type = bcos::rpc::TransactionType::EIP1559;
+        tx.chainId = 1;
+        tx.nonce = 0;
+        tx.maxPriorityFeePerGas = u256(100000000);
+        tx.maxFeePerGas = u256(2000000000);
+        tx.gasLimit = 21000;
+        tx.to = bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
+        tx.value = u256(1);
+        return el1bSign(tx, key);
+    };
+    auto hashOf = [&](bcos::bytes const& raw) {
+        return bcos::rpc::decodeWeb3RawTransaction(
+            bcos::bytesConstRef(raw.data(), raw.size()), hashImpl)
+            ->hash();
+    };
+    auto const forcedRaw = transfer(*forcedKey);
+    auto const brokeRaw = transfer(*brokeKey);
+    auto const fundedRaw = transfer(*fundedKey);
+
+    auto parent = el1bParentHeader(u256(0), u256(0), u256(0));
+    nodeA.seedGenesis(
+        parent, {{el1bEvmcAddress(forcedKey->address(nodeA.cryptoSuite->hashImpl())),
+                     u256(1000000000000000000ULL)},
+                    {el1bEvmcAddress(fundedKey->address(nodeA.cryptoSuite->hashImpl())),
+                        u256(1000000000000000000ULL)}});
+    el1bPoolAdd(memPool, hashImpl, brokeRaw);
+    el1bPoolAdd(memPool, hashImpl, fundedRaw);
+
+    ForkchoiceState state{c_genesisHash, h256{}, h256{}};
+    auto attributes = makePayloadAttributesV3(c_blockTimestampMs);
+    attributes.transactions = std::vector<std::string>{bcos::toHexStringWithPrefix(forcedRaw)};
+    auto fcu = task::syncWait(service.updateForkchoice(state, &attributes, 3));
+    BOOST_REQUIRE(fcu.payloadId.has_value());
+    auto data = task::syncWait(service.getPayload(*fcu.payloadId, 3));
+    BOOST_REQUIRE(data);
+    BOOST_REQUIRE_EQUAL(data->executionPayload.transactions.size(), 2);
+    BOOST_CHECK(data->executionPayload.transactions[0].raw == forcedRaw);
+    BOOST_CHECK(data->executionPayload.transactions[1].raw == fundedRaw);
+    BOOST_CHECK(!memPool.get(std::vector{hashOf(brokeRaw)}).front());
+    BOOST_CHECK(memPool.get(std::vector{hashOf(fundedRaw)}).front());
+}
+
+// A fee cap below this block's base fee is about the price, not the transaction: the base fee
+// can fall back, so it stays pooled and out of the block rather than being evicted.
+BOOST_FIXTURE_TEST_CASE(buildLeavesFeeCapBelowBaseFeePooled, EL1BFixture)
+{
+    auto& hashImpl = *nodeA.cryptoSuite->hashImpl();
+    crypto::Secp256k1Crypto secp;
+    auto key = secp.generateKeyPair();
+    auto const recipient = el1bEvmcAddress(0x27);
+    bcos::rpc::Web3Transaction tx;
+    tx.type = bcos::rpc::TransactionType::EIP1559;
+    tx.chainId = 1;
+    tx.nonce = 0;
+    tx.maxPriorityFeePerGas = u256(1);
+    tx.maxFeePerGas = u256(1000);  // the parent's 1 gwei base fee only falls to 0.875 gwei
+    tx.gasLimit = 21000;
+    tx.to = bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
+    tx.value = u256(1);
+    auto const raw = el1bSign(tx, *key);
+    auto const hash =
+        bcos::rpc::decodeWeb3RawTransaction(bcos::bytesConstRef(raw.data(), raw.size()), hashImpl)
+            ->hash();
+
+    auto parent = el1bParentHeader(u256(0), u256(0), u256(0));
+    nodeA.seedGenesis(parent, {{el1bEvmcAddress(key->address(nodeA.cryptoSuite->hashImpl())),
+                                  u256(1000000000000000000ULL)}});
+    el1bPoolAdd(memPool, hashImpl, raw);
+
+    ForkchoiceState state{c_genesisHash, h256{}, h256{}};
+    auto attributes = makePayloadAttributesV3(c_blockTimestampMs);
+    auto fcu = task::syncWait(service.updateForkchoice(state, &attributes, 3));
+    BOOST_REQUIRE(fcu.payloadId.has_value());
+    auto data = task::syncWait(service.getPayload(*fcu.payloadId, 3));
+    BOOST_REQUIRE(data);
+    BOOST_CHECK(data->executionPayload.transactions.empty());
+    BOOST_CHECK(memPool.get(std::vector{hash}).front());
+}
+
+// A price-excluded head keeps its sender's later nonce out too. Executed, that nonce would fail
+// on the gap as the sender's first failure and be evicted, with nothing wrong with either.
+BOOST_FIXTURE_TEST_CASE(buildLeavesLaterNonceBehindPriceExcludedHeadPooled, EL1BFixture)
+{
+    auto& hashImpl = *nodeA.cryptoSuite->hashImpl();
+    crypto::Secp256k1Crypto secp;
+    auto key = secp.generateKeyPair();
+    auto const recipient = el1bEvmcAddress(0x2c);
+    auto transfer = [&](uint64_t nonce, u256 feeCap) {
+        bcos::rpc::Web3Transaction tx;
+        tx.type = bcos::rpc::TransactionType::EIP1559;
+        tx.chainId = 1;
+        tx.nonce = nonce;
+        tx.maxPriorityFeePerGas = u256(1);
+        tx.maxFeePerGas = feeCap;
+        tx.gasLimit = 21000;
+        tx.to = bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
+        tx.value = u256(1);
+        return el1bSign(tx, *key);
+    };
+    auto hashOf = [&](bcos::bytes const& raw) {
+        return bcos::rpc::decodeWeb3RawTransaction(
+            bcos::bytesConstRef(raw.data(), raw.size()), hashImpl)
+            ->hash();
+    };
+    auto const head = transfer(0, u256(1000));
+    auto const next = transfer(1, u256(2000000000));
+
+    auto parent = el1bParentHeader(u256(0), u256(0), u256(0));
+    nodeA.seedGenesis(parent, {{el1bEvmcAddress(key->address(nodeA.cryptoSuite->hashImpl())),
+                                  u256(1000000000000000000ULL)}});
+    el1bPoolAdd(memPool, hashImpl, head);
+    el1bPoolAdd(memPool, hashImpl, next);
+
+    ForkchoiceState state{c_genesisHash, h256{}, h256{}};
+    auto attributes = makePayloadAttributesV3(c_blockTimestampMs);
+    auto fcu = task::syncWait(service.updateForkchoice(state, &attributes, 3));
+    BOOST_REQUIRE(fcu.payloadId.has_value());
+    auto data = task::syncWait(service.getPayload(*fcu.payloadId, 3));
+    BOOST_REQUIRE(data);
+    BOOST_CHECK(data->executionPayload.transactions.empty());
+    BOOST_CHECK(memPool.get(std::vector{hashOf(head)}).front());
+    BOOST_CHECK(memPool.get(std::vector{hashOf(next)}).front());
+}
+
+// The same for the blob price: the blob stays pooled with its sidecar.
+BOOST_FIXTURE_TEST_CASE(buildLeavesBlobFeeCapBelowBlobBaseFeePooled, EL1BFixture)
+{
+    auto& hashImpl = *nodeA.cryptoSuite->hashImpl();
+    crypto::Secp256k1Crypto secp;
+    auto key = secp.generateKeyPair();
+    auto sidecar = el1bMakeSidecar(0x31);
+    auto const recipient = el1bEvmcAddress(0x28);
+    bcos::rpc::Web3Transaction blob;
+    blob.type = bcos::rpc::TransactionType::EIP4844;
+    blob.chainId = 1;
+    blob.nonce = 0;
+    blob.maxPriorityFeePerGas = u256(100000000);
+    blob.maxFeePerGas = u256(2000000000);
+    blob.gasLimit = 21000;
+    blob.to = bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
+    blob.value = u256(1);
+    blob.maxFeePerBlobGas = u256(1);
+    blob.blobVersionedHashes = {
+        crypto::kzg::versionedHashFromCommitment(bcos::ref(sidecar.commitments.front()))};
+    auto const raw = el1bSign(blob, *key);
+    auto const hash =
+        bcos::rpc::decodeWeb3RawTransaction(bcos::bytesConstRef(raw.data(), raw.size()), hashImpl)
+            ->hash();
+
+    // This excess prices blob gas well above the 1 wei the transaction bids.
+    auto parent = el1bParentHeader(u256(0), u256(30000000), u256(0));
+    nodeA.seedGenesis(parent, {{el1bEvmcAddress(key->address(nodeA.cryptoSuite->hashImpl())),
+                                  u256(1000000000000000000ULL)}});
+    el1bPoolAdd(memPool, hashImpl, raw, sidecar);
+
+    ForkchoiceState state{c_genesisHash, h256{}, h256{}};
+    auto attributes = makePayloadAttributesV3(c_blockTimestampMs);
+    auto fcu = task::syncWait(service.updateForkchoice(state, &attributes, 3));
+    BOOST_REQUIRE(fcu.payloadId.has_value());
+    auto data = task::syncWait(service.getPayload(*fcu.payloadId, 3));
+    BOOST_REQUIRE(data);
+    BOOST_CHECK(data->executionPayload.transactions.empty());
+    BOOST_CHECK(memPool.get(std::vector{hash}).front());
+    BOOST_CHECK(memPool.hasBlobSidecar(hash));
+}
+
+// An evicted blob transaction takes its blob gas and sidecar with it: the rebuilt header and
+// payload count no blob gas, and the block still verifies.
+BOOST_FIXTURE_TEST_CASE(buildEvictingBlobTransactionReleasesItsBlobGas, EL1BFixture)
+{
+    auto& hashImpl = *nodeA.cryptoSuite->hashImpl();
+    crypto::Secp256k1Crypto secp;
+    auto brokeKey = secp.generateKeyPair();
+    auto fundedKey = secp.generateKeyPair();
+    auto sidecar = el1bMakeSidecar(0x32);
+    auto const recipient = el1bEvmcAddress(0x29);
+    bcos::rpc::Web3Transaction blob;
+    blob.type = bcos::rpc::TransactionType::EIP4844;
+    blob.chainId = 1;
+    blob.nonce = 0;
+    blob.maxPriorityFeePerGas = u256(100000000);
+    blob.maxFeePerGas = u256(2000000000);
+    blob.gasLimit = 21000;
+    blob.to = bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
+    blob.value = u256(1);
+    blob.maxFeePerBlobGas = u256(1000000000);
+    blob.blobVersionedHashes = {
+        crypto::kzg::versionedHashFromCommitment(bcos::ref(sidecar.commitments.front()))};
+    auto const blobRaw = el1bSign(blob, *brokeKey);
+    auto const blobHash = bcos::rpc::decodeWeb3RawTransaction(
+        bcos::bytesConstRef(blobRaw.data(), blobRaw.size()), hashImpl)
+                              ->hash();
+
+    bcos::rpc::Web3Transaction transfer;
+    transfer.type = bcos::rpc::TransactionType::EIP1559;
+    transfer.chainId = 1;
+    transfer.nonce = 0;
+    transfer.maxPriorityFeePerGas = u256(100000000);
+    transfer.maxFeePerGas = u256(2000000000);
+    transfer.gasLimit = 21000;
+    transfer.to = bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
+    transfer.value = u256(1);
+    auto const transferRaw = el1bSign(transfer, *fundedKey);
+
+    auto parent = el1bParentHeader(u256(0), u256(0), u256(0));
+    nodeA.seedGenesis(parent, {{el1bEvmcAddress(fundedKey->address(nodeA.cryptoSuite->hashImpl())),
+                                  u256(1000000000000000000ULL)}});
+    el1bPoolAdd(memPool, hashImpl, blobRaw, sidecar);
+    el1bPoolAdd(memPool, hashImpl, transferRaw);
+
+    ForkchoiceState state{c_genesisHash, h256{}, h256{}};
+    auto attributes = makePayloadAttributesV3(c_blockTimestampMs);
+    auto fcu = task::syncWait(service.updateForkchoice(state, &attributes, 3));
+    BOOST_REQUIRE(fcu.payloadId.has_value());
+    auto data = task::syncWait(service.getPayload(*fcu.payloadId, 3));
+    BOOST_REQUIRE(data);
+    BOOST_REQUIRE_EQUAL(data->executionPayload.transactions.size(), 1);
+    BOOST_CHECK(data->executionPayload.transactions.front().raw == transferRaw);
+    BOOST_REQUIRE(data->executionPayload.blobGasUsed.has_value());
+    BOOST_CHECK_EQUAL(*data->executionPayload.blobGasUsed, u256(0));
+    BOOST_CHECK(!memPool.get(std::vector{blobHash}).front());
+    BOOST_CHECK(!memPool.hasBlobSidecar(blobHash));
+
+    NewPayloadRequest request;
+    request.executionPayload = data->executionPayload;
+    request.parentBeaconBlockRoot = data->parentBeaconBlockRoot;
+    BOOST_CHECK(
+        task::syncWait(service.newPayload(request, 3)).status == PayloadValidationStatus::Valid);
 }
 
 // The pool fills the block against the header's gasLimit, not a transaction count: with a

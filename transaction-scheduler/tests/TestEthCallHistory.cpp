@@ -43,6 +43,7 @@
 #include "bcos-transaction-executor/RollbackableStorage.h"
 #include "bcos-transaction-executor/vm/HostContext.h"
 #include "bcos-transaction-scheduler/HistoricalCallStorage.h"
+#include "ethereum-executor/EthereumState.h"
 #include <boost/test/unit_test.hpp>
 #include <fakeit.hpp>
 #include <map>
@@ -178,35 +179,28 @@ public:
         probeExecutor.m_probeAddress = hcEvmcAddress();
         probeExecutor.m_probeSlot = ledger::account::toEvmcBytes32(hcSlot());
 
-        fakeit::When(Method(mockLedger, asyncPrewriteBlock))
+        fakeit::When(Method(mockLedger, prewriteBlock))
             .AlwaysDo([](storage::StorageInterface::Ptr, protocol::ConstTransactionsPtr,
-                          protocol::Block::ConstPtr,
-                          std::function<void(std::string, Error::Ptr&&)> callback, bool,
-                          std::optional<ledger::Features>, std::optional<bcos::crypto::HashType>,
-                          bool) { callback({}, nullptr); });
+                          protocol::Block::ConstPtr, bool, std::optional<bcos::crypto::HashType>,
+                          bool) -> task::Task<std::string> { co_return std::string{}; });
         using HashView =
             ::ranges::any_view<h256, ::ranges::category::mask | ::ranges::category::sized>;
         fakeit::When(Method(mockTxPool, getTransactions)).AlwaysDo([](HashView) {
             return hcEmptyTxsTask();
         });
-        fakeit::When(Method(mockLedger, asyncGetBlockNumber))
-            .AlwaysDo([](std::function<void(Error::Ptr, protocol::BlockNumber)> callback) {
-                callback(nullptr, -1);
+        fakeit::When(Method(mockLedger, getBlockNumber))
+            .AlwaysDo([]() -> task::Task<protocol::BlockNumber> { co_return -1; });
+        fakeit::When(Method(mockLedger, getNodeListByType))
+            .AlwaysDo([](std::string_view) -> task::Task<consensus::ConsensusNodeList> {
+                co_return consensus::ConsensusNodeList{};
             });
-        fakeit::When(Method(mockLedger, asyncGetNodeListByType))
-            .AlwaysDo([](std::string_view const&,
-                          std::function<void(Error::Ptr, consensus::ConsensusNodeList)> callback) {
-                callback(nullptr, {});
+        fakeit::When(Method(mockLedger, getBlockDataByNumber))
+            .AlwaysDo([](protocol::BlockNumber, int32_t) -> task::Task<protocol::Block::Ptr> {
+                co_return nullptr;
             });
-        fakeit::When(Method(mockLedger, asyncGetBlockDataByNumber))
-            .AlwaysDo([](protocol::BlockNumber, int32_t,
-                          std::function<void(Error::Ptr, protocol::Block::Ptr)> callback) {
-                callback(nullptr, nullptr);
-            });
-        fakeit::When(Method(mockLedger, asyncGetBlockHashByNumber))
-            .AlwaysDo([](protocol::BlockNumber,
-                          std::function<void(Error::Ptr, crypto::HashType)> callback) {
-                callback(nullptr, crypto::HashType{});
+        fakeit::When(Method(mockLedger, getBlockHashByNumber))
+            .AlwaysDo([](protocol::BlockNumber) -> task::Task<crypto::HashType> {
+                co_return crypto::HashType{};
             });
         fakeit::When(Method(mockLedger, fetchAllSystemConfigs)).AlwaysDo([](protocol::BlockNumber) {
             return hcEmptySystemConfigsTask();
@@ -459,6 +453,44 @@ BOOST_AUTO_TEST_CASE(historicalViewReadYourWrites)
         task::syncWait(storage2::readOne(historicalBackend, StateKeyView{table, hcSlotRowKey()}));
     BOOST_REQUIRE(backendValue);
     BOOST_CHECK(backendValue->get() == hcRawValue(0x01));
+}
+
+BOOST_AUTO_TEST_CASE(ethereumHistoricalStorageUsesParentTrieAndClearsUnvisitedSlots)
+{
+    auto headers = runCanonicalChain();
+    auto latestView = multiLayerStorage.fork();
+    HCHistoricalBackend backend(
+        latestView, headers[0]->stateRoot(), ledger::account::AddressTableMode::Hex, true);
+    HCHistoricalView replay(std::addressof(backend));
+    replay.newMutable();
+    auto const table = ledger::account::hexAccountTableName(hcAddress());
+    BOOST_CHECK(task::syncWait(backend.historicalHasStorage(table)));
+    // Account ranges must not inspect flat rows from a newer canonical state.
+    auto iterator = task::syncWait(backend.range(storage2::RANGE_SEEK, StateKey{table, {}}));
+    BOOST_CHECK(!task::syncWait(iterator.next()));
+    task::syncWait([&]() -> task::Task<void> {
+        // An additional replay slot must be deleted along with unvisited parent slots.
+        auto overlayKey = hcSlot();
+        overlayKey.data()[31] = 2;
+        auto account = eth::ethViewAccount(replay, hcEvmcAddress());
+        co_await account.setStorage(ledger::account::toEvmcBytes32(overlayKey), hcEvmcValue(99));
+        co_await eth::clearAccountStorage(replay, account);
+        auto oldSlot = co_await account.storage(ledger::account::toEvmcBytes32(hcSlot()));
+        auto overlaySlot = co_await account.storage(ledger::account::toEvmcBytes32(overlayKey));
+        BOOST_CHECK(toBytes(oldSlot) == toBytes(evmc_bytes32{}));
+        BOOST_CHECK(toBytes(overlaySlot) == toBytes(evmc_bytes32{}));
+        auto hasStorage = co_await backend.historicalHasStorage(table);
+        BOOST_CHECK(!hasStorage);
+        // A recreated account can write new slots through the same mutable overlay.
+        co_await account.setNonce("1");
+        co_await account.setStorage(ledger::account::toEvmcBytes32(hcSlot()), hcEvmcValue(7));
+        auto recreated = co_await account.storage(ledger::account::toEvmcBytes32(hcSlot()));
+        BOOST_CHECK(toBytes(recreated) == toBytes(hcEvmcValue(7)));
+    }());
+    auto latestSlot =
+        task::syncWait(storage2::readOne(latestView, StateKeyView{table, hcSlotRowKey()}));
+    BOOST_REQUIRE(latestSlot);
+    BOOST_CHECK(latestSlot->get() == hcRawValue(2));
 }
 
 // Scheduler-level: callAtBlock(N) executes against block N's state — each height serves its

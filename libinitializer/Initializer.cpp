@@ -32,8 +32,10 @@
 #include "EthereumSyncInitializer.h"
 #include "ExternalPayloadVerifier.h"
 #include "GlobalStateStorageInitializer.h"
+#include "KeyPageStorageResolver.h"
 #include "LedgerInitializer.h"
 #include "MemPoolInitializer.h"
+#include "OpAdmissionState.h"
 #include "SchedulerInitializer.h"
 #include "StorageInitializer.h"
 #include "bcos-executor/src/executor/SwitchExecutorManager.h"
@@ -55,7 +57,6 @@
 #include "fisco-bcos-tars-service/Common/TarsUtils.h"
 #include "libinitializer/BaselineSchedulerInitializer.h"
 #include "libinitializer/ProPBFTInitializer.h"
-#include "opstack-executor/OpAdmissionRollupCost.h"
 #include <TxPool.h>
 #include <bcos-crypto/hash/Keccak256.h>
 #include <bcos-crypto/hasher/AnyHasher.h>
@@ -72,7 +73,6 @@
 #include <bcos-scheduler/src/ExecutorManager.h>
 #include <bcos-scheduler/src/SchedulerManager.h>
 #include <bcos-sync/BlockSync.h>
-#include <bcos-table/src/KeyPageStorage.h>
 #include <bcos-table/src/StateStorageFactory.h>
 #include <bcos-tars-protocol/client/GatewayServiceClient.h>
 #include <bcos-tars-protocol/impl/TarsSerializable.h>
@@ -84,7 +84,6 @@
 #include <bcos-transaction-scheduler/SchedulerParallelImpl.h>
 #include <bcos-transaction-scheduler/SchedulerSerialImpl.h>
 #include <bcos-txpool/txpool/utilities/SystemTransaction.h>
-#include <legacy/bcos-storage/StorageWrapperImpl.h>
 #include <opstack-executor/OpScheduler.h>
 #include <opstack-executor/OpSchedulerSeam.h>
 #include <rocksdb/slice.h>
@@ -195,6 +194,11 @@ std::shared_ptr<bcos::engine::AnyEngineService> Initializer::engineService()
     return m_engineServiceInitializer ? m_engineServiceInitializer->engineService() : nullptr;
 }
 
+bcos::engine::OpCanonicalReader::Ptr Initializer::opCanonicalReader()
+{
+    return m_engineServiceInitializer ? m_engineServiceInitializer->opCanonicalReader() : nullptr;
+}
+
 void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
     std::string const& _configFilePath, std::string const& _genesisFile,
     bcos::gateway::GatewayInterface::Ptr _gateway, bool _airVersion,
@@ -298,6 +302,13 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
         throw std::runtime_error("storage type not support");
     }
 
+    auto keyPageResolution =
+        resolveKeyPageSize(*m_nodeConfig, *m_storage, m_globalStateStorageInitializer->rocksDB());
+    INITIALIZER_LOG(INFO) << LOG_DESC("resolveKeyPageSize")
+                          << LOG_KV("source", keyPageResolution.source)
+                          << LOG_KV("keyPageSize", keyPageResolution.value)
+                          << LOG_KV("tablesExamined", keyPageResolution.tablesExamined);
+
     // build ledger
     auto ledger = LedgerInitializer::build(m_protocolInitializer->blockFactory(), m_storage,
         m_nodeConfig, m_blockStorage, m_ioServicePool, std::move(accountTableBoot));
@@ -351,8 +362,9 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
     // evaluated at the chain head's timestamp — LedgerConfigState is republished with every
     // committed block (MultiVersionScheduler's commitBlock wrapper, the engine services' commit
     // lanes, and the devp2p sync loop in EthereumSyncInitializer) and carries the head header's
-    // millisecond timestamp. Every other version keeps the L2 pool defaults (no fee market,
-    // blobs refused).
+    // millisecond timestamp. OP (executor_version>=3) keeps ChainKind::L2 (no fee market, blobs
+    // refused) while applying the same capacity/lifetime/per-sender bounds; older versions keep
+    // the unbounded L2 pool defaults.
     bcos::txpool::MemPoolConfig memPoolConfig;
     if (m_executorVersion == bcos::ledger::ETHEREUM_EXECUTOR_VERSION)
     {
@@ -374,6 +386,14 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
                        1000;
             };
         }
+    }
+    else if (m_executorVersion >= bcos::ledger::OPSTACK_EXECUTOR_VERSION)
+    {
+        // OP keeps pooled txs through L1 finality for rewind; bound the pool so finality stalls
+        // cannot grow it without limit while keeping ChainKind::L2 (no blobs / no L1 replacement).
+        memPoolConfig.capacity = m_nodeConfig->ethereumMempoolCapacity();
+        memPoolConfig.txLifetimeMs = m_nodeConfig->ethereumMempoolTxLifetimeMinutes() * 60 * 1000;
+        memPoolConfig.maxTxsPerSender = m_nodeConfig->ethereumMempoolMaxTxsPerSender();
     }
     m_memPoolInitializer = MemPoolInitializer::build(memPoolConfig);
 
@@ -521,12 +541,16 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
         m_ethereumSerialScheduler =
             std::make_shared<scheduler_v1::SchedulerSerialImpl>(m_ioServicePool);
         m_ethereumExecutor = ethereumExecutor;
+        auto const traceForkSchedule = EthereumSyncInitializer::evmcForkSchedule(*m_nodeConfig);
         std::tie(m_ethereumSchedulerHolder, m_setEthereumSchedulerBlockNumberNotifier) =
             scheduler_v1::BaselineSchedulerInitializer::build(m_globalStateStorageInitializer,
                 m_protocolInitializer->blockFactory(), m_ethereumSerialScheduler,
                 m_txpoolInitializer->txpool(), transactionSubmitResultFactory, ledger,
                 ethereumExecutor, m_mptCommitObserver, blockDriver == bcos::tool::BlockDriver::PBFT,
-                evmcRevisionSchedule);
+                evmcRevisionSchedule,
+                m_nodeConfig->executorVersion() == bcos::ledger::ETHEREUM_EXECUTOR_VERSION ?
+                    &traceForkSchedule :
+                    nullptr);
         // Engine-driven modes on the v2 EthereumExecutor: build the Engine API service wired
         // to the ethereum scheduler + EthereumExecutor so blocks are built with
         // Ethereum-compliant semantics. It is built when something drives it: the
@@ -595,12 +619,16 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
         m_ethereumSerialScheduler =
             std::make_shared<scheduler_v1::SchedulerSerialImpl>(m_ioServicePool);
         m_ethereumExecutor = ethereumExecutor;
+        auto const traceForkSchedule = EthereumSyncInitializer::evmcForkSchedule(*m_nodeConfig);
         std::tie(m_ethereumSchedulerHolder, m_setEthereumSchedulerBlockNumberNotifier) =
             scheduler_v1::BaselineSchedulerInitializer::build(m_globalStateStorageInitializer,
                 m_protocolInitializer->blockFactory(), m_ethereumSerialScheduler,
                 m_txpoolInitializer->txpool(), transactionSubmitResultFactory, ledger,
                 ethereumExecutor, m_mptCommitObserver, blockDriver == bcos::tool::BlockDriver::PBFT,
-                evmcRevisionSchedule);
+                evmcRevisionSchedule,
+                m_nodeConfig->executorVersion() == bcos::ledger::ETHEREUM_EXECUTOR_VERSION ?
+                    &traceForkSchedule :
+                    nullptr);
         // Engine-driven modes on the v2 EthereumExecutor (serial pipeline); see the parallel
         // branch above.
         if (!engineApiForV1Only && !opStackMode &&
@@ -704,7 +732,7 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
                 m_protocolInitializer->cryptoSuite()->hashImpl(), opChainId, *opForkSchedule,
                 m_protocolInitializer->blockFactory(), m_globalStateStorageInitializer->storage(),
                 // Ledger on OpScheduler; engine keeps ledger=nullptr.
-                m_ledger, m_ioServicePool);
+                m_ledger, m_ioServicePool, m_nodeConfig->opUnfinalizedWindow());
         // The Engine API service is the block producer only under the Engine driver. Under
         // [debug] follow_devp2p blocks arrive over devp2p and commit through
         // OpBlockVerifier (OpStackSyncInitializer), so no EngineService — and no DA-caps /
@@ -743,15 +771,16 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
             m_engineServiceInitializer = EngineServiceInitializer::buildOp(
                 m_globalStateStorageInitializer, m_protocolInitializer->blockFactory(), opScheduler,
                 m_memPoolInitializer->memPool(), opDelegate, m_daCaps,
-                /*allowSynthesizedL1Attributes=*/false);
+                /*allowSynthesizedL1Attributes=*/false, m_nodeConfig->opUnfinalizedWindow());
             // NOTE (split): the declaredOpEip1559 wiring into the engine constructor rides
             // the engine-side PR (the OpEngineService ctor param lands there); this branch
             // keeps the config-channel reading + boot diagnostics only.
         }
 
         m_opScheduler = opDelegate;
-        // Republish the full ledger configuration after every OP commit (see
-        // engine/OpLedgerConfigRepublish.h for why the engine must not publish the
+        // Republish the full ledger configuration after every OP FINALIZE — the notifier fires
+        // for each finalized block in ascending order, never on admit into the window
+        // (see engine/OpLedgerConfigRepublish.h for why the engine must not publish the
         // scheduler's own LedgerConfig instead). On failure the previous snapshot stays, which
         // is strictly better than an empty one.
         auto republishLedgerConfig =
@@ -759,7 +788,7 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
                 [](bcos::protocol::BlockNumber number, bcos::Error::Ptr error) {
                     INITIALIZER_LOG(ERROR)
                         << LOG_DESC(
-                               "republish ledger config after OP commit failed; admission keeps "
+                               "republish ledger config after OP commit failed; keeping "
                                "the previous snapshot")
                         << LOG_KV("number", number) << LOG_KV("error", error->errorMessage());
                 });
@@ -1073,13 +1102,13 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
     // (sender, nonce) with MemPoolImpl::tryAdd.
     //
     // No pool nonce checker: those two checks are the BCOS transaction's replay protection,
-    // and these modes carry Web3 transactions only. The Web3 nonce checker IS needed -- the
-    // account nonce comes through its cache -- but nothing here calls updateNonceCache,
+    // and these modes carry Web3 transactions only. The Web3 nonce checker supplies the
+    // non-OP committed nonce cache. Nothing here calls updateNonceCache,
     // which is the txpool's commit-time hook, so that cache is only ever raised by its own
     // storage misses. The effect is a lower bound that can lag behind the chain: a
     // transaction reusing an already-executed nonce is admitted here and refused at
     // execution. That is where it was refused before this validator was wired, when the
-    // path checked no nonce at all.
+    // path checked no nonce at all. OP admission reads the nonce from its selected head view.
     if (blockDriver == bcos::tool::BlockDriver::DebugSelfProduce || m_nodeConfig->servesEngineApi())
     {
         auto web3NonceChecker = std::make_shared<bcos::txvalidator::Web3NonceChecker>(m_ledger);
@@ -1103,20 +1132,19 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
         // one (MemPoolImpl::pendingCost): without it a sender can pool more than it can pay
         // for and the surplus fails at execution instead of at the door.
         m_memPoolValidator->setPendingCostFn(
-            [memPoolInitializer = m_memPoolInitializer](
-                std::string_view sender, std::string_view nonce, bcos::protocol::CostBasis basis) {
-                return memPoolInitializer->memPool().pendingCost(sender, nonce, basis);
+            [memPoolInitializer = m_memPoolInitializer](std::string_view sender,
+                std::string_view nonce, bcos::protocol::CostBasis basis,
+                std::optional<bcos::u256> const& fromNonce) {
+                return memPoolInitializer->memPool().pendingCost(sender, nonce, basis, fromNonce);
             });
-        // OP lane: the balance also covers the rollup cost (Check::L1Cost). Only this validator
-        // gets the callable: the txpool's cannot serve an OP chain (the OP gate above refuses
-        // every driver but Engine and DebugFollowDevp2p) and the follow driver builds no
-        // mempool validator. The fork schedule was required when the OP scheduler was built.
+        // OP: one selected head supplies the account, chain config and the rollup fee.
         if (m_executorVersion >= bcos::ledger::OPSTACK_EXECUTOR_VERSION)
         {
-            m_memPoolValidator->setRollupCostFn(
-                bcos::executor_v1::opstack::makeOpAdmissionRollupCost(
-                    m_globalStateStorageInitializer, *m_nodeConfig->opForkSchedule(),
-                    m_protocolInitializer->blockFactory()));
+            using OpDelegate = bcos::executor_v1::opstack::OpScheduler<GlobalStateStorage>;
+            m_memPoolValidator->setAdmissionChainStateFn(makeOpAdmissionChainState(
+                std::weak_ptr{std::static_pointer_cast<OpDelegate>(m_opScheduler)},
+                m_globalStateStorageInitializer, m_protocolInitializer->blockFactory(),
+                *m_nodeConfig->opForkSchedule()));
         }
     }
 
@@ -1170,31 +1198,6 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
             m_nodeConfig->archiveListenPort());
     }
 #endif
-
-#ifdef WITH_LIGHTNODE
-    bcos::storage::StorageImpl<bcos::storage::StorageInterface::Ptr> storageWrapper(m_storage);
-
-    auto hasher = m_protocolInitializer->cryptoSuite()->hashImpl()->hasher();
-    using Hasher = std::remove_cvref_t<decltype(hasher)>;
-    auto lightNodeLedger =
-        std::make_shared<bcos::ledger::LedgerImpl<Hasher, decltype(storageWrapper)>>(hasher.clone(),
-            std::move(storageWrapper), m_protocolInitializer->blockFactory(), m_storage,
-            m_nodeConfig->blockLimit());
-    lightNodeLedger->setKeyPageSize(m_nodeConfig->keyPageSize());
-
-    auto txpool = m_txpoolInitializer->txpool();
-    auto transactionPool =
-        std::make_shared<bcos::transaction_pool::TransactionPoolImpl<decltype(txpool)>>(
-            m_protocolInitializer->cryptoSuite(), txpool);
-    auto scheduler = std::make_shared<bcos::scheduler::SchedulerWrapperImpl<
-        std::shared_ptr<bcos::scheduler::SchedulerInterface>>>(
-        m_scheduler, m_protocolInitializer->cryptoSuite());
-
-    m_lightNodeInitializer = std::make_shared<LightNodeInitializer>();
-    m_lightNodeInitializer->initLedgerServer(
-        std::dynamic_pointer_cast<bcos::front::FrontService>(m_frontServiceInitializer->front()),
-        lightNodeLedger, transactionPool, scheduler);
-#endif
 }
 
 void Initializer::initNotificationHandlers(bcos::rpc::RPCInterface::Ptr _rpc)
@@ -1239,13 +1242,19 @@ void Initializer::initNotificationHandlers(bcos::rpc::RPCInterface::Ptr _rpc)
             });
     }
 
-    // Notify RPC after a committed OP block.
+    // Notify RPC after a FINALIZED OP block (the ledger advanced). Head switches inside the
+    // unfinalized window are the Engine tracker's; the RPC read plane follows
+    // engineService()->trackedHead() for `latest`, not this notification.
     if (m_setOpSchedulerBlockNumberNotifier)
     {
         m_setOpSchedulerBlockNumberNotifier(
-            [_rpc, groupID, nodeName](bcos::protocol::BlockNumber number) {
-                INITIALIZER_LOG(DEBUG) << "Notify blocknumber: " << number;
-                _rpc->asyncNotifyBlockNumber(groupID, nodeName, number, [](bcos::Error::Ptr) {});
+            [weakRpc = std::weak_ptr<bcos::rpc::RPCInterface>(_rpc), groupID, nodeName](
+                bcos::protocol::BlockNumber number) {
+                if (auto rpc = weakRpc.lock())
+                {
+                    INITIALIZER_LOG(DEBUG) << "Notify blocknumber: " << number;
+                    rpc->asyncNotifyBlockNumber(groupID, nodeName, number, [](bcos::Error::Ptr) {});
+                }
             });
     }
 
@@ -1269,13 +1278,16 @@ void Initializer::initSysContract()
         return;
     }
     // check is it deploy first time
-    std::promise<std::tuple<Error::Ptr, protocol::BlockNumber>> getNumberPromise;
-    m_ledger->asyncGetBlockNumber([&](Error::Ptr _error, protocol::BlockNumber _number) {
-        getNumberPromise.set_value(std::make_tuple(std::move(_error), _number));
-    });
-    auto getNumberTuple = getNumberPromise.get_future().get();
-    if (std::get<0>(getNumberTuple) != nullptr ||
-        std::get<1>(getNumberTuple) > SYS_CONTRACT_DEPLOY_NUMBER)
+    protocol::BlockNumber blockNumber = -1;
+    try
+    {
+        blockNumber = task::syncWait(ledger::getCurrentBlockNumber(*m_ledger));
+    }
+    catch (bcos::Error const&)
+    {
+        return;
+    }
+    if (blockNumber > SYS_CONTRACT_DEPLOY_NUMBER)
     {
         return;
     }
@@ -1470,21 +1482,6 @@ protocol::BlockNumber Initializer::getCurrentBlockNumber(
             }
         });
     return blockNumberFuture.get_future().get();
-    // std::promise<protocol::BlockNumber> blockNumberFuture;
-    // m_ledger->asyncGetBlockNumber(
-    //     [&blockNumberFuture](Error::Ptr error, protocol::BlockNumber number) {
-    //         if (error)
-    //         {
-    //             INITIALIZER_LOG(ERROR)
-    //                 << LOG_DESC("get block number failed") << LOG_DESC(error->errorMessage());
-    //             blockNumberFuture.set_value(0);
-    //         }
-    //         else
-    //         {
-    //             blockNumberFuture.set_value(number);
-    //         }
-    //     });
-    // return blockNumberFuture.get_future().get();
 }
 
 void Initializer::prune()
@@ -1970,8 +1967,7 @@ bcos::Error::Ptr Initializer::importSnapshotToRocksDB(
         moveSSTFiles = false;
     }
     auto rocksdbOption = getRocksDBOption(nodeConfig, true);
-    auto rocksDB =
-        StorageInitializer::createRocksDB(stateDBPath, rocksdbOption, nodeConfig->keyPageSize());
+    auto rocksDB = StorageInitializer::createRocksDB(stateDBPath, rocksdbOption);
     ingestIntoRocksDB(*rocksDB, sstFiles, moveSSTFiles);
     bcos::storage::TransactionalStorageInterface::Ptr stateStorage = nullptr;
     // import tx and receipt

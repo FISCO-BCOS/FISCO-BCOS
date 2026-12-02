@@ -5,6 +5,7 @@
 #include "bcos-rpc/filter/LogMatcher.h"
 #include "bcos-rpc/groupmgr/GroupManager.h"
 #include "bcos-rpc/groupmgr/NodeService.h"
+#include "bcos-rpc/web3jsonrpc/utils/CanonicalReads.h"
 #include "bcos-task/Task.h"
 #include "bcos-task/Wait.h"
 #include "bcos-utilities/BucketMap.h"
@@ -13,6 +14,7 @@
 #include <boost/functional/hash.hpp>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -61,10 +63,11 @@ class FilterSystem : public std::enable_shared_from_this<FilterSystem>
 public:
     using Ptr = std::shared_ptr<FilterSystem>;
     using ConstPtr = std::shared_ptr<const FilterSystem>;
+    using HeadReadView = engine::OpCanonicalReader::HeadReadView;
 
     FilterSystem(boost::asio::io_context& _ioService, GroupManager::Ptr groupManager,
         std::string groupId, FilterRequestFactory::Ptr factory, int filterTimeout,
-        int maxBlockProcessPerReq);
+        int maxBlockProcessPerReq, int maxBlockRange);
     virtual ~FilterSystem() { m_cleanUpTimer->stop(); }
 
     // jsonrpc
@@ -90,7 +93,10 @@ public:
 
     // web3jsonrpc
     task::Task<std::string> newBlockFilter() { co_return co_await newBlockFilter(m_group); }
-    task::Task<std::string> newPendingTxFilter() { co_return co_await newPendingTxFilter(m_group); }
+    task::Task<std::string> newPendingTxFilter()
+    {
+        return newPendingTxFilter(m_group, /*web3=*/true);
+    }
     task::Task<std::string> newFilter(FilterRequest::Ptr params)
     {
         co_return co_await newFilter(m_group, params);
@@ -107,16 +113,16 @@ public:
     {
         co_return co_await getFilterLogs(m_group, filterID);
     }
-    task::Task<Json::Value> getLogs(FilterRequest::Ptr params)
+    task::Task<Json::Value> getLogs(
+        FilterRequest::Ptr params, std::optional<HeadReadView> view = std::nullopt)
     {
-        co_return co_await getLogs(m_group, params);
+        return getLogsImpl(m_group, std::move(params), /*needCheckRange=*/true, std::move(view));
     }
 
 public:
     int64_t getLatestBlockNumber(std::string_view groupId)
     {
-        auto ledger = getNodeService(groupId, "getCurrentBlockNumber")->ledger();
-        return getLatestBlockNumber(*ledger);
+        return getLatestBlockNumber(*getNodeService(groupId, "getCurrentBlockNumber"));
     }
     int64_t getLatestBlockNumber() { return getLatestBlockNumber(m_group); }
 
@@ -126,6 +132,8 @@ public:
     void cleanUpExpiredFilters();
 
 protected:
+    task::Task<std::string> newPendingTxFilter(std::string_view groupId, bool web3);
+
     bool uninstallFilterImpl(std::string_view groupId, u256 filterID)
     {
         if (decltype(m_filters)::WriteAccessor accessor;
@@ -141,10 +149,19 @@ protected:
     task::Task<Json::Value> getPendingTxChangeImpl(std::string_view groupId, Filter::Ptr filter);
     task::Task<Json::Value> getLogChangeImpl(std::string_view groupId, Filter::Ptr filter);
     task::Task<Json::Value> getFilterLogsImpl(std::string_view groupId, u256 filterID);
-    task::Task<Json::Value> getLogsImpl(
-        std::string_view groupId, FilterRequest::Ptr params, bool needCheckRange);
-    task::Task<Json::Value> getLogsInternal(
-        bcos::ledger::LedgerInterface& ledger, FilterRequest::Ptr params);
+    task::Task<Json::Value> getLogsImpl(std::string_view groupId, FilterRequest::Ptr params,
+        bool needCheckRange, std::optional<HeadReadView> view = std::nullopt);
+    // @param enforceLogCountCap reject a result larger than MAX_RETURNED_LOGS_PER_QUERY. Set by
+    //        the one-shot callers, which have no cursor and cannot resume past the overflow; the
+    //        streaming path (getLogChangeImpl) leaves it off, because it pages by block and a
+    //        rejected poll would be retried forever against the same blocks.
+    task::Task<Json::Value> getLogsInternal(NodeService& nodeService, FilterRequest::Ptr params,
+        bool enforceLogCountCap, HeadReadView const* view = nullptr);
+
+    /// Throw when a one-shot match stopped on the response ceiling. Shared by the blockHash and
+    /// the range branches so the ceiling cannot depend on the request selector.
+    void requireWithinLogBudget(
+        LogMatcher::BlockMatchOutcome const& outcome, int64_t fromBlock, int64_t toBlock);
 
     virtual int32_t InvalidParamsCode() = 0;
     uint64_t insertFilter(Filter::Ptr filter);
@@ -158,19 +175,29 @@ protected:
         }
         return accessor.value();
     }
-    static int64_t getLatestBlockNumber(bcos::ledger::LedgerInterface& _ledger)
+    /// `latest` as the endpoints see it: the ledger's current number, or on the OP Engine lane
+    /// the tracker head (rpc::canonicalLatestNumber) — every block read below routes the same
+    /// way, so a filter never names a height it cannot then read.
+    static int64_t getLatestBlockNumber(NodeService& _nodeService)
     {
         int64_t latest = 0;
-        task::wait([](bcos::ledger::LedgerInterface& ledger, int64_t& ret) -> task::Task<void> {
-            ret = co_await ledger::getCurrentBlockNumber(ledger);
-        }(_ledger, latest));
+        task::wait([](NodeService& nodeService, int64_t& ret) -> task::Task<void> {
+            ret = co_await canonicalLatestNumber(nodeService);
+        }(_nodeService, latest));
         return latest;
     }
 
     using FilterMap = BucketMap<filter::KeyType, Filter::Ptr, std::hash<filter::KeyType>>;
 
     uint64_t m_filterTimeout = FILTER_DEFAULT_EXPIRATION_TIME;
+    // Paging step for filters that scan blocks. Each poll advances by up to this many blocks.
     int64_t m_maxBlockProcessPerReq = 10;
+    // Range cap for the one-shot paths (eth_getLogs / eth_getFilterLogs / legacy getLogs), which
+    // have no cursor and therefore reject a wider request instead of paging it. Kept modest on
+    // purpose: the cost of a one-shot query is the sum of the receipts of every block in the
+    // range, and block size is gas-limited only (the 1000-transaction cap is gone), so the range
+    // length has to carry the budget rather than assume a small number of transactions per block.
+    int64_t m_maxBlockRange = 1000;
     GroupManager::Ptr m_groupManager;
     std::string m_group;
     LogMatcher::Ptr m_matcher;

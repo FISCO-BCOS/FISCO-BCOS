@@ -22,6 +22,9 @@
 #include <bcos-framework/ledger/LedgerConfig.h>
 #include <bcos-tool/Exceptions.h>
 #include <rocksdb/db.h>
+#include <rocksdb/iterator.h>
+#include <rocksdb/utilities/stackable_db.h>
+#include <boost/filesystem/operations.hpp>
 #include <boost/test/unit_test.hpp>
 #include <filesystem>
 
@@ -40,12 +43,27 @@ std::string binaryTableName()
     return name;
 }
 
+class FailingIteratorDB final : public rocksdb::StackableDB
+{
+public:
+    FailingIteratorDB() : StackableDB(static_cast<rocksdb::DB*>(nullptr)) {}
+
+    rocksdb::Iterator* NewIterator(
+        const rocksdb::ReadOptions&, rocksdb::ColumnFamilyHandle*) override
+    {
+        return rocksdb::NewErrorIterator(rocksdb::Status::IOError("injected iterator failure"));
+    }
+
+    rocksdb::ColumnFamilyHandle* DefaultColumnFamily() const override { return nullptr; }
+};
+
 struct DetectTempRocksDB
 {
-    DetectTempRocksDB() : dir(std::filesystem::temp_directory_path() / "addr_mode_detect_test")
+    DetectTempRocksDB()
+      : dir(std::filesystem::temp_directory_path() /
+            boost::filesystem::unique_path("addr-mode-detect-%%%%-%%%%-%%%%-%%%%").string())
     {
-        std::filesystem::remove_all(dir);
-        std::filesystem::create_directories(dir);
+        BOOST_REQUIRE(std::filesystem::create_directory(dir));
         rocksdb::Options options;
         options.create_if_missing = true;
         rocksdb::DB* raw = nullptr;
@@ -115,6 +133,12 @@ BOOST_AUTO_TEST_CASE(HasAnyTableRegistrationIsBoundedAndExact)
         writeAccountTableLayoutFlag(*fixture.db, ACCOUNT_TABLE_LAYOUT_BINARY);
         BOOST_CHECK(!hasAnyTableRegistration(*fixture.db));
     }
+}
+
+BOOST_AUTO_TEST_CASE(HasAnyTableRegistrationRejectsIteratorFailure)
+{
+    FailingIteratorDB db;
+    BOOST_CHECK_THROW(hasAnyTableRegistration(db), bcos::tool::InvalidConfig);
 }
 
 BOOST_AUTO_TEST_CASE(ResolvesModeFromFlag)

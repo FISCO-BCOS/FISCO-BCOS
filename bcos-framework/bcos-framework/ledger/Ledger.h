@@ -10,7 +10,7 @@
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-task/Task.h"
 #include <bcos-utilities/LogStream.h>
-#include <range/v3/range/concepts.hpp>
+#include <ranges>
 
 #define LEDGER_LOG(LEVEL) BCOS_MODULE_LOG(LEDGER, LEVEL) << LOG_BADGE("LEDGER")
 
@@ -40,7 +40,7 @@ inline constexpr struct PrewriteBlock
         co_await tag_invoke(*this, ledger, std::move(transactions), std::move(block),
             withTransactionsAndReceipts, storage, blockHashOverride, writeNonces);
     }
-} prewriteBlock{};
+} prewriteBlockRows{};
 
 // FIB-104: Routes the entire block (header, hash mappings, nonces, current number,
 // tx metadata, transactions, receipts) into the caller-provided storage buffer so
@@ -181,7 +181,7 @@ inline constexpr struct SetNodeList
 {
     task::Task<void> operator()(
         storage2::WritableStorage<executor_v1::StateKey, executor_v1::StateValue> auto& storage,
-        ::ranges::input_range auto&& nodeList, auto&&... args) const
+        std::ranges::input_range auto&& nodeList, auto&&... args) const
     {
         co_await tag_invoke(*this, storage, std::forward<decltype(nodeList)>(nodeList),
             std::forward<decltype(args)>(args)...);
@@ -244,6 +244,11 @@ inline constexpr struct GetReceipt
         auto& ledger, crypto::HashType hash) const
     {
         co_return co_await tag_invoke(*this, ledger, hash);
+    }
+    task::Task<protocol::TransactionReceipt::Ptr> operator()(
+        auto& storage, crypto::HashType hash, protocol::BlockFactory& blockFactory) const
+    {
+        co_return co_await tag_invoke(*this, storage, hash, blockFactory);
     }
 } getReceipt{};
 

@@ -24,7 +24,7 @@
 #include <bcos-utilities/Bloom.h>
 #include <bcos-utilities/Common.h>
 #include <cstdint>
-#include <range/v3/range.hpp>
+#include <ranges>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -85,14 +85,19 @@ inline bcos::h256 calculateWithdrawalsRoot(std::span<bcos::bytesConstRef const> 
 [[nodiscard]] bcos::bytes encodeReceiptLeaf(
     bcos::protocol::TransactionReceipt const& receipt, std::uint8_t txType);
 
+/// The type byte for a receipt leaf lives in bcos::engine::receiptLeafTypeByte
+/// (bcos-framework/engine/RawTransactionDispatch.h), next to rawTransactionTypeByte: envelope
+/// classification is that module's decision, and the committed root and the debug preimage have to
+/// reach it the same way.
+
 /// Block-level logs bloom: bitwise OR of the per-receipt 256-byte blooms (each computed from its
 /// logs via bcos::getLogsBloom). Returns a zero bloom for an empty input. Forwarding reference:
 /// the range is only read, never copied (a bcos::Bloom is 256 bytes, so a by-value parameter
 /// would copy the whole vector for an lvalue caller). The element type is pinned to bcos::Bloom
 /// (not just any 1-byte-contiguous range): orBloom reads 256 bytes unconditionally, so a
 /// shorter buffer — e.g. a bcos::bytes decoded from receipt RLP — would be read past its end.
-template <::ranges::input_range Blooms>
-    requires std::same_as<std::remove_cvref_t<::ranges::range_value_t<Blooms>>, bcos::Bloom>
+template <std::ranges::input_range Blooms>
+    requires std::same_as<std::remove_cvref_t<std::ranges::range_value_t<Blooms>>, bcos::Bloom>
 bcos::Bloom calculateLogsBloom(Blooms&& blooms)
 {
     bcos::Bloom result{};

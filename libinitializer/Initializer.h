@@ -30,6 +30,7 @@
 #include "ethereum-executor/EthereumExecutor.h"
 #include "libinitializer/MultiVersionScheduler.h"
 #include <bcos-framework/engine/DACaps.h>
+#include <bcos-framework/engine/OpCanonicalReader.h>
 #ifdef TOOLS
 #include "tools/archive-tool/ArchiveService.h"
 #endif
@@ -43,9 +44,6 @@
 #include <oneapi/tbb/global_control.h>
 #include <memory>
 #include <optional>
-#ifdef WITH_LIGHTNODE
-#include "LightNodeInitializer.h"
-#endif
 
 namespace rocksdb
 {
@@ -116,6 +114,9 @@ public:
         return m_engineServiceInitializer;
     }
     std::shared_ptr<bcos::engine::AnyEngineService> engineService();
+    /// The OP lane's RPC read facade (EngineServiceInitializer::opCanonicalReader); null on
+    /// every other lane and in opstack-el self-sync mode (no Engine service).
+    bcos::engine::OpCanonicalReader::Ptr opCanonicalReader();
 
     std::shared_ptr<bcos::single_consensus::SingleNodeConsensus> singleNodeConsensus()
     {
@@ -246,11 +247,6 @@ private:
     std::shared_ptr<bcos::txvalidator::TxValidator> m_memPoolValidator;
     TxPoolInitializer::Ptr m_txpoolInitializer;
     PBFTInitializer::Ptr m_pbftInitializer;
-#ifdef WITH_LIGHTNODE
-    // Note: since LightNodeInitializer use weak_ptr of shared_from_this, this object must be exists
-    // for the whole life time
-    std::shared_ptr<LightNodeInitializer> m_lightNodeInitializer;
-#endif
     bcos::ledger::LedgerInterface::Ptr m_ledger;
     std::shared_ptr<scheduler_v1::MultiVersionScheduler> m_scheduler;
     std::weak_ptr<bcos::executor::SwitchExecutorManager> m_switchExecutorManager;

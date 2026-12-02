@@ -63,12 +63,48 @@ wait_status_ok()
     return 1
 }
 
+# consensus_write_settled <node_dir> <add-observer|add-sealer|remove> <nodeId> [weight]: whether
+# `consensus list` already shows the state the write asks for
+consensus_write_settled()
+{
+    local node_dir="${1}" action="${2}" id="${3}" weight="${4:-0}" list
+    list=$(ops "${node_dir}" consensus list) || return 1
+    case "${action}" in
+        add-observer)
+            jq -e --arg id "${id}" 'any(.[]; .nodeId == $id and .role == "observer")' <<<"${list}" ;;
+        add-sealer)
+            jq -e --arg id "${id}" --argjson weight "${weight}" \
+                'any(.[]; .nodeId == $id and .role == "sealer" and .weight == $weight)' <<<"${list}" ;;
+        remove)
+            jq -e --arg id "${id}" 'all(.[]; .nodeId != $id)' <<<"${list}" ;;
+        *)
+            false ;;
+    esac >/dev/null 2>&1
+}
+
+# consensus_write_timed_out <exit code> <stdout>: the node answered 10010 TransactionPoolTimeout
+# (exit 2 with the error JSON), or the CLI gave up waiting on the socket (exit 1, nothing on
+# stdout; ops shows its stderr)
+consensus_write_timed_out()
+{
+    jq -e '.error.code == 10010' >/dev/null 2>&1 <<<"${2}" && return 0
+    [[ "${1}" == "1" && -z "${2}" ]]
+}
+
 # consensus_write <node_dir> <expect: ok|<codeName>> <args...>: a consensus write through the
 # preset table; on the auth chain the write is a committee proposal (single governor, rates
 # 0/0: executed in the creating transaction) and the precompiled code sits in the proposal's
-# execResult; the plain chains call the precompiled directly. Successful writes retry a 10010
-# TransactionPoolTimeout after consensus recovers; that error means the pool swept the transaction
-# without executing it (MemoryStorage::removeInvalidTxs)
+# execResult; the plain chains call the precompiled directly.
+#
+# An expect-ok write that fails is read back before it is judged or retried (#5757). A timeout
+# says the answer was late, not that the transaction was dropped: a 10010 TransactionPoolTimeout
+# or the CLI's own "response timed out" (exit 1, no JSON) can both be followed by the commit, as
+# when the chain stalls on a view change. The writes are not idempotent (a second `remove`
+# answers NODE_NOT_EXIST), so a write whose target state is already in `consensus list` counts as
+# done, and only a timeout whose write is still absent is retried. Every expect-ok caller changes
+# the state it asks for, so "the state is there" can only mean one of its attempts committed.
+# A write accepted this way has no result document, so the result-shape assertions below (ok,
+# direct or proposal mode) are skipped for it; the caller's own read-back still follows.
 consensus_write()
 {
     local node_dir="${1}"
@@ -81,12 +117,16 @@ consensus_write()
             if (( rc == 0 )); then
                 break
             fi
-            if (( attempt == 3 )) || ! jq -e '.error.code == 10010' >/dev/null 2>&1 <<<"${result}"; then
+            wait_status_ok "${node_dir}" 90 >/dev/null || { echo "${result}"; return 1; }
+            if consensus_write_settled "${node_dir}" "$@"; then
+                echo "consensus $*: attempt ${attempt} exited ${rc}, but the write is committed; continuing" >&2
+                return 0
+            fi
+            if (( attempt == 3 )) || ! consensus_write_timed_out "${rc}" "${result}"; then
                 echo "${result}"
                 return 1
             fi
-            echo "consensus $*: attempt ${attempt} got TransactionPoolTimeout; waiting for consensus before retry" >&2
-            wait_status_ok "${node_dir}" 90 >/dev/null || { echo "${result}"; return 1; }
+            echo "consensus $*: attempt ${attempt} timed out and the write is not committed; retrying" >&2
         done
         assert_jq "${result}" '.ok == true' "consensus $*" || return 1
     else
@@ -220,12 +260,11 @@ scenario_13_viewchange()
     # a view beyond the one before the stop, reaching a leader
     local trace
     trace=$(ops "${survivor}" log viewchange --since 10m --last 50) || return 1
-    # PBFTEngine.cpp:1617 emits ViewChangeTriggered for consensus_timeout and for
-    # f_plus_one_higher_view (a follower joins a view change it saw from f+1 peers); the row
-    # must name a leader other than the stopped one, which idle-chain timeout flapping (a view
-    # change that lands back on the same leader) cannot satisfy
-    assert_jq "${trace}" '[.rows[] | select((.reason == "consensus_timeout" or .reason == "f_plus_one_higher_view") and (.toView | tonumber) > '"${view_before}"' and .newLeader != "-" and .newLeader != "" and (.newLeader | tostring) != "'"${leader_index}"'")] | length > 0' \
-        "log viewchange has a timeout/f+1 round after view ${view_before} naming a leader other than index ${leader_index}" || return 1
+    # Timer expiry, f+1 higher views and faulty-leader detection can all drive the round that
+    # replaces a stopped leader. The row must name a different leader, which idle-chain timeout
+    # flapping (a view change that lands back on the same leader) cannot satisfy.
+    assert_jq "${trace}" '[.rows[] | select((.reason == "consensus_timeout" or .reason == "f_plus_one_higher_view" or .reason == "faulty_leader") and (.toView | tonumber) > '"${view_before}"' and .newLeader != "-" and .newLeader != "" and (.newLeader | tostring) != "'"${leader_index}"'")] | length > 0' \
+        "log viewchange has a timeout/f+1/faulty-leader round after view ${view_before} naming a leader other than index ${leader_index}" || return 1
     # 3 of 4 sealers keep producing
     local smoke
     smoke=$(ops "${survivor}" tx smoke --timeout 60000) || { echo "${smoke}"; return 1; }

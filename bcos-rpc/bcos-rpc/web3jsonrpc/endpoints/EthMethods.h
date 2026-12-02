@@ -98,7 +98,11 @@ enum class EthMethod
     miner_setMaxDASize,
     debug_dbGet,
     debug_getRawHeader,
-    debug_executePayload
+    debug_getRawReceipts,
+    debug_getRawBlock,
+    debug_getRawTransaction,
+    debug_executePayload,
+    debug_traceTransaction
 };
 
 [[maybe_unused]] static std::string methodString(EthMethod _method)

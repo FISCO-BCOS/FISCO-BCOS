@@ -15,7 +15,6 @@
 #include <bcos-utilities/Common.h>
 #include <boost/test/unit_test.hpp>
 #include <iterator>
-#include <range/v3/all.hpp>
 #include <unordered_map>
 
 using namespace bcos;
@@ -428,6 +427,24 @@ BOOST_AUTO_TEST_CASE(capacity_evicts_cheapest_transaction)
     BOOST_CHECK(fetched[2]);
 }
 
+BOOST_AUTO_TEST_CASE(capacity_eviction_does_not_publish_a_pending_admission)
+{
+    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1, .capacity = 1}};
+    auto const cursor = pool.pendingAdmissionCursor();
+    auto const held = makeFeeTx("LLLLLLLLLLLLLLLLLLLL", 0, 2, 100);
+    auto const cheaper = makeFeeTx("MMMMMMMMMMMMMMMMMMMM", 0, 1, 100);
+    BOOST_REQUIRE(pool.tryAdd(held) == protocol::TransactionStatus::None);
+    // Keep the existing success status even when the candidate is the one evicted.
+    BOOST_REQUIRE(pool.tryAdd(cheaper) == protocol::TransactionStatus::None);
+
+    auto const fetched = pool.get(std::vector{held->hash(), cheaper->hash()});
+    BOOST_CHECK(fetched[0]);
+    BOOST_CHECK(!fetched[1]);
+    auto const events = pool.pendingAdmissions(cursor);
+    BOOST_REQUIRE(events.has_value());
+    BOOST_CHECK(*events == std::vector<crypto::HashType>{held->hash()});
+}
+
 BOOST_AUTO_TEST_CASE(lifetime_evicts_expired_transactions_on_seal)
 {
     MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1, .txLifetimeMs = 60 * 1000}};
@@ -514,6 +531,41 @@ BOOST_AUTO_TEST_CASE(remove_by_state_releases_sender_count_and_pending_cost)
         pool.pendingCost(sender, {}, protocol::CostBasis::MaxCost), u512{kFeeTxGas} * 100);
 }
 
+BOOST_AUTO_TEST_CASE(txpool_snapshot_hides_retained_transactions_until_rewind)
+{
+    MemPoolImpl pool{MemPoolConfig{}};
+    std::string senderA(20, 'A');
+    std::string senderB(20, 'B');
+    BOOST_REQUIRE(pool.tryAdd(makeFeeTx(senderA, 0, 10, 100)) == TransactionStatus::None);
+    BOOST_REQUIRE(pool.tryAdd(makeFeeTx(senderA, 1, 10, 100)) == TransactionStatus::None);
+    BOOST_REQUIRE(pool.tryAdd(makeFeeTx(senderA, 3, 10, 100)) == TransactionStatus::None);
+    BOOST_REQUIRE(pool.tryAdd(makeFeeTx(senderB, 0, 10, 100)) == TransactionStatus::None);
+
+    FeeMarketStateStorage state{};
+    evmc_address addr{};
+    std::copy_n(senderA.begin(), sizeof(addr.bytes), addr.bytes);
+    ledger::account::EVMAccount account(state, addr, ledger::account::nodeAddressTableMode());
+    task::syncWait(account.setNonce("1"));
+
+    auto const current = pool.snapshotPendingQueued(state);
+    BOOST_REQUIRE_EQUAL(current.size(), 3);
+    BOOST_CHECK_EQUAL(current[0].transaction->sender(), senderA);
+    BOOST_CHECK_EQUAL(current[0].nonce, 1);
+    BOOST_CHECK(current[0].pending);
+    BOOST_CHECK_EQUAL(current[1].nonce, 3);
+    BOOST_CHECK(!current[1].pending);
+    BOOST_CHECK_EQUAL(current[2].transaction->sender(), senderB);
+    BOOST_CHECK(current[2].pending);
+
+    task::syncWait(account.setNonce("0"));
+    auto const rewound = pool.snapshotPendingQueued(state);
+    BOOST_REQUIRE_EQUAL(rewound.size(), 4);
+    BOOST_CHECK_EQUAL(rewound[0].nonce, 0);
+    BOOST_CHECK(rewound[0].pending);
+    BOOST_CHECK(rewound[1].pending);
+    BOOST_CHECK(!rewound[2].pending);
+}
+
 // pendingCost sums the sender's pooled transactions at their fee caps (gasLimit × cap + value),
 // leaves out the nonce an incoming transaction would replace, and ignores other senders.
 BOOST_AUTO_TEST_CASE(pending_cost_sums_the_sender_at_fee_caps)
@@ -533,6 +585,23 @@ BOOST_AUTO_TEST_CASE(pending_cost_sums_the_sender_at_fee_caps)
     BOOST_CHECK_EQUAL(
         pool.pendingCost(std::string("CCCCCCCCCCCCCCCCCCCC", 20), {}, protocol::CostBasis::MaxCost),
         u512{0});
+}
+
+BOOST_AUTO_TEST_CASE(pending_cost_excludes_executed_nonces_without_removing_them)
+{
+    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L2}};
+    std::string sender("HHHHHHHHHHHHHHHHHHHH", 20);
+    pool.add(std::vector{makeFeeTx(sender, 0, 10, 100), makeFeeTx(sender, 1, 10, 200),
+        makeFeeTx(sender, 2, 10, 300), makeFeeTx(sender, 3, 10, 400),
+        makeFeeTx(sender, 5, 10, 500)});
+    constexpr auto basis = protocol::CostBasis::MaxCost;
+
+    BOOST_CHECK_EQUAL(pool.pendingCost(sender, "3", basis, u256{3}), u512{kFeeTxGas} * 500);
+    BOOST_CHECK_EQUAL(pool.pendingCost(sender, {}, basis, u256{3}), u512{kFeeTxGas} * 900);
+
+    // Rewinding the selected nonce to 2 charges that slot again without putting it back.
+    BOOST_CHECK_EQUAL(pool.pendingCost(sender, "0x3", basis, u256{2}), u512{kFeeTxGas} * 800);
+    BOOST_CHECK_EQUAL(pool.pendingCost(sender, {}, basis, u256{1} << 64), u512{0});
 }
 
 // On the value-only basis (a free-gas chain) the pending budget is the sum of values -- these
@@ -685,6 +754,44 @@ BOOST_AUTO_TEST_CASE(blobs_by_versioned_hashes)
     // The served pair still verifies under KZG.
     BOOST_CHECK(crypto::kzg::verifyBlobKzgProof(
         bcos::ref(items[0]->blob), bcos::ref(items[0]->commitment), bcos::ref(items[0]->proof)));
+}
+
+BOOST_AUTO_TEST_CASE(l2_mempool_enforces_capacity_sender_limit_and_lifetime)
+{
+    MemPoolImpl pool{MemPoolConfig{
+        .chainKind = ChainKind::L2, .capacity = 3, .txLifetimeMs = 60'000, .maxTxsPerSender = 2}};
+    std::string senderA("11111111111111111111", 20);
+    std::string senderB("22222222222222222222", 20);
+    std::string senderC("33333333333333333333", 20);
+    BOOST_CHECK_THROW(pool.tryAdd(makeBlobTx(senderA, 0, 1)), InvalidBlobTransaction);
+    auto a0 = makeFeeTx(senderA, 0, 10, 100);
+    auto a1 = makeFeeTx(senderA, 1, 20, 100);
+    auto b0 = makeFeeTx(senderB, 0, 40, 100);
+    auto b1 = makeFeeTx(senderB, 1, 50, 100);
+    BOOST_CHECK(pool.tryAdd(a0) == TransactionStatus::None);
+    BOOST_CHECK(pool.tryAdd(a1) == TransactionStatus::None);
+    BOOST_CHECK(
+        pool.tryAdd(makeFeeTx(senderA, 2, 30, 100)) == TransactionStatus::SenderTxLimitExceeded);
+    BOOST_CHECK(pool.tryAdd(b0) == TransactionStatus::None);
+    BOOST_CHECK(pool.tryAdd(b1) == TransactionStatus::None);
+    auto fetched = pool.get(std::vector{a0->hash(), a1->hash(), b0->hash(), b1->hash()});
+    BOOST_CHECK(!fetched[0]);  // cheapest evicted at capacity 3
+    BOOST_CHECK(fetched[1]);
+    BOOST_CHECK(fetched[2]);
+    BOOST_CHECK(fetched[3]);
+
+    MemPoolImpl expiryPool{MemPoolConfig{.chainKind = ChainKind::L2, .txLifetimeMs = 60'000}};
+    auto stale = makeFeeTx(senderC, 0, 100, 100);
+    stale->setImportTime(static_cast<int64_t>(utcTime()) - 10 * 60 * 1000);
+    auto fresh = makeFeeTx(senderB, 0, 1, 100);
+    BOOST_CHECK(expiryPool.tryAdd(stale) == TransactionStatus::None);
+    BOOST_CHECK(expiryPool.tryAdd(fresh) == TransactionStatus::None);
+    FeeMarketStateStorage state{};
+    std::vector<protocol::Transaction::Ptr> sealed;
+    expiryPool.seal(100 * kFeeTxGas, state, std::back_inserter(sealed));
+    BOOST_REQUIRE_EQUAL(sealed.size(), 1U);
+    BOOST_CHECK_EQUAL(sealed[0]->hash(), fresh->hash());
+    BOOST_CHECK(!expiryPool.get(std::vector{stale->hash()})[0]);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

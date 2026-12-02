@@ -35,7 +35,6 @@
 #include <bcos-rpc/jwtAuth/JwtConfig.h>
 #include <bcos-rpc/jwtAuth/JwtVerifier.h>
 #include <bcos-rpc/web3jsonrpc/Web3FilterSystem.h>
-#include <bcos-tars-protocol/protocol/GroupInfoCodecImpl.h>
 #include <bcos-utilities/Exceptions.h>
 #include <bcos-utilities/FileUtility.h>
 #include <bcos-utilities/LogStream.h>
@@ -469,7 +468,7 @@ bcos::rpc::JsonRpcImpl_2_0::Ptr RpcFactory::buildJsonRpc(int sendTxTimeout,
     // JsonRpcImpl_2_0
     auto filterSystem = std::make_shared<JsonRpcFilterSystem>(*m_ioServicePool->getIOService(),
         _groupManager, m_nodeConfig->groupId(), m_nodeConfig->rpcFilterTimeout(),
-        m_nodeConfig->rpcMaxProcessBlock());
+        m_nodeConfig->rpcMaxProcessBlock(), m_nodeConfig->rpcMaxBlockRange());
     auto jsonRpcInterface = std::make_shared<bcos::rpc::JsonRpcImpl_2_0>(
         _groupManager, m_gateway, _wsService, filterSystem, m_nodeConfig->forceSender());
     jsonRpcInterface->setSendTxTimeout(sendTxTimeout);
@@ -486,7 +485,7 @@ bcos::rpc::JsonRpcImpl_2_0::Ptr RpcFactory::buildJsonRpc(int sendTxTimeout,
 
 bcos::rpc::Web3JsonRpcImpl::Ptr RpcFactory::buildWeb3JsonRpc(int sendTxTimeout,
     boostssl::ws::WsService::Ptr _wsService, GroupManager::Ptr _groupManager, bool _enableEngineRpc,
-    bool _enableMinerApi, bool _enableDebugApi)
+    bool _enableMinerApi, bool _enableDebugApi, bool _enableTraceApi)
 {
     // Each RPC surface (web3 / engine) gets its own FilterSystem so that
     // filter stores are isolated across ports (filters created on one port
@@ -494,14 +493,14 @@ bcos::rpc::Web3JsonRpcImpl::Ptr RpcFactory::buildWeb3JsonRpc(int sendTxTimeout,
     // FilterSystem::insertFilter is not shared concurrently.
     auto filterSystem = std::make_shared<Web3FilterSystem>(*m_ioServicePool->getIOService(),
         _groupManager, m_nodeConfig->groupId(), m_nodeConfig->web3FilterTimeout(),
-        m_nodeConfig->web3MaxProcessBlock());
+        m_nodeConfig->web3MaxProcessBlock(), m_nodeConfig->web3MaxBlockRange());
 
     auto const& engineListener = m_nodeConfig->engineApiListener();
     auto web3JsonRpc = std::make_shared<Web3JsonRpcImpl>(m_nodeConfig->groupId(),
         _enableEngineRpc ? engineListener.batchRequestSizeLimit :
                            m_nodeConfig->web3BatchRequestSizeLimit(),
         std::move(_groupManager), std::move(filterSystem), m_nodeConfig->web3SyncTransaction(),
-        _enableEngineRpc, _enableMinerApi, _enableDebugApi);
+        _enableEngineRpc, _enableMinerApi, _enableDebugApi, _enableTraceApi);
 
     // if enable engine rpc, set jwt verifier and register engine json http request handler
     if (_enableEngineRpc)
@@ -570,12 +569,12 @@ bcos::event::EventSub::Ptr RpcFactory::buildEventSub(
     return eventSub;
 }
 
-Rpc::Ptr RpcFactory::buildRpc(std::string const& _gatewayServiceName,
-    std::string const& _rpcServiceName, bcos::election::LeaderEntryPointInterface::Ptr _entryPoint)
+Rpc::Ptr RpcFactory::buildRpc(
+    std::string const& _gatewayServiceName, std::string const& _rpcServiceName)
 {
     auto config = initConfig(m_nodeConfig);
     auto wsService = buildWsService(config);
-    auto groupManager = buildGroupManager(_rpcServiceName, std::move(_entryPoint));
+    auto groupManager = buildGroupManager(_rpcServiceName);
     auto amopClient = buildAMOPClient(wsService, _gatewayServiceName);
 
     RPC_LOG(INFO) << LOG_KV("listenIP", config->listenIP())
@@ -605,9 +604,9 @@ Rpc::Ptr RpcFactory::buildLocalRpc(
         // [engine_rpc] enable_miner_api (OP lane only), the web3 port under [web3_rpc]
         // enable_miner_api — the batcher handshake can no longer leak onto the public
         // listener.
-        auto engineJsonRpc =
-            buildWeb3JsonRpc(m_nodeConfig->sendTxTimeout(), engineWsService, groupManager, true,
-                m_nodeConfig->engineApiMinerApi(), m_nodeConfig->engineApiDebugApi());
+        auto engineJsonRpc = buildWeb3JsonRpc(m_nodeConfig->sendTxTimeout(), engineWsService,
+            groupManager, true, m_nodeConfig->engineApiMinerApi(),
+            m_nodeConfig->engineApiDebugApi(), m_nodeConfig->engineApiTraceApi());
 
         rpc->setOpEngineJsonRpcImpl(std::move(engineJsonRpc));
         rpc->setOpEngineService(std::move(engineWsService));
@@ -618,7 +617,8 @@ Rpc::Ptr RpcFactory::buildLocalRpc(
         auto web3WsService = buildWsService(std::move(web3Config));
 
         auto web3JsonRpc = buildWeb3JsonRpc(m_nodeConfig->sendTxTimeout(), web3WsService,
-            groupManager, false, m_nodeConfig->enableMinerApi(), m_nodeConfig->enableDebugApi());
+            groupManager, false, m_nodeConfig->enableMinerApi(), m_nodeConfig->enableDebugApi(),
+            m_nodeConfig->enableTraceApi());
 
         auto weakPtrWeb3JsonRpc = std::weak_ptr<Web3JsonRpcImpl>(web3JsonRpc);
 
@@ -700,44 +700,12 @@ Rpc::Ptr RpcFactory::buildRpc(int sendTxTimeout,
 
 // Note: _rpcServiceName is used to check the validation of groupInfo when groupManager update
 // groupInfo
-GroupManager::Ptr RpcFactory::buildGroupManager(
-    std::string const& _rpcServiceName, bcos::election::LeaderEntryPointInterface::Ptr _entryPoint)
+GroupManager::Ptr RpcFactory::buildGroupManager(std::string const& _rpcServiceName)
 {
     auto nodeServiceFactory = std::make_shared<NodeServiceFactory>();
-    if (!_entryPoint)
-    {
-        RPC_LOG(INFO) << LOG_DESC("buildGroupManager: using tars to manager the node info");
-        return std::make_shared<TarsGroupManager>(*m_ioServicePool->getIOService(), _rpcServiceName,
-            m_chainID, nodeServiceFactory, m_nodeConfig);
-    }
-    RPC_LOG(INFO) << LOG_DESC("buildGroupManager with leaderEntryPoint to manager the node info");
-    auto groupManager = std::make_shared<GroupManager>(
-        _rpcServiceName, m_chainID, nodeServiceFactory, m_nodeConfig);
-    auto groupInfoCodec = std::make_shared<bcostars::protocol::GroupInfoCodecImpl>();
-    _entryPoint->addMemberChangeNotificationHandler(
-        [groupManager, groupInfoCodec](
-            std::string const& _key, bcos::protocol::MemberInterface::Ptr _member) {
-            auto const& groupInfoStr = _member->memberConfig();
-            auto groupInfo = groupInfoCodec->deserialize(groupInfoStr);
-            groupManager->updateGroupInfo(groupInfo);
-            RPC_LOG(INFO) << LOG_DESC("The leader entryPoint changed") << LOG_KV("key", _key)
-                          << LOG_KV("memberID", _member->memberID())
-                          << LOG_KV("modifyIndex", _member->seq())
-                          << LOG_KV("groupID", groupInfo->groupID());
-        });
-
-    _entryPoint->addMemberDeleteNotificationHandler(
-        [groupManager, groupInfoCodec](
-            std::string const& _leaderKey, bcos::protocol::MemberInterface::Ptr _leader) {
-            auto const& groupInfoStr = _leader->memberConfig();
-            auto groupInfo = groupInfoCodec->deserialize(groupInfoStr);
-            RPC_LOG(INFO) << LOG_DESC("The leader entryPoint has been deleted")
-                          << LOG_KV("key", _leaderKey) << LOG_KV("memberID", _leader->memberID())
-                          << LOG_KV("modifyIndex", _leader->seq())
-                          << LOG_KV("groupID", groupInfo->groupID());
-            groupManager->removeGroupNodeList(groupInfo);
-        });
-    return groupManager;
+    RPC_LOG(INFO) << LOG_DESC("buildGroupManager: using tars to manager the node info");
+    return std::make_shared<TarsGroupManager>(*m_ioServicePool->getIOService(), _rpcServiceName,
+        m_chainID, nodeServiceFactory, m_nodeConfig);
 }
 
 AirGroupManager::Ptr RpcFactory::buildAirGroupManager(

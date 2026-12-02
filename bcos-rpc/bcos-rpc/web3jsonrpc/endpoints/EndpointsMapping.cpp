@@ -37,7 +37,8 @@ std::optional<EndpointsMapping::Handler> EndpointsMapping::findHandler(
     return it->second;
 }
 
-void EndpointsMapping::addHandlers(bool enableOPEngine, bool enableMinerApi, bool enableDebugApi)
+void EndpointsMapping::addHandlers(
+    bool enableOPEngine, bool enableMinerApi, bool enableDebugApi, bool enableTraceApi)
 {
     if (enableOPEngine)
     {
@@ -55,6 +56,10 @@ void EndpointsMapping::addHandlers(bool enableOPEngine, bool enableMinerApi, boo
     if (enableDebugApi)
     {
         addDebugHandlers();
+    }
+    if (enableTraceApi)
+    {
+        m_handlers[methodString(EthMethod::debug_traceTransaction)] = &Endpoints::traceTransaction;
     }
     for (auto& [method, _] : m_handlers)
     {
@@ -135,8 +140,6 @@ void EndpointsMapping::addEthHandlers()
     m_handlers[methodString(EthMethod::eth_blobBaseFee)] = &Endpoints::blobBaseFee;
     m_handlers[methodString(EthMethod::eth_feeHistory)] = &Endpoints::feeHistory;
     m_handlers[methodString(EthMethod::eth_getBlockReceipts)] = &Endpoints::getBlockReceipts;
-    // OP-lane only (requireOpStackLane): MethodNotFound on the Ethereum lane too, since a bare
-    // Ethereum chain has no batcher to serve a DA snapshot to.
     m_handlers[methodString(EthMethod::txpool_status)] = &Endpoints::txpoolStatus;
     m_handlers[methodString(EthMethod::txpool_content)] = &Endpoints::txpoolContent;
     // Served on every lane, including the legacy FISCO one: EIP-1186 proofs are answered from
@@ -178,6 +181,9 @@ void EndpointsMapping::addDebugHandlers()
     // clang-format off
     m_handlers[methodString(EthMethod::debug_dbGet)] = &Endpoints::dbGet;
     m_handlers[methodString(EthMethod::debug_getRawHeader)] = &Endpoints::getRawHeader;
+    m_handlers[methodString(EthMethod::debug_getRawReceipts)] = &Endpoints::getRawReceipts;
+    m_handlers[methodString(EthMethod::debug_getRawBlock)] = &Endpoints::getRawBlock;
+    m_handlers[methodString(EthMethod::debug_getRawTransaction)] = &Endpoints::getRawTransaction;
     m_handlers[methodString(EthMethod::debug_executePayload)] = &Endpoints::executePayload;
     // clang-format on
 }

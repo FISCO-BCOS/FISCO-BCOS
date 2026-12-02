@@ -51,6 +51,7 @@
 #include <boost/throw_exception.hpp>
 #include <concepts>
 #include <optional>
+#include <ranges>
 #include <type_traits>
 
 #define LEDGER2_LOG(LEVEL) BCOS_MODULE_LOG(LEDGER, LEVEL) << LOG_BADGE("LEDGER2")
@@ -73,7 +74,7 @@ task::Task<void> prewriteBlockToStorage(LedgerInterface& ledger,
     std::optional<bcos::crypto::HashType> blockHashOverride = std::nullopt,
     bool writeNonces = true);
 
-task::Task<void> tag_invoke(ledger::tag_t<prewriteBlock> /*unused*/, LedgerInterface& ledger,
+task::Task<void> tag_invoke(ledger::tag_t<prewriteBlockRows> /*unused*/, LedgerInterface& ledger,
     bcos::protocol::ConstTransactionsPtr transactions, bcos::protocol::Block::ConstPtr block,
     bool withTransactionsAndReceipts, auto& storage,
     std::optional<bcos::crypto::HashType> blockHashOverride = std::nullopt, bool writeNonces = true)
@@ -162,7 +163,7 @@ inline std::vector<EncodedBlockTransaction> encodeUnsavedBlockTransactions(
     return out;
 }
 
-/// The metadata row set of a block prewrite (Ledger::asyncPrewriteBlock rows 1-6), in the
+/// The metadata row set of a block prewrite (Ledger::prewriteBlock rows 1-6), in the
 /// historical write order: number→hash, hash→number, number→header, (optional) number→
 /// nonces, current-number, number→tx-metadata. The SYS_KEY_TOTAL_* counter rows are NOT
 /// included — they depend on the totals already stored — and the sys-contract-deploy
@@ -171,7 +172,7 @@ struct PrewriteBlockRows
 {
     std::vector<std::pair<executor_v1::StateKey, storage::Entry>> rows;
     // The tx-metadata block backing the SYS_NUMBER_2_TXS row, kept for callers that key
-    // receipts by transactionHash(i) (Ledger::asyncPrewriteBlock's receipt fan-out).
+    // receipts by transactionHash(i) (Ledger::prewriteBlock's receipt fan-out).
     protocol::Block::Ptr transactionsBlock;
 };
 
@@ -200,11 +201,11 @@ task::Task<void> tag_invoke(ledger::tag_t<prewriteBlockToBuffer> /*unused*/,
     }
 
     // Phase 1: header / hash mappings / nonce / current-number / tx-meta via the
-    // existing prewriteBlock path. withTransactionsAndReceipts=false intentionally
+    // existing prewriteBlockRows path. withTransactionsAndReceipts=false intentionally
     // skips the tx/receipt writes that would otherwise go to m_blockStorage; we
     // route them through the same `storage` below to keep the commit atomic.
-    co_await prewriteBlock(ledger, blockTxs, block, /*withTransactionsAndReceipts=*/false, storage,
-        blockHashOverride, writeNonces);
+    co_await prewriteBlockRows(ledger, blockTxs, block, /*withTransactionsAndReceipts=*/false,
+        storage, blockHashOverride, writeNonces);
 
     auto txSize = std::max(block->transactionsSize(), block->transactionsMetaDataSize());
     if (txSize == 0)
@@ -232,7 +233,7 @@ task::Task<void> tag_invoke(ledger::tag_t<prewriteBlockToBuffer> /*unused*/,
 
     // SYS_HASH_2_TX — encoded transactions keyed by tx hash, deduped by the
     // storeToBackend flag (same shared logic as storeTransactionsAndReceipts /
-    // asyncPreStoreBlockTxs); txs already persisted are skipped.
+    // preStoreBlockTxs); txs already persisted are skipped.
     for (auto& pending : encodeUnsavedBlockTransactions(block, blockTxs))
     {
         storage::Entry txEntry;
@@ -269,13 +270,12 @@ task::Task<std::vector<bcos::crypto::HashType>> getBlockTransactionHashList(
     auto txs = txsEntry->get();
     auto blockWithTxs =
         blockFactory.createBlock(bcos::bytesConstRef((bcos::byte*)txs.data(), txs.size()));
-    auto hashes = blockWithTxs->transactionHashes() | ::ranges::to<std::vector>();
+    auto hashes = blockWithTxs->transactionHashes() | std::ranges::to<std::vector>();
     LEDGER_LOG(TRACE) << "Get transactions hash list success, size:" << hashes.size();
     co_return hashes;
 }
 
-// Raw-byte-string flavor (NOT hex) of the hash list above — the form the deleted
-// Ledger::asyncGetBlockTransactionHashes returned; callers feed the strings back as
+// Raw-byte-string flavor (NOT hex) of the hash list above; callers feed the strings back as
 // SYS_HASH_2_TX / SYS_HASH_2_RECEIPT row keys.
 task::Task<std::vector<std::string>> getBlockTransactionHashStrings(
     storage2::ReadableStorage<executor_v1::StateKeyView> auto& storage,
@@ -293,7 +293,7 @@ task::Task<std::vector<std::string>> getBlockTransactionHashStrings(
 // Shared two-storage block assembly. The header / tx-hash list / archived-number rows live
 // in the state storage (@p metaStorage), while the SYS_HASH_2_TX / SYS_HASH_2_RECEIPT rows
 // live in the block storage (@p dataStorage) — the same object unless the node runs with a
-// separate block storage (enableSeparateBlockAndState). Ledger::asyncGetBlockDataByNumber
+// separate block storage (enableSeparateBlockAndState). Ledger::getBlockDataByNumber
 // passes {m_stateStorage, getBlockStorage()}; the single-storage tag_invoke below passes the
 // same storage for both so the block assembly stays in exactly one place.
 task::Task<protocol::Block::Ptr> getBlockDataFromStorages(
@@ -355,7 +355,7 @@ task::Task<protocol::Block::Ptr> getBlockDataFromStorages(
         if ((_blockFlag & TRANSACTIONS) != 0)
         {
             auto transactions = co_await storage2::readSome(
-                dataStorage, hashes | ::ranges::views::transform([](auto& hash) {
+                dataStorage, hashes | std::ranges::views::transform([](auto& hash) {
                     return executor_v1::StateKeyView{
                         SYS_HASH_2_TX, bcos::concepts::bytebuffer::toView(hash)};
                 }));
@@ -380,7 +380,7 @@ task::Task<protocol::Block::Ptr> getBlockDataFromStorages(
         if ((_blockFlag & RECEIPTS) != 0)
         {
             auto receipts = co_await storage2::readSome(
-                dataStorage, ::ranges::views::transform(hashes, [](auto& hash) {
+                dataStorage, std::ranges::views::transform(hashes, [](auto& hash) {
                     return executor_v1::StateKeyView{
                         SYS_HASH_2_RECEIPT, bcos::concepts::bytebuffer::toView(hash)};
                 }));
@@ -388,7 +388,7 @@ task::Task<protocol::Block::Ptr> getBlockDataFromStorages(
             {
                 if (!receiptEntry)
                 {
-                    // Same fail-closed contract as the base asyncBatchGetReceipts path.
+                    // Same fail-closed contract as the batchGetReceipts path.
                     BOOST_THROW_EXCEPTION(
                         BCOS_ERROR(LedgerError::GetStorageError, "missing SYS_HASH_2_RECEIPT row"));
                 }
@@ -436,7 +436,7 @@ task::Task<TransactionCount> tag_invoke(ledger::tag_t<getTransactionCount> /*unu
         SYS_KEY_TOTAL_TRANSACTION_COUNT, SYS_KEY_TOTAL_FAILED_TRANSACTION, SYS_KEY_CURRENT_NUMBER};
 
     auto entries = co_await storage2::readSome(
-        storage, keys | ::ranges::views::transform([](std::string_view key) {
+        storage, keys | std::ranges::views::transform([](std::string_view key) {
             return executor_v1::StateKeyView{SYS_CURRENT_STATE, key};
         }));
 
@@ -520,12 +520,12 @@ inline void applyLedgerConfig(ledger::LedgerConfig& ledgerConfig,
     {
         ledgerConfig.setBaseFeePerGas(headBaseFee);
     }
-    ledgerConfig.setConsensusNodeList(::ranges::views::filter(nodeList, [](auto const& node) {
+    ledgerConfig.setConsensusNodeList(std::ranges::views::filter(nodeList, [](auto const& node) {
         return node.type == consensus::Type::consensus_sealer;
-    }) | ::ranges::to<std::vector>());
-    ledgerConfig.setObserverNodeList(::ranges::views::filter(nodeList, [](auto const& node) {
+    }) | std::ranges::to<std::vector>());
+    ledgerConfig.setObserverNodeList(std::ranges::views::filter(nodeList, [](auto const& node) {
         return node.type == consensus::Type::consensus_observer;
-    }) | ::ranges::to<std::vector>());
+    }) | std::ranges::to<std::vector>());
 
     if (auto txLimitConfig = sysConfig.get(ledger::SystemConfig::tx_count_limit))
     {
@@ -574,9 +574,10 @@ inline void applyLedgerConfig(ledger::LedgerConfig& ledgerConfig,
         std::string(enableRPBFT ? ledger::RPBFT_CONSENSUS_TYPE : ledger::PBFT_CONSENSUS_TYPE));
     if (enableRPBFT)
     {
-        ledgerConfig.setCandidateSealerNodeList(::ranges::views::filter(nodeList, [](auto& node) {
-            return node.type == consensus::Type::consensus_candidate_sealer;
-        }) | ::ranges::to<std::vector>());
+        ledgerConfig
+            .setCandidateSealerNodeList(std::ranges::views::filter(nodeList, [](auto& node) {
+                return node.type == consensus::Type::consensus_candidate_sealer;
+            }) | std::ranges::to<std::vector>());
 
         auto epochSealer =
             sysConfig.getOrDefault(ledger::SystemConfig::feature_rpbft_epoch_sealer_num,
@@ -739,6 +740,19 @@ task::Task<Features> tag_invoke(ledger::tag_t<getFeatures> /*unused*/, LedgerInt
 task::Task<bool> tag_invoke(ledger::tag_t<getFeature> /*unused*/, LedgerInterface& ledger,
     ledger::Features::Flag flag, protocol::BlockNumber blockNumber);
 
+template <class Storage>
+task::Task<protocol::TransactionReceipt::Ptr> tag_invoke(ledger::tag_t<getReceipt>,
+    Storage& storage, crypto::HashType const& hash, protocol::BlockFactory& blockFactory)
+{
+    auto entry = co_await storage2::readOne(
+        storage, executor_v1::StateKeyView{SYS_HASH_2_RECEIPT, concepts::bytebuffer::toView(hash)});
+    if (!entry)
+        co_return nullptr;
+    auto const encoded = entry->get();
+    co_return blockFactory.receiptFactory()->createReceipt(
+        bytesConstRef(reinterpret_cast<byte const*>(encoded.data()), encoded.size()));
+}
+
 task::Task<protocol::TransactionReceipt::Ptr> tag_invoke(
     ledger::tag_t<getReceipt>, LedgerInterface& ledger, crypto::HashType const& txHash);
 
@@ -831,7 +845,7 @@ task::Task<consensus::ConsensusNodeList> tag_invoke(ledger::tag_t<getNodeList> /
 
     auto ledgerConsensusNodeList = decodeConsensusList(nodeListEntry->get());
     consensus::ConsensusNodeList nodes =
-        ledgerConsensusNodeList | ::ranges::views::transform([](auto const& node) {
+        ledgerConsensusNodeList | std::ranges::views::transform([](auto const& node) {
             auto nodeIDBin = fromHex(node.nodeID);
             crypto::NodeIDPtr nodeID = std::make_shared<crypto::KeyImpl>(nodeIDBin);
             auto type = magic_enum::enum_cast<consensus::Type>(node.type);
@@ -845,14 +859,14 @@ task::Task<consensus::ConsensusNodeList> tag_invoke(ledger::tag_t<getNodeList> /
                 node.voteWeight.template convert_to<uint64_t>(), 0,
                 boost::lexical_cast<protocol::BlockNumber>(node.enableNumber)};
         }) |
-        ::ranges::to<std::vector>();
+        std::ranges::to<std::vector>();
 
     auto entries = co_await storage2::readSome(
-        storage, ::ranges::views::transform(nodes, [](auto const& node) {
+        storage, std::ranges::views::transform(nodes, [](auto const& node) {
             std::string_view extraKey{node.nodeID->constData(), node.nodeID->size()};
             return executor_v1::StateKeyView{SYS_CONSENSUS, extraKey};
         }));
-    for (auto&& [node, entry] : ::ranges::views::zip(nodes, entries))
+    for (auto&& [node, entry] : std::ranges::views::zip(nodes, entries))
     {
         if (entry)
         {
@@ -868,23 +882,23 @@ task::Task<consensus::ConsensusNodeList> tag_invoke(ledger::tag_t<getNodeList> /
 
 task::Task<void> tag_invoke(ledger::tag_t<setNodeList> /*unused*/,
     storage2::ReadableStorage<executor_v1::StateKey> auto& storage,
-    ::ranges::input_range auto&& nodeList, bool forceSet = false)
+    std::ranges::input_range auto&& nodeList, bool forceSet = false)
 {
     LEDGER_LOG(DEBUG) << "SetNodeList request";
-    auto ledgerNodeList = ::ranges::views::transform(nodeList, [&](auto const& node) {
+    auto ledgerNodeList = std::ranges::views::transform(nodeList, [&](auto const& node) {
         ledger::ConsensusNode ledgerNode{.nodeID = node.nodeID->hex(),
             .voteWeight = node.voteWeight,
             .type = std::string(magic_enum::enum_name(node.type)),
             .enableNumber = boost::lexical_cast<std::string>(node.enableNumber)};
         return ledgerNode;
-    }) | ::ranges::to<std::vector>();
+    }) | std::ranges::to<std::vector>();
     auto nodeListEntry = encodeConsensusList(ledgerNodeList);
     co_await storage2::writeOne(storage, executor_v1::StateKey{SYS_CONSENSUS, "key"},
         storage::Entry(std::move(nodeListEntry)));
 
-    auto tarsNodeList = ::ranges::views::filter(nodeList, [&](auto const& node) {
+    auto tarsNodeList = std::ranges::views::filter(nodeList, [&](auto const& node) {
         return forceSet || node.termWeight > 0;
-    }) | ::ranges::views::transform([](auto const& node) {
+    }) | std::ranges::views::transform([](auto const& node) {
         bcostars::ConsensusNode tarsConsensusNode;
         tarsConsensusNode.nodeID.assign(
             node.nodeID->constData(), node.nodeID->constData() + node.nodeID->size());
@@ -893,11 +907,11 @@ task::Task<void> tag_invoke(ledger::tag_t<setNodeList> /*unused*/,
         tarsConsensusNode.termWeight = node.termWeight;
         tarsConsensusNode.enableNumber = node.enableNumber;
         return tarsConsensusNode;
-    }) | ::ranges::to<std::vector>();
+    }) | std::ranges::to<std::vector>();
     if (!tarsNodeList.empty())
     {
         co_await storage2::writeSome(
-            storage, ::ranges::views::transform(tarsNodeList, [](auto const& node) {
+            storage, std::ranges::views::transform(tarsNodeList, [](auto const& node) {
                 bytes data;
                 concepts::serialize::encode(node, data);
                 return std::make_tuple(

@@ -19,6 +19,7 @@
  */
 
 #include "EngineEndpoint.h"
+#include "bcos-rpc/web3jsonrpc/utils/CanonicalReads.h"
 #include "bcos-rpc/web3jsonrpc/utils/RpcChainPolicy.h"
 #include "include/BuildInfo.h"
 #include <bcos-codec/rlp/RLPDecode.h>
@@ -42,6 +43,7 @@
 #include <bcos-utilities/Error.h>
 #include <algorithm>
 #include <exception>
+#include <optional>
 #include <string_view>
 
 using namespace bcos;
@@ -465,14 +467,16 @@ task::Task<void> EngineEndpoint::handleNewPayload(
     buildJsonContent(result, response);
 }
 
-task::Task<Json::Value> EngineEndpoint::payloadBodyAtNumber(protocol::BlockNumber number)
+task::Task<Json::Value> EngineEndpoint::payloadBodyAtNumber(
+    protocol::BlockNumber number, engine::OpCanonicalReader::HeadReadView const* view)
 {
-    auto const& ledger = m_nodeService->ledger();
     protocol::Block::Ptr block;
     try
     {
-        block = co_await ledger::getBlockData(
-            *ledger, number, bcos::ledger::HEADER | bcos::ledger::TRANSACTIONS);
+        constexpr auto flags = bcos::ledger::HEADER | bcos::ledger::TRANSACTIONS;
+        auto read = view ? blockInView(*view, number, flags) :
+                           canonicalBlockByNumber(*m_nodeService, number, flags);
+        block = co_await std::move(read);
     }
     catch (std::exception const&)
     {
@@ -480,6 +484,17 @@ task::Task<Json::Value> EngineEndpoint::payloadBodyAtNumber(protocol::BlockNumbe
         // GetBlockByNumber-miss path — not an RPC error.
         co_return Json::nullValue;
     }
+    if (!block)
+    {
+        co_return Json::nullValue;
+    }
+    co_return co_await payloadBodyOf(block);
+}
+
+task::Task<Json::Value> EngineEndpoint::payloadBodyOf(protocol::Block::Ptr const& block)
+{
+    auto const number = block->blockHeader()->number();
+    auto const& ledger = m_nodeService->ledger();
 
     Json::Value body(Json::objectValue);
     Json::Value transactions(Json::arrayValue);
@@ -576,28 +591,31 @@ task::Task<void> EngineEndpoint::getPayloadBodiesByHashV1(
             "engine_getPayloadBodiesByHashV1: requested count too large: " +
                 std::to_string(hashes.size())));
     }
-    auto const& ledger = m_nodeService->ledger();
     Json::Value result(Json::arrayValue);
     for (auto const& hashValue : hashes)
     {
         // parseH256 maps malformed hex / wrong length to -32602.
         auto const blockHash = parseH256(
             hashValue.isString() ? std::string_view(hashValue.asString()) : std::string_view());
-        protocol::BlockNumber number = -1;
+        protocol::Block::Ptr block;
         try
         {
-            number = co_await ledger::getBlockNumber(*ledger, crypto::HashType(blockHash));
+            // By hash, any branch: an OP window block (a replaced sibling too) resolves like
+            // eth_getBlockByHash; the ledger for finalized ones. payloadBodyOf renders an
+            // empty withdrawals array for Canyon+ OP blocks.
+            block = co_await canonicalBlockByHash(*m_nodeService, crypto::HashType(blockHash),
+                bcos::ledger::HEADER | bcos::ledger::TRANSACTIONS);
         }
         catch (std::exception const&)
         {
             // A lookup fault on an unknown hash reads as "not found" below.
         }
-        if (number < 0)
+        if (!block)
         {
             result.append(Json::nullValue);
             continue;
         }
-        result.append(co_await payloadBodyAtNumber(number));
+        result.append(co_await payloadBodyOf(block));
     }
     buildJsonContent(result, response);
 }
@@ -624,8 +642,12 @@ task::Task<void> EngineEndpoint::getPayloadBodiesByRangeV1(
             "engine_getPayloadBodiesByRangeV1: requested count too large: " +
                 std::to_string(count)));
     }
-    auto const& ledger = m_nodeService->ledger();
-    auto const head = co_await ledger::getCurrentBlockNumber(*ledger);
+    std::optional<engine::OpCanonicalReader::HeadReadView> view;
+    if (auto const& reader = m_nodeService->opCanonicalReader())
+    {
+        view.emplace(co_await reader->captureHeadView());
+    }
+    auto const head = view ? view->head : co_await canonicalLatestNumber(*m_nodeService);
     Json::Value result(Json::arrayValue);
     // A range beyond the latest block answers an empty array (no trailing nulls); the
     // start <= head guard also keeps start + count - 1 from overflowing.
@@ -634,7 +656,8 @@ task::Task<void> EngineEndpoint::getPayloadBodiesByRangeV1(
         auto const last = std::min(start + count - 1, static_cast<uint64_t>(head));
         for (auto number = start; number <= last; ++number)
         {
-            result.append(co_await payloadBodyAtNumber(static_cast<protocol::BlockNumber>(number)));
+            result.append(co_await payloadBodyAtNumber(
+                static_cast<protocol::BlockNumber>(number), view ? &*view : nullptr));
         }
     }
     buildJsonContent(result, response);

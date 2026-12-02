@@ -31,9 +31,8 @@
 #include <concepts>
 #include <deque>
 #include <functional>
-#include <range/v3/view/filter.hpp>
-#include <range/v3/view/map.hpp>
-#include <range/v3/view/zip.hpp>
+#include <range/v3/view/indirect.hpp>
+#include <ranges>
 #include <type_traits>
 #include <variant>
 
@@ -61,16 +60,16 @@ std::optional<Value> getValue(auto& input)
 
 template <class KeyType, class ValueType>
 task::Task<bool> fillMissingValues(
-    auto& storage, ::ranges::input_range auto& keys, ::ranges::input_range auto& values)
+    auto& storage, std::ranges::input_range auto& keys, std::ranges::input_range auto& values)
 {
     using StoreKeyType =
-        std::conditional_t<std::is_lvalue_reference_v<::ranges::range_value_t<decltype(keys)>>,
+        std::conditional_t<std::is_lvalue_reference_v<std::ranges::range_value_t<decltype(keys)>>,
             std::reference_wrapper<KeyType>, KeyType>;
 
     std::vector<
         std::pair<StoreKeyType, std::reference_wrapper<storage2::StorageValueType<ValueType>>>>
         missingKeyValues;
-    for (auto&& [key, value] : ::ranges::views::zip(std::forward<decltype(keys)>(keys), values))
+    for (auto&& [key, value] : std::ranges::views::zip(std::forward<decltype(keys)>(keys), values))
     {
         if (std::holds_alternative<storage2::NOT_EXISTS_TYPE>(value))
         {
@@ -81,20 +80,20 @@ task::Task<bool> fillMissingValues(
     auto gotValues =
         co_await [&]() -> task::Task<std::vector<storage2::StorageValueType<ValueType>>> {
         if constexpr (task::IsAwaitable<decltype(storage.readSomeRaw(
-                          ::ranges::views::keys(missingKeyValues)))>)
+                          std::ranges::views::keys(missingKeyValues)))>)
         {
-            co_return co_await storage.readSomeRaw(::ranges::views::keys(missingKeyValues));
+            co_return co_await storage.readSomeRaw(std::ranges::views::keys(missingKeyValues));
         }
         else
         {
-            co_return storage.readSomeRaw(::ranges::views::keys(missingKeyValues));
+            co_return storage.readSomeRaw(std::ranges::views::keys(missingKeyValues));
         }
     }();
 
-    auto gotSize = ::ranges::size(gotValues);
+    auto gotSize = std::ranges::size(gotValues);
     size_t count = 0;
     for (auto&& [from, to] :
-        ::ranges::views::zip(gotValues, ::ranges::views::values(missingKeyValues)))
+        std::ranges::views::zip(gotValues, std::ranges::views::values(missingKeyValues)))
     {
         if (!std::holds_alternative<storage2::NOT_EXISTS_TYPE>(from))
         {
@@ -121,13 +120,11 @@ public:
     std::deque<std::shared_ptr<MutableStorageType>> m_immutableStorages;
     std::variant<BackendStorage, BackendStorage*> m_backendStorage;
     [[no_unique_address]] std::conditional_t<withCacheStorage,
-        std::reference_wrapper<std::remove_reference_t<CachedStorage>>, std::monostate>
-        m_cacheStorage;
+        std::add_pointer_t<std::remove_reference_t<CachedStorage>>, std::monostate>
+        m_cacheStorage{};
 
-    View(BackendStorage backendStorage)
-        requires(!withCacheStorage)
-      : m_backendStorage(std::move(backendStorage))
-    {}
+    // Owned backend snapshots bypass the mutable, unversioned cache.
+    View(BackendStorage backendStorage) : m_backendStorage(std::move(backendStorage)) {}
     View(BackendStorage* backendStorage)
         requires(!withCacheStorage)
       : m_backendStorage(backendStorage)
@@ -137,14 +134,14 @@ public:
             std::monostate>
             cacheStorage)
         requires(withCacheStorage)
-      : m_backendStorage(std::move(backendStorage)), m_cacheStorage(cacheStorage)
+      : m_backendStorage(std::move(backendStorage)), m_cacheStorage(std::addressof(cacheStorage))
     {}
     View(BackendStorage* backendStorage,
         std::conditional_t<withCacheStorage, std::add_lvalue_reference_t<CachedStorage>,
             std::monostate>
             cacheStorage)
         requires(withCacheStorage)
-      : m_backendStorage(backendStorage), m_cacheStorage(cacheStorage)
+      : m_backendStorage(backendStorage), m_cacheStorage(std::addressof(cacheStorage))
     {}
 
     View(const View&) = delete;
@@ -178,9 +175,9 @@ public:
         return *storage.m_mutableStorage;
     }
 
-    template <::ranges::input_range Keys>
+    template <std::ranges::input_range Keys>
     auto readSomeRaw(Keys keys) -> task::Task<std::vector<storage2::StorageValueType<Value>>>
-        requires ::ranges::sized_range<Keys>
+        requires std::ranges::sized_range<Keys>
     {
         auto keySize = static_cast<size_t>(keys.size());
         std::vector<storage2::StorageValueType<Value>> values(keySize);
@@ -202,8 +199,9 @@ public:
 
         if constexpr (withCacheStorage)
         {
-            if (co_await fillMissingValues<typename View::Key, typename View::Value>(
-                    m_cacheStorage.get(), keys, values))
+            if (m_cacheStorage &&
+                co_await fillMissingValues<typename View::Key, typename View::Value>(
+                    *m_cacheStorage, keys, values))
             {
                 co_return values;
             }
@@ -214,10 +212,10 @@ public:
         co_return values;
     }
 
-    template <::ranges::input_range Keys>
+    template <std::ranges::input_range Keys>
     auto readSomeRaw(Keys keys, auto... tags)
         -> task::Task<std::vector<storage2::StorageValueType<Value>>>
-        requires ::ranges::sized_range<Keys>
+        requires std::ranges::sized_range<Keys>
     {
         constexpr bool bypassMultiLayer = contains_tag_v<BYPASS_MULTILAYER_TYPE, decltype(tags)...>;
         if constexpr (bypassMultiLayer)
@@ -234,7 +232,10 @@ public:
 
             if constexpr (withCacheStorage)
             {
-                co_return co_await m_cacheStorage.get().readSomeRaw(std::move(keys));
+                if (m_cacheStorage)
+                {
+                    co_return co_await m_cacheStorage->readSomeRaw(std::move(keys));
+                }
             }
 
             co_return co_await backendStorageRef().readSomeRaw(std::move(keys));
@@ -267,10 +268,13 @@ public:
 
         if constexpr (withCacheStorage)
         {
-            if (auto value = co_await m_cacheStorage.get().readOneRaw(key);
-                !std::holds_alternative<storage2::NOT_EXISTS_TYPE>(value))
+            if (m_cacheStorage)
             {
-                co_return value;
+                if (auto value = co_await m_cacheStorage->readOneRaw(key);
+                    !std::holds_alternative<storage2::NOT_EXISTS_TYPE>(value))
+                {
+                    co_return value;
+                }
             }
         }
 
@@ -294,7 +298,10 @@ public:
 
             if constexpr (withCacheStorage)
             {
-                co_return co_await m_cacheStorage.get().readOneRaw(key);
+                if (m_cacheStorage)
+                {
+                    co_return co_await m_cacheStorage->readOneRaw(key);
+                }
             }
 
             co_return co_await backendStorageRef().readOneRaw(key);
@@ -305,17 +312,17 @@ public:
         }
     }
 
-    template <::ranges::input_range Keys>
+    template <std::ranges::input_range Keys>
     task::Task<std::vector<std::optional<Value>>> readSome(Keys keys)
     {
         auto values = co_await readSomeRaw(std::move(keys));
-        co_return ::ranges::views::transform(values, [](auto&& value) -> std::optional<Value> {
+        co_return std::ranges::views::transform(values, [](auto&& value) -> std::optional<Value> {
             if (auto entry = std::get_if<Value>(std::addressof(value)))
             {
                 return std::make_optional(std::move(*entry));
             }
             return {};
-        }) | ::ranges::to<std::vector>();
+        }) | std::ranges::to<std::vector>();
     }
 
     auto readOne(const auto& key) -> task::Task<task::AwaitableReturnType<
@@ -341,16 +348,19 @@ public:
 
         if constexpr (withCacheStorage)
         {
-            if (auto value = co_await storage2::readOne(m_cacheStorage.get(), key))
+            if (m_cacheStorage)
             {
-                co_return value;
+                if (auto value = co_await storage2::readOne(*m_cacheStorage, key))
+                {
+                    co_return value;
+                }
             }
         }
 
         co_return co_await storage2::readOne(backendStorageRef(), key);
     }
 
-    task::Task<void> writeSome(::ranges::input_range auto keyValues)
+    task::Task<void> writeSome(std::ranges::input_range auto keyValues)
     {
         co_await storage2::writeSome(mutableStorage(*this), std::move(keyValues));
     }
@@ -371,7 +381,7 @@ public:
             mutableStorage(*this), std::move(key), std::forward<decltype(args)>(args)...);
     }
 
-    task::Task<void> removeSome(::ranges::input_range auto keys, auto&&... args)
+    task::Task<void> removeSome(std::ranges::input_range auto keys, auto&&... args)
     {
         co_await storage2::removeSome(
             mutableStorage(*this), std::move(keys), std::forward<decltype(args)>(args)...);
@@ -388,7 +398,7 @@ public:
         using RangeValue = std::optional<std::tuple<Key, storage2::StorageValueType<Value>>>;
         std::vector<std::tuple<StorageIterator, RangeValue>> m_iterators;
 
-        task::Task<void> forwardIterators(::ranges::range auto iterators)
+        task::Task<void> forwardIterators(std::ranges::range auto iterators)
         {
             for (auto& [variantIterator, item] : iterators)
             {
@@ -424,17 +434,17 @@ public:
             m_iterators.emplace_back(co_await storage2::range(view.backendStorageRef(),
                                          std::forward<decltype(args)>(args)...),
                 RangeValue{});
-            co_await forwardIterators(::ranges::views::all(m_iterators));
+            co_await forwardIterators(std::ranges::views::all(m_iterators));
         }
 
         task::Task<RangeValue> next()
         {
             // Based on merge sort, find the minimum value of all iterators, advance the
             // iterator and return its value
-            auto iterators = m_iterators | ::ranges::views::filter([](auto const& rangeValue) {
+            auto iterators = m_iterators | std::ranges::views::filter([](auto const& rangeValue) {
                 return std::get<1>(rangeValue).has_value();
             });
-            if (::ranges::empty(iterators))
+            if (std::ranges::empty(iterators))
             {
                 co_return {};
             }
@@ -576,6 +586,52 @@ public:
         }
     }
 
+    /// Borrow the same pinned backend as @p pinned, or capture the currently committed version.
+    ViewType forkCommittedSnapshot(ViewType* pinned = nullptr)
+    {
+        if constexpr (requires { m_latestBackend.readSnapshot(); })
+        {
+            auto& backend = pinned ? pinned->backendStorageRef() : m_latestBackend;
+            return ViewType(backend.readSnapshot());
+        }
+        else
+        {
+            return forkCommitted();
+        }
+    }
+
+    ViewType forkChainSnapshot(
+        std::vector<std::shared_ptr<MutableStorageType>> layers, ViewType* pinned = nullptr)
+    {
+        return withLayers(forkCommittedSnapshot(pinned), std::move(layers));
+    }
+
+    /// A view over the committed backend (and cache) plus an EXPLICIT ordered layer list,
+    /// ignoring the anonymous m_storages deque. @p layers is oldest first: layers.front()
+    /// sits directly on the backend, layers.back() is the newest and is read first. Null
+    /// entries are skipped. This is the read/execute view of one chain inside an unfinalized
+    /// block tree (OpScheduler's window, D1 §8.3): sibling branches keep their own layers and
+    /// are invisible to each other because only the requested ancestor chain is stacked.
+    ViewType forkChain(std::vector<std::shared_ptr<MutableStorageType>> layers)
+    {
+        return withLayers(forkCommitted(), std::move(layers));
+    }
+
+private:
+    static ViewType withLayers(
+        ViewType view, std::vector<std::shared_ptr<MutableStorageType>> layers)
+    {
+        for (auto it = layers.rbegin(); it != layers.rend(); ++it)
+        {
+            if (*it)
+            {
+                view.m_immutableStorages.push_back(std::move(*it));
+            }
+        }
+        return view;
+    }
+
+public:
     void pushView(ViewType view)
     {
         if (!view.m_mutableStorage)
@@ -680,6 +736,25 @@ public:
     {
         std::unique_lock mergeLock(m_mergeMutex);
         co_await mergeIntoBackends(fromStorage...);
+    }
+
+    /// Publish the durable block before touching the cache. If cache refresh fails, drop it
+    /// so future non-snapshot reads fall through to disk.
+    task::Task<void> mergeFinalized(auto&... fromStorage)
+    {
+        std::unique_lock mergeLock(m_mergeMutex);
+        co_await storage2::merge(m_latestBackend, fromStorage...);
+        if constexpr (withCacheStorage)
+        {
+            try
+            {
+                co_await storage2::merge(m_cacheStorage.get(), fromStorage...);
+            }
+            catch (...)
+            {
+                m_cacheStorage.get().clear();
+            }
+        }
     }
 
     /// Cache-layer read (nullopt when this composition has no cache layer — a caller

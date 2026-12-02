@@ -14,7 +14,6 @@
 #include <opstack-executor/OpExecutionPolicy.h>
 #include <opstack-executor/OpForkSpec.h>
 #include <opstack-executor/OpScheduler.h>
-#include <opstack-executor/OpSchedulerPolicy.h>
 
 #include <bcos-framework/storage2/MemoryStorage.h>
 #include <bcos-framework/transaction-executor/StateKey.h>
@@ -50,7 +49,7 @@ bcos::executor_v1::eth::validateTransaction<MutableStorage, bcos::executor_v1::o
     bcos::executor_v1::eth::EthereumState<MutableStorage>&,
     bcos::executor_v1::eth::EthBlockInfo const&, bcos::protocol::Transaction const&, evmc_revision,
     int64_t, int64_t, bcos::executor_v1::eth::EthCallParams const&,
-    bcos::executor_v1::opstack::OpPolicy const&);
+    bcos::executor_v1::opstack::OpPolicy const&, std::optional<uint64_t>);
 
 template bcos::task::Task<bcos::protocol::TransactionReceipt::Ptr>
 bcos::executor_v1::eth::runTransaction<MutableStorage, bcos::executor_v1::opstack::OpPolicy>(
@@ -59,7 +58,8 @@ bcos::executor_v1::eth::runTransaction<MutableStorage, bcos::executor_v1::opstac
     bcos::protocol::Transaction const&, evmc_revision, evmc::VM&,
     bcos::executor_v1::eth::EthTxProperties const&, uint64_t,
     bcos::executor_v1::eth::EthCallParams const&, bcos::protocol::TransactionReceiptFactory const&,
-    int64_t, bcos::executor_v1::opstack::OpPolicy const&);
+    int64_t, bcos::executor_v1::opstack::OpPolicy const&,
+    bcos::executor_v1::eth::EthereumCallTracer*);
 
 template bcos::task::Task<bcos::executor_v1::opstack::OpFeeParams>
 bcos::executor_v1::opstack::loadOpFeeParamsAsync<MutableStorage>(MutableStorage&);

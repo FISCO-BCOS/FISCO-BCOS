@@ -12,6 +12,7 @@
 #include <boost/throw_exception.hpp>
 #include <memory>
 #include <range/v3/view/chunk.hpp>
+#include <ranges>
 #include <variant>
 
 namespace bcos::storage2::rocksdb
@@ -39,6 +40,8 @@ private:
     std::variant<std::reference_wrapper<::rocksdb::DB>, std::unique_ptr<::rocksdb::DB>> m_rocksDB;
     [[no_unique_address]] KeyResolver m_keyResolver;
     [[no_unique_address]] ValueResolver m_valueResolver;
+    using Snapshot = std::shared_ptr<const ::rocksdb::Snapshot>;
+    Snapshot m_snapshot;
 
     ::rocksdb::DB& rocksDBRef() noexcept
     {
@@ -55,6 +58,29 @@ private:
                 }
             },
             m_rocksDB);
+    }
+
+    Snapshot pinSnapshot()
+    {
+        if (m_snapshot)
+        {
+            return m_snapshot;
+        }
+        auto& db = rocksDBRef();
+        auto const* snapshot = db.GetSnapshot();
+        if (!snapshot)
+        {
+            BOOST_THROW_EXCEPTION(RocksDBException{} << errinfo_comment("Could not pin snapshot"));
+        }
+        return Snapshot(
+            snapshot, [&db](const ::rocksdb::Snapshot* pinned) { db.ReleaseSnapshot(pinned); });
+    }
+
+    ::rocksdb::ReadOptions readOptions() const
+    {
+        ::rocksdb::ReadOptions options;
+        options.snapshot = m_snapshot.get();
+        return options;
     }
 
 public:
@@ -77,6 +103,14 @@ public:
     ::rocksdb::DB& rocksDB() noexcept { return rocksDBRef(); }
     ::rocksdb::DB const& rocksDB() const noexcept { return rocksDBRef(); }
 
+    /// Point-in-time reads over a borrowed DB. The DB must outlive the returned handle.
+    RocksDBStorage2 readSnapshot()
+    {
+        RocksDBStorage2 storage(rocksDBRef(), m_keyResolver, m_valueResolver);
+        storage.m_snapshot = pinSnapshot();
+        return storage;
+    }
+
     // Helper: encode an item into a std::string via the resolver's sink-based encode.
     // NOTE: This allocates a std::string for RocksDB Slice compatibility on read
     // paths (readSomeRaw / readOneRaw / range).  Zero-copy optimization in this PR
@@ -92,25 +126,25 @@ public:
         return buffer;
     }
 
-    auto readSomeRaw(::ranges::input_range auto keys, auto&&... /*args*/)
+    auto readSomeRaw(std::ranges::input_range auto keys, auto&&... /*args*/)
         -> task::Task<std::vector<StorageValueType<ValueType>>>
     {
-        auto encodedKeys = keys | ::ranges::views::transform([&](auto&& key) {
+        auto encodedKeys = keys | std::ranges::views::transform([&](auto&& key) {
             return encodeToBuffer(m_keyResolver, std::forward<decltype(key)>(key));
-        }) | ::ranges::to<std::vector>();
+        }) | std::ranges::to<std::vector>();
 
-        std::vector<::rocksdb::PinnableSlice> results(::ranges::size(encodedKeys));
-        std::vector<::rocksdb::Status> status(::ranges::size(encodedKeys));
+        std::vector<::rocksdb::PinnableSlice> results(std::ranges::size(encodedKeys));
+        std::vector<::rocksdb::Status> status(std::ranges::size(encodedKeys));
 
-        auto rocksDBKeys = encodedKeys | ::ranges::views::transform([](const auto& encodedKey) {
-            return ::rocksdb::Slice(::ranges::data(encodedKey), ::ranges::size(encodedKey));
-        }) | ::ranges::to<std::vector>();
-        rocksDBRef().MultiGet(::rocksdb::ReadOptions(), rocksDBRef().DefaultColumnFamily(),
-            rocksDBKeys.size(), rocksDBKeys.data(), results.data(), status.data());
+        auto rocksDBKeys = encodedKeys | std::ranges::views::transform([](const auto& encodedKey) {
+            return ::rocksdb::Slice(std::ranges::data(encodedKey), std::ranges::size(encodedKey));
+        }) | std::ranges::to<std::vector>();
+        rocksDBRef().MultiGet(readOptions(), rocksDBRef().DefaultColumnFamily(), rocksDBKeys.size(),
+            rocksDBKeys.data(), results.data(), status.data());
 
         auto values =
-            ::ranges::views::zip(results, status) |
-            ::ranges::views::transform([&](auto tuple) -> StorageValueType<ValueType> {
+            std::ranges::views::zip(results, status) |
+            std::ranges::views::transform([&](auto tuple) -> StorageValueType<ValueType> {
                 auto& [result, status] = tuple;
                 if (!status.ok())
                 {
@@ -123,7 +157,7 @@ public:
                 }
                 return {m_valueResolver.decode(result.ToStringView())};
             }) |
-            ::ranges::to<std::vector>();
+            std::ranges::to<std::vector>();
         co_return values;
     }
 
@@ -133,8 +167,9 @@ public:
 
         auto encodedKey = encodeToBuffer(m_keyResolver, std::move(key));
         ::rocksdb::PinnableSlice result;
-        auto status = rocksDBRef().Get(::rocksdb::ReadOptions(), rocksDBRef().DefaultColumnFamily(),
-            ::rocksdb::Slice(::ranges::data(encodedKey), ::ranges::size(encodedKey)), &result);
+        auto status = rocksDBRef().Get(readOptions(), rocksDBRef().DefaultColumnFamily(),
+            ::rocksdb::Slice(std::ranges::data(encodedKey), std::ranges::size(encodedKey)),
+            &result);
 
         if (!status.ok())
         {
@@ -149,17 +184,19 @@ public:
         co_return StorageValueType<ValueType>{m_valueResolver.decode(result.ToStringView())};
     }
 
-    auto readSome(::ranges::input_range auto keys, auto&&... args)
+    auto readSome(std::ranges::input_range auto keys, auto&&... args)
         -> task::Task<std::vector<std::optional<ValueType>>>
     {
         auto values = co_await readSomeRaw(std::move(keys), std::forward<decltype(args)>(args)...);
-        co_return ::ranges::views::transform(values, [](auto&& value) -> std::optional<ValueType> {
-            if (auto* entry = std::get_if<ValueType>(std::addressof(value)))
-            {
-                return std::make_optional(std::move(*entry));
-            }
-            return {};
-        }) | ::ranges::to<std::vector>();
+        co_return std::ranges::views::transform(values,
+            [](auto&& value) -> std::optional<ValueType> {
+                if (auto* entry = std::get_if<ValueType>(std::addressof(value)))
+                {
+                    return std::make_optional(std::move(*entry));
+                }
+                return {};
+            }) |
+            std::ranges::to<std::vector>();
     }
 
     auto readOne(auto key, auto&&... args) -> task::Task<std::optional<ValueType>>
@@ -172,7 +209,7 @@ public:
         co_return std::nullopt;
     }
 
-    task::Immediate<void> writeSome(::ranges::input_range auto keyValues)
+    task::Immediate<void> writeSome(std::ranges::input_range auto keyValues)
     {
         ::rocksdb::WriteBatch writeBatch;
         for (auto&& [key, value] : keyValues)
@@ -224,10 +261,10 @@ public:
 
     task::Immediate<void> removeOne(auto const& key, auto&&... /*args*/)
     {
-        return removeSome(::ranges::single_view(key));
+        return removeSome(std::ranges::single_view(key));
     }
 
-    task::Immediate<void> removeSome(::ranges::input_range auto keys)
+    task::Immediate<void> removeSome(std::ranges::input_range auto keys)
     {
         ::rocksdb::WriteBatch writeBatch;
 
@@ -302,41 +339,24 @@ public:
     class Iterator
     {
     private:
-        const ::rocksdb::Snapshot* m_snapshot;
+        Snapshot m_snapshot;
         std::unique_ptr<::rocksdb::Iterator> m_iterator;
         RocksDBStorage2* m_storage;
 
     public:
         Iterator(const Iterator&) = delete;
-        Iterator(Iterator&& iterator) noexcept
-          : m_snapshot(iterator.m_snapshot),
-            m_iterator(std::move(iterator.m_iterator)),
-            m_storage(iterator.m_storage)
-        {
-            iterator.m_snapshot = nullptr;
-            iterator.m_storage = nullptr;
-        }
+        Iterator(Iterator&&) noexcept = default;
         Iterator& operator=(const Iterator&) = delete;
         Iterator& operator=(Iterator&& iterator) noexcept
         {
-            m_snapshot = iterator.m_snapshot;
             m_iterator = std::move(iterator.m_iterator);
+            m_snapshot = std::move(iterator.m_snapshot);
             m_storage = iterator.m_storage;
-            iterator.m_snapshot = nullptr;
-            iterator.m_storage = nullptr;
             return *this;
         }
-        Iterator(const ::rocksdb::Snapshot* snapshot, ::rocksdb::Iterator* iterator,
-            RocksDBStorage2* storage)
-          : m_snapshot(snapshot), m_iterator(iterator), m_storage(storage)
+        Iterator(Snapshot snapshot, ::rocksdb::Iterator* iterator, RocksDBStorage2* storage)
+          : m_snapshot(std::move(snapshot)), m_iterator(iterator), m_storage(storage)
         {}
-        ~Iterator() noexcept
-        {
-            if (m_snapshot != nullptr && m_storage != nullptr)
-            {
-                m_storage->rocksDBRef().ReleaseSnapshot(m_snapshot);
-            }
-        }
 
         auto next()
         {
@@ -355,9 +375,9 @@ public:
     static task::Immediate<Iterator> rangeImpl(
         RocksDBStorage2& storage, const ::rocksdb::Slice* startSlice = nullptr)
     {
-        const auto* snapshot = storage.rocksDBRef().GetSnapshot();
+        auto snapshot = storage.pinSnapshot();
         ::rocksdb::ReadOptions readOptions;
-        readOptions.snapshot = snapshot;
+        readOptions.snapshot = snapshot.get();
         auto* iterator = storage.rocksDBRef().NewIterator(readOptions);
         if (startSlice != nullptr)
         {
@@ -367,7 +387,7 @@ public:
         {
             iterator->SeekToFirst();
         }
-        return Iterator{snapshot, iterator, std::addressof(storage)};
+        return Iterator{std::move(snapshot), iterator, std::addressof(storage)};
     }
 
     task::Immediate<Iterator> range() { return rangeImpl(*this); }
@@ -375,7 +395,7 @@ public:
     task::Immediate<Iterator> range(storage2::RANGE_SEEK_TYPE /*unused*/, auto&& startKey)
     {
         auto encodedKey = encodeToBuffer(m_keyResolver, startKey);
-        ::rocksdb::Slice slice(::ranges::data(encodedKey), ::ranges::size(encodedKey));
+        ::rocksdb::Slice slice(std::ranges::data(encodedKey), std::ranges::size(encodedKey));
         return rangeImpl(*this, std::addressof(slice));
     }
 };

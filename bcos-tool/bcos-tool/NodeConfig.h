@@ -19,6 +19,7 @@
  * @date 2021-06-10
  */
 #pragma once
+#include "bcos-framework/engine/Constants.h"
 #include "bcos-framework/ledger/GenesisConfig.h"
 #include "bcos-framework/ledger/LedgerConfig.h"
 #include "bcos-framework/security/CloudKmsType.h"
@@ -62,6 +63,10 @@ struct EngineRpcConfig
     int32_t clockSkewSecs = 60;
     bool enableMinerApi = false;
     bool enableDebugApi = false;
+    bool enableTraceApi = false;
+    // OP lane only: how many blocks newPayload may sit above the finalized (backend) tip before
+    // it answers SYNCING. Range [16, 4096].
+    std::int64_t unfinalizedWindow = engine::c_defaultUnfinalizedWindow;
 };
 
 class NodeConfig
@@ -157,6 +162,8 @@ public:
     std::string const& blockDBPath() const;
     std::string const& storageType() const;
     size_t keyPageSize() const;
+    bool keyPageSizeConfigured() const;
+    void setKeyPageSize(size_t _keyPageSize);
     int maxWriteBufferNumber() const;
     bool enableStatistics() const;
     int maxBackgroundJobs() const;
@@ -219,6 +226,8 @@ public:
     uint16_t rpcListenPort() const;
     uint32_t rpcFilterTimeout() const;
     uint32_t rpcMaxProcessBlock() const;
+    /// [rpc] filter_max_block_range: the one-shot eth_getLogs / getLogs range cap
+    uint32_t rpcMaxBlockRange() const;
     bool rpcSmSsl() const;
     bool rpcDisableSsl() const;
     /// [rpc] ipc_enable: the local attach socket under storage.data_path (default true)
@@ -230,6 +239,8 @@ public:
     uint16_t web3RpcListenPort() const;
     uint32_t web3FilterTimeout() const;
     uint32_t web3MaxProcessBlock() const;
+    /// [web3_rpc] filter_max_block_range: the one-shot eth_getLogs / eth_getFilterLogs cap
+    uint32_t web3MaxBlockRange() const;
     uint32_t web3BatchRequestSizeLimit() const;
     uint32_t web3HttpBodySizeLimit() const;
     bool web3EnableCors() const;
@@ -274,6 +285,11 @@ public:
     // enable_debug_api); neither reaches the other port.
     bool engineApiDebugApi() const;
     bool enableDebugApi() const;
+    // Read-only call tracing over retained state; no archive requirement, per listener.
+    bool engineApiTraceApi() const;
+    bool enableTraceApi() const;
+    // OP unfinalized window ([engine_rpc] unfinalized_window, see EngineRpcConfig).
+    std::int64_t opUnfinalizedWindow() const;
 
     // The DebugSelfProduce driver's block parameters, from the hidden [debug] section:
     // block_interval (ms, default 1000), produce_empty_blocks (default true), fee_recipient
@@ -305,7 +321,8 @@ public:
     const std::string& ethereumBootnodesFile() const;
     // eth/68 transaction gossip ([ethereum] tx_gossip, default true): dedicated outbound
     // sessions that exchange pooled transactions with bootnode peers and admit what
-    // arrives into the engine mempool. Only meaningful in EL mode.
+    // arrives into the engine mempool. Uses a derived node identity so these sessions
+    // can coexist with block sync. Only meaningful in EL mode.
     bool ethereumTxGossipEnabled() const;
     // path to a file holding the 32-byte secp256k1 node private key (hex, optional
     // 0x prefix); empty => auto-generate a persistent key next to the FISCO node key
@@ -570,7 +587,8 @@ private:
     // storage configuration
     std::string m_storagePath;
     std::string m_storageType = "RocksDB";
-    size_t m_keyPageSize = 10240;
+    size_t m_keyPageSize = 0;
+    bool m_keyPageSizeConfigured = false;
     bool m_enableDBStatistics = false;
     int m_maxWriteBufferNumber = 3;
     int m_maxBackgroundJobs = 3;
@@ -626,6 +644,7 @@ private:
     uint16_t m_rpcListenPort{};
     uint32_t m_rpcFilterTimeout{};
     uint32_t m_rpcMaxProcessBlock{};
+    uint32_t m_rpcMaxBlockRange{};
     bool m_rpcSmSsl{};
     bool m_rpcDisableSsl = false;
     bool m_rpcIpcEnable = true;
@@ -636,6 +655,7 @@ private:
     uint16_t m_web3RpcListenPort{};
     uint32_t m_web3FilterTimeout{};
     uint32_t m_web3MaxProcessBlock{};
+    uint32_t m_web3MaxBlockRange{};
     uint32_t m_web3BatchRequestSizeLimit{};
     uint32_t m_web3HttpBodySizeLimit{};
     // cors config for web3 rpc
@@ -658,6 +678,7 @@ private:
     // config for the Engine API listener ([engine_rpc])
     bool m_enableMinerApi = false;
     bool m_enableDebugApi = false;
+    bool m_enableTraceApi = false;
     EngineRpcConfig m_engineRpc;
 
     // config for the hidden [debug] section (blockDriver() and the DebugSelfProduce driver)

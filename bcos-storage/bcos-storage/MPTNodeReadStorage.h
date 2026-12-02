@@ -31,8 +31,9 @@
 #include <boost/throw_exception.hpp>
 #include <memory>
 #include <optional>
-#include <range/v3/view/transform.hpp>
+#include <ranges>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -73,11 +74,11 @@ public:
         co_return bcos::bytes(raw.begin(), raw.end());
     }
 
-    task::Task<std::vector<std::optional<bcos::bytes>>> readSome(::ranges::input_range auto keys)
+    task::Task<std::vector<std::optional<bcos::bytes>>> readSome(std::ranges::input_range auto keys)
     {
         // One batched read: a proof walk resolves whole node paths at a time.
         auto entries = co_await storage2::readSome(
-            *m_storage, keys | ::ranges::views::transform(
+            *m_storage, keys | std::ranges::views::transform(
                                    [](auto const& key) { return storage2::mptNodeStateKey(key); }));
 
         std::vector<std::optional<bcos::bytes>> values;
@@ -114,7 +115,7 @@ public:
         throwReadOnly();
         co_return;
     }
-    task::Task<void> writeSome(::ranges::input_range auto /*keyValues*/)
+    task::Task<void> writeSome(std::ranges::input_range auto /*keyValues*/)
     {
         throwReadOnly();
         co_return;
@@ -124,7 +125,7 @@ public:
         throwReadOnly();
         co_return;
     }
-    task::Task<void> removeSome(::ranges::input_range auto /*keys*/, auto&&... /*tags*/)
+    task::Task<void> removeSome(std::ranges::input_range auto /*keys*/, auto&&... /*tags*/)
     {
         throwReadOnly();
         co_return;
@@ -145,22 +146,27 @@ private:
     Storage* m_storage;
 };
 
-/// Build the handle NodeService::setMPTNodeReader takes: an AnyStorage<h256, bytes> that
-/// OWNS its MPTNodeReadStorage adapter via an aliasing shared_ptr, so callers manage exactly
-/// one lifetime. The only borrowed piece is @p storage itself (production: the state
-/// backend, owned by the Initializer), which must outlive the returned handle.
+/// Build an owning adapter. An lvalue storage is borrowed, while an rvalue view is moved
+/// into the handle. Supply @p backendOwner if the underlying backend needs to be retained.
 template <class Storage>
 [[nodiscard]] std::shared_ptr<AnyStorage<bcos::h256, bcos::bytes>> makeMPTNodeReader(
-    Storage& storage)
+    Storage&& storage, std::shared_ptr<const void> backendOwner = {})
 {
     struct OwningReader
     {
-        MPTNodeReadStorage<Storage> adapter;
+        std::shared_ptr<const void> backendOwner;
+        Storage storage;
+        MPTNodeReadStorage<std::remove_reference_t<Storage>> adapter;
         std::optional<AnyStorage<bcos::h256, bcos::bytes>> erased;
 
-        explicit OwningReader(Storage& storage) : adapter(storage) { erased.emplace(adapter); }
+        OwningReader(Storage&& s, std::shared_ptr<const void> backend)
+          : backendOwner(std::move(backend)), storage(std::forward<Storage>(s)), adapter(storage)
+        {
+            erased.emplace(adapter);
+        }
     };
-    auto owner = std::make_shared<OwningReader>(storage);
+    auto owner =
+        std::make_shared<OwningReader>(std::forward<Storage>(storage), std::move(backendOwner));
     return {owner, std::addressof(*owner->erased)};
 }
 

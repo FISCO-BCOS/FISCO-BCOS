@@ -29,7 +29,6 @@
 #include <boost/test/tools/old/interface.hpp>
 #include <boost/test/unit_test.hpp>
 #include <memory>
-#include <range/v3/view/zip.hpp>
 using namespace bcos;
 using namespace bcos::protocol;
 using namespace bcos::crypto;
@@ -196,7 +195,7 @@ inline SignatureList fakeSignatureList(SignatureCrypto::Ptr _signImpl,
         auto signature = _signImpl->sign(*keyPair, _hash);
         Signature sig;
         sig.index = sealerIndex++;
-        sig.signature = *signature;
+        sig.signature = signature;
         signatureList.push_back(sig);
     }
     return signatureList;

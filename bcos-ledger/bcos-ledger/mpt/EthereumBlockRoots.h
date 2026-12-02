@@ -26,6 +26,7 @@
 #include "EthTrieRoots.h"
 #include <bcos-codec/rlp/Exceptions.h>
 #include <bcos-crypto/interfaces/crypto/CommonType.h>
+#include <bcos-framework/engine/RawTransactionDispatch.h>  // receiptLeafTypeByte
 #include <bcos-framework/protocol/Transaction.h>
 #include <bcos-framework/protocol/TransactionReceipt.h>
 #include <bcos-rlp-protocol/EthReceipt.h>
@@ -33,7 +34,7 @@
 #include <bcos-utilities/Bloom.h>
 #include <bcos-utilities/Common.h>
 #include <boost/throw_exception.hpp>
-#include <range/v3/range.hpp>
+#include <ranges>
 #include <stdexcept>
 #include <vector>
 
@@ -64,30 +65,36 @@ struct EthereumBlockComputation
 /// @param transactions the executed transactions, parallel to `receipts` by index, supplying
 ///                     the EIP-2718 type per receipt; elements may be Transaction
 ///                     values/references or Transaction::Ptr
-inline h256 calculateEthereumReceiptsRoot(
-    ::ranges::input_range auto const& receipts, ::ranges::input_range auto const& transactions)
+inline h256 calculateEthereumReceiptsRoot(std::ranges::input_range auto const& receipts,
+    std::ranges::input_range auto const& transactions)
 {
     std::vector<uint8_t> txTypes;
-    txTypes.reserve(::ranges::size(transactions));
+    txTypes.reserve(std::ranges::size(transactions));
     for (auto const& transaction : transactions)
     {
-        if constexpr (requires { transaction.web3TypedTxKind(); })
-        {
-            txTypes.push_back(transaction.web3TypedTxKind());
-        }
-        else
-        {
-            txTypes.push_back(transaction->web3TypedTxKind());
-        }
+        // Through the engine helper, next to rawTransactionTypeByte: envelope classification is
+        // that module's decision, so this root and debug_getRawReceipts derive the prefix from the
+        // same place (the signed envelope, not the forgeable tars mirror).
+        auto const& tx = [&]() -> protocol::Transaction const& {
+            if constexpr (requires { transaction.web3TypedTxKind(); })
+            {
+                return transaction;
+            }
+            else
+            {
+                return *transaction;
+            }
+        }();
+        txTypes.push_back(engine::receiptLeafTypeByte(tx));
     }
-    if (txTypes.size() != ::ranges::size(receipts))
+    if (txTypes.size() != std::ranges::size(receipts))
     {
         BOOST_THROW_EXCEPTION(std::runtime_error{
             "calculateEthereumReceiptsRoot: receipt count does not match executed transaction "
             "count"});
     }
     std::vector<bcos::bytes> receiptRlps;
-    receiptRlps.reserve(::ranges::size(receipts));
+    receiptRlps.reserve(std::ranges::size(receipts));
     size_t index = 0;
     for (auto const& receipt : receipts)
     {
@@ -130,12 +137,16 @@ inline h256 calculateEthereumReceiptsRoot(
 ///                        ride along unexecuted, e.g. OP deposit transactions)
 inline task::Task<EthereumBlockComputation> computeEthereumRoots(
     std::vector<protocol::TransactionReceipt::Ptr>& receipts,
-    ::ranges::input_range auto const& transactions,
-    ::ranges::input_range auto const& rawTransactions)
+    std::ranges::input_range auto const& transactions,
+    std::ranges::input_range auto const& rawTransactions)
 {
     EthereumBlockComputation computation;
 
-    // Per-receipt cumulativeGasUsed + logsBloom.
+    // Per-receipt cumulativeGasUsed + logsBloom. Deliberately NOT transactionIndex / logIndex:
+    // those are not committed by receiptsRoot, and storing them would make a node that resyncs
+    // from genesis disagree with one upgraded in place (whose historical rows keep the 0 the
+    // field was written with). The RPC layer derives both from the block's own order when it
+    // serves a receipt, so the field has one meaning everywhere and history needs no migration.
     u256 cumulativeGasUsed;
     for (auto& receipt : receipts)
     {
@@ -152,7 +163,7 @@ inline task::Task<EthereumBlockComputation> computeEthereumRoots(
 
     // txsRoot over the raw EIP-2718 encodings (index-keyed trie).
     std::vector<bcos::bytesConstRef> txRaws;
-    txRaws.reserve(::ranges::size(rawTransactions));
+    txRaws.reserve(std::ranges::size(rawTransactions));
     for (auto const& raw : rawTransactions)
     {
         txRaws.emplace_back(bcos::ref(raw));

@@ -30,6 +30,7 @@
 #include "bcos-executor/src/Common.h"
 #include "bcos-framework/protocol/Exceptions.h"
 #include <evmc/evmc.h>
+#include <ranges>
 
 namespace bcos::executor_v1
 {
@@ -171,7 +172,7 @@ struct EVMHostInterface
         auto& hostContext = *reinterpret_cast<HostContextType*>(context);
         h256s hashTopics;
         hashTopics.reserve(numTopics);
-        for (auto i : ::ranges::views::iota(0LU, numTopics))
+        for (auto i : std::ranges::views::iota(0LU, numTopics))
         {
             hashTopics.emplace_back(topics[i].bytes, sizeof(evmc_bytes32));
         }
@@ -181,15 +182,18 @@ struct EVMHostInterface
     static evmc_access_status accessAccount(
         evmc_host_context* context, const evmc_address* addr) noexcept
     {
-        auto& hostContext = *reinterpret_cast<HostContextType*>(context);
-        return hostContext.accessAccount(*addr);
+        std::ignore = context;
+        std::ignore = addr;
+        return EVMC_ACCESS_COLD;
     }
 
     static evmc_access_status accessStorage(
         evmc_host_context* context, const evmc_address* addr, const evmc_bytes32* key) noexcept
     {
-        auto& hostContext = *reinterpret_cast<HostContextType*>(context);
-        return hostContext.accessStorage(*addr, *key);
+        std::ignore = context;
+        std::ignore = addr;
+        std::ignore = key;
+        return EVMC_ACCESS_COLD;
     }
 
     static evmc_tx_context getTxContext(evmc_host_context* context) noexcept

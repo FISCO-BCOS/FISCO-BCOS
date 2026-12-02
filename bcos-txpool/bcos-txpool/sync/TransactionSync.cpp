@@ -24,8 +24,10 @@
 #include "bcos-txpool/sync/utilities/Common.h"
 #include <bcos-framework/protocol/CommonError.h>
 #include <bcos-framework/protocol/Protocol.h>
-#include <range/v3/algorithm/any_of.hpp>
-#include <range/v3/view/zip.hpp>
+#include <algorithm>
+#include <range/v3/view/all.hpp>
+#include <range/v3/view/single.hpp>
+#include <ranges>
 
 using namespace bcos;
 using namespace bcos::sync;
@@ -94,16 +96,16 @@ void TransactionSync::onReceiveTxsRequest(TxsSyncMsgInterface::Ptr _txsRequest,
 {
     auto const& txsHash = _txsRequest->txsHash();
     auto txs = m_config->txpoolStorage()->getTransactions(txsHash);
-    auto missedTxs = ::ranges::views::zip(txsHash, txs) |
-                     ::ranges::views::filter([](const auto& pair) {
+    auto missedTxs = std::ranges::views::zip(txsHash, txs) |
+                     std::ranges::views::filter([](const auto& pair) {
                          auto& [hash, tx] = pair;
                          return !tx;
                      }) |
-                     ::ranges::views::transform([](const auto& pair) {
+                     std::ranges::views::transform([](const auto& pair) {
                          auto& [hash, tx] = pair;
                          return hash;
                      }) |
-                     ::ranges::to<HashList>();
+                     std::ranges::to<HashList>();
     // Note: here assume that all the transaction should be hit in the txpool
     if (!missedTxs.empty())
     {
@@ -153,50 +155,64 @@ void TransactionSync::requestMissedTxs(PublicPtr _generatedNodeID, HashListPtr _
         std::make_shared<std::set<HashType>>(_missedTxs->begin(), _missedTxs->end());
     auto startT = utcTime();
     auto self = weak_from_this();
-    m_config->ledger()->asyncGetBatchTxsByHashList(_missedTxs, false,
-        [self, startT, _verifiedProposal, missedTxsSet, _generatedNodeID, _onVerifyFinished](
-            Error::Ptr _error, TransactionsPtr _fetchedTxs, auto&&) {
-            auto txsSync = self.lock();
-            if (!txsSync)
-            {
-                return;
-            }
-            // hit all the txs
-            auto missedTxsSize = txsSync->onGetMissedTxsFromLedger(
-                *missedTxsSet, _error, _fetchedTxs, _verifiedProposal, _onVerifyFinished);
-            if (missedTxsSize == 0)
-            {
-                return;
-            }
-            // if _generatedNodeID == nullptr, then it means request txs in schduler
-            if (!_generatedNodeID ||
-                _generatedNodeID->data() == txsSync->m_config->nodeID()->data())
-            {
-                SYNC_LOG(WARNING)
-                    << LOG_DESC("requestMissedTxs failed from the ledger for Transaction missing")
-                    << LOG_KV("missedTxs", missedTxsSize);
-                _onVerifyFinished(
-                    BCOS_ERROR_PTR(CommonError::TransactionsMissing,
-                        "requestMissedTxs failed from the ledger for Transaction missing"),
-                    false);
-                return;
-            }
-            // fetch missed txs from the given peer
-            auto ledgerMissedTxs =
-                std::make_shared<HashList>(missedTxsSet->begin(), missedTxsSet->end());
-            SYNC_LOG(DEBUG)
-                << LOG_DESC("requestMissedTxs: missing txs from ledger and fetch from the peer")
-                << LOG_KV("txsSize", ledgerMissedTxs->size())
-                << LOG_KV("peer", _generatedNodeID->shortHex())
-                << LOG_KV("readDBTime", utcTime() - startT)
-                << LOG_KV("consNum",
-                       _verifiedProposal ? _verifiedProposal->blockHeader()->number() : -1)
-                << LOG_KV("hash", _verifiedProposal ?
-                                      _verifiedProposal->blockHeader()->hash().abridged() :
-                                      "null");
-            txsSync->requestMissedTxsFromPeer(
-                _generatedNodeID, ledgerMissedTxs, _verifiedProposal, _onVerifyFinished);
-        });
+    auto ledger = m_config->ledger();
+    task::wait([](decltype(ledger) ledger, decltype(self) self, int64_t startT,
+                   Block::ConstPtr _verifiedProposal, decltype(missedTxsSet) missedTxsSet,
+                   PublicPtr _generatedNodeID, decltype(_onVerifyFinished) _onVerifyFinished,
+                   crypto::HashListPtr missedTxs) -> task::Task<void> {
+        Error::Ptr _error;
+        TransactionsPtr _fetchedTxs;
+        try
+        {
+            auto result = co_await ledger->getBatchTxsByHashList(std::move(missedTxs), false);
+            _fetchedTxs = std::move(result.first);
+        }
+        catch (bcos::Error& e)
+        {
+            _error = std::make_shared<Error>(std::move(e));
+        }
+        auto txsSync = self.lock();
+        if (!txsSync)
+        {
+            co_return;
+        }
+        // hit all the txs
+        auto missedTxsSize = txsSync->onGetMissedTxsFromLedger(
+            *missedTxsSet, _error, _fetchedTxs, _verifiedProposal, _onVerifyFinished);
+        if (missedTxsSize == 0)
+        {
+            co_return;
+        }
+        // if _generatedNodeID == nullptr, then it means request txs in schduler
+        if (!_generatedNodeID || _generatedNodeID->data() == txsSync->m_config->nodeID()->data())
+        {
+            SYNC_LOG(WARNING)
+                << LOG_DESC("requestMissedTxs failed from the ledger for Transaction missing")
+                << LOG_KV("missedTxs", missedTxsSize);
+            _onVerifyFinished(
+                BCOS_ERROR_PTR(CommonError::TransactionsMissing,
+                    "requestMissedTxs failed from the ledger for Transaction missing"),
+                false);
+            co_return;
+        }
+        // fetch missed txs from the given peer
+        auto ledgerMissedTxs =
+            std::make_shared<HashList>(missedTxsSet->begin(), missedTxsSet->end());
+        SYNC_LOG(DEBUG) << LOG_DESC(
+                               "requestMissedTxs: missing txs from ledger and fetch from the peer")
+                        << LOG_KV("txsSize", ledgerMissedTxs->size())
+                        << LOG_KV("peer", _generatedNodeID->shortHex())
+                        << LOG_KV("readDBTime", utcTime() - startT)
+                        << LOG_KV("consNum",
+                               _verifiedProposal ? _verifiedProposal->blockHeader()->number() : -1)
+                        << LOG_KV("hash", _verifiedProposal ?
+                                              _verifiedProposal->blockHeader()->hash().abridged() :
+                                              "null");
+        txsSync->requestMissedTxsFromPeer(
+            _generatedNodeID, ledgerMissedTxs, _verifiedProposal, _onVerifyFinished);
+    }(ledger, self, startT, _verifiedProposal, missedTxsSet, _generatedNodeID,
+                                                      std::move(_onVerifyFinished),
+                                                      std::move(_missedTxs)));
 }
 
 size_t TransactionSync::onGetMissedTxsFromLedger(std::set<HashType>& _missedTxs, Error::Ptr _error,
@@ -407,8 +423,8 @@ void TransactionSync::verifyFetchedTxs(Error::Ptr _error, NodeIDPtr _nodeID, byt
         }
     }
     // Verify transaction hashes match requested hashes BEFORE import
-    const auto hashMismatch = ::ranges::any_of(
-        ::ranges::views::zip(*_missedTxs, transactions->transactions()), [](auto const& pair) {
+    const auto hashMismatch = std::ranges::any_of(
+        std::ranges::views::zip(*_missedTxs, transactions->transactions()), [](auto const& pair) {
             auto& [expectedHash, tx] = pair;
             return expectedHash != tx->hash();
         });

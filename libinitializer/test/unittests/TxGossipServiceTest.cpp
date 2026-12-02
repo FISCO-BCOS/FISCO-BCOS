@@ -70,11 +70,11 @@ bcos::bytes gossipSign(rpc::Web3Transaction& web3Tx, crypto::KeyPairInterface co
 {
     crypto::Secp256k1Crypto secp;
     auto const sig = secp.sign(keyPair, web3Tx.hashForSign(), false);
-    BOOST_REQUIRE(sig);
-    BOOST_REQUIRE_EQUAL(sig->size(), 65);
-    web3Tx.signatureR.assign(sig->begin(), sig->begin() + 32);
-    web3Tx.signatureS.assign(sig->begin() + 32, sig->begin() + 64);
-    web3Tx.signatureV = (*sig)[64];
+    BOOST_REQUIRE(!sig.empty());
+    BOOST_REQUIRE_EQUAL(sig.size(), 65);
+    web3Tx.signatureR.assign(sig.begin(), sig.begin() + 32);
+    web3Tx.signatureS.assign(sig.begin() + 32, sig.begin() + 64);
+    web3Tx.signatureV = sig[64];
     return web3Tx.encode();
 }
 
@@ -360,6 +360,7 @@ BOOST_AUTO_TEST_CASE(pingAnsweredAndDisconnectCloses)
     BOOST_REQUIRE_EQUAL(peer.frames.size(), 1);
     BOOST_CHECK_EQUAL(
         peer.frames.front().first, static_cast<uint16_t>(devp2p::rlpx::baseMsg::Pong));
+    BOOST_CHECK(peer.frames.front().second == devp2p::rlpx::encodePong());
 
     BOOST_CHECK(service.handlePeerMessage(*peer.state, devp2p::rlpx::baseMsg::Disconnect, {}) ==
                 TxGossipService::PeerVerdict::Closed);
@@ -404,6 +405,21 @@ BOOST_AUTO_TEST_CASE(rawCacheReannounceKeepsSingleEntry)
     BOOST_REQUIRE(reply.has_value());
     BOOST_REQUIRE_EQUAL(reply->transactions.size(), 1);
     BOOST_CHECK(reply->transactions.front() == envelope);
+}
+
+BOOST_AUTO_TEST_CASE(gossipIdentityIsDerivedAndDistinct)
+{
+    devp2p::rlpx::EccKeyPair primary(bcos::bytes(32, 1));
+    auto first = TxGossipService::deriveGossipKey(primary);
+    auto second = TxGossipService::deriveGossipKey(primary);
+    BOOST_CHECK(first.privateKey() != primary.privateKey());
+    BOOST_CHECK(first.publicKey() != primary.publicKey());
+    BOOST_CHECK(first.privateKey() == second.privateKey());
+    BOOST_CHECK(first.publicKey() == second.publicKey());
+
+    devp2p::rlpx::EccKeyPair otherPrimary(bcos::bytes(32, 2));
+    auto other = TxGossipService::deriveGossipKey(otherPrimary);
+    BOOST_CHECK(other.publicKey() != first.publicKey());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

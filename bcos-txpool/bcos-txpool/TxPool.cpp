@@ -29,11 +29,13 @@
 #include <bcos-utilities/ITTAPI.h>
 #include <oneapi/tbb/parallel_for.h>
 #include <boost/exception/diagnostic_information.hpp>
+#include <algorithm>
 #include <exception>
 #include <mutex>
+#include <range/v3/view/all.hpp>
 #include <range/v3/view/enumerate.hpp>
-#include <range/v3/view/filter.hpp>
-#include <range/v3/view/transform.hpp>
+#include <range/v3/view/single.hpp>
+#include <ranges>
 
 using namespace bcos;
 using namespace bcos::txpool;
@@ -181,7 +183,7 @@ task::Task<void> TxPool::broadcastTransactionBufferByTree(
         // NOTE: the protocolList is a vector which sorted by nodeID, and is NOT convenience
         // for filter whether send new protocol or not. So one-size-fits-all approach, if
         // protocolList have lower V2 version, broadcast SYNC_PUSH_TRANSACTION by default.
-        auto index = ::ranges::find_if(protocolList, [](auto const& protocol) {
+        auto index = std::ranges::find_if(protocolList, [](auto const& protocol) {
             // FIB-166: skip null entries in the sorted list rather than dereferencing them.
             // A null protocol entry is treated as "lower version" so we err on the side of
             // the safer SYNC_PUSH_TRANSACTION fanout, matching the existing pessimistic
@@ -559,16 +561,16 @@ void TxPool::fillBlock(HashListPtr _txsHash,
 
     // getTransactions guarantees that txs and *_txsHash have the same size and order
     auto txs = m_txpoolStorage->getTransactions(*_txsHash);
-    auto missedTxs = ::ranges::views::zip(*_txsHash, txs) |
-                     ::ranges::views::filter([](const auto& pair) {
+    auto missedTxs = std::ranges::views::zip(*_txsHash, txs) |
+                     std::ranges::views::filter([](const auto& pair) {
                          auto& [hash, tx] = pair;
                          return !tx;
                      }) |
-                     ::ranges::views::transform([](const auto& pair) {
+                     std::ranges::views::transform([](const auto& pair) {
                          auto& [hash, tx] = pair;
                          return hash;
                      }) |
-                     ::ranges::to<HashList>();
+                     std::ranges::to<HashList>();
     if (!missedTxs.empty())
     {
         TXPOOL_LOG(WARNING) << LOG_DESC("asyncFillBlock failed for missing some transactions")
@@ -748,42 +750,46 @@ void TxPool::storeVerifiedBlock(bcos::protocol::Block::ConstPtr _block)
 
     auto self = weak_from_this();
     auto startT = utcTime();
-    asyncFillBlock(
-        txsHashList, [self, startT, _block](Error::Ptr _error, ConstTransactionsPtr _txs) {
-            auto blockHeader = _block->blockHeader();
-            if (_error)
+    asyncFillBlock(txsHashList, [self, startT, _block](
+                                    Error::Ptr _error, ConstTransactionsPtr _txs) {
+        auto blockHeader = _block->blockHeader();
+        if (_error)
+        {
+            TXPOOL_LOG(WARNING) << LOG_DESC("storeVerifiedBlock, fillBlock failed")
+                                << LOG_KV("consNum", blockHeader->number())
+                                << LOG_KV("hash", blockHeader->hash().abridged())
+                                << LOG_KV("msg", _error->errorMessage())
+                                << LOG_KV("code", _error->errorCode());
+            return;
+        }
+        auto txpool = self.lock();
+        if (!txpool)
+        {
+            return;
+        }
+        task::wait([](bcos::ledger::LedgerInterface::Ptr ledger,
+                       bcos::protocol::ConstTransactionsPtr transactions,
+                       bcos::protocol::Block::ConstPtr block, int64_t startT) -> task::Task<void> {
+            auto blockHeader = block->blockHeader();
+            try
+            {
+                co_await ledger->preStoreBlockTxs(std::move(transactions), block);
+            }
+            catch (bcos::Error const& error)
             {
                 TXPOOL_LOG(WARNING)
-                    << LOG_DESC("storeVerifiedBlock, fillBlock failed")
+                    << LOG_DESC("storeVerifiedBlock: asyncPreStoreBlockTxs failed")
                     << LOG_KV("consNum", blockHeader->number())
                     << LOG_KV("hash", blockHeader->hash().abridged())
-                    << LOG_KV("msg", _error->errorMessage()) << LOG_KV("code", _error->errorCode());
-                return;
+                    << LOG_KV("msg", error.errorMessage()) << LOG_KV("code", error.errorCode());
+                co_return;
             }
-            auto txpool = self.lock();
-            if (!txpool)
-            {
-                return;
-            }
-            txpool->m_config->ledger()->asyncPreStoreBlockTxs(
-                std::move(_txs), _block, [startT, _block](Error::UniquePtr&& _error) {
-                    auto blockHeader = _block->blockHeader();
-                    if (_error)
-                    {
-                        TXPOOL_LOG(WARNING)
-                            << LOG_DESC("storeVerifiedBlock: asyncPreStoreBlockTxs failed")
-                            << LOG_KV("consNum", blockHeader->number())
-                            << LOG_KV("hash", blockHeader->hash().abridged())
-                            << LOG_KV("msg", _error->errorMessage())
-                            << LOG_KV("code", _error->errorCode());
-                        return;
-                    }
-                    TXPOOL_LOG(INFO) << LOG_DESC("storeVerifiedBlock success")
-                                     << LOG_KV("consNum", blockHeader->number())
-                                     << LOG_KV("hash", blockHeader->hash().abridged())
-                                     << LOG_KV("timecost", (utcTime() - startT));
-                });
-        });
+            TXPOOL_LOG(INFO) << LOG_DESC("storeVerifiedBlock success")
+                             << LOG_KV("consNum", blockHeader->number())
+                             << LOG_KV("hash", blockHeader->hash().abridged())
+                             << LOG_KV("timecost", (utcTime() - startT));
+        }(txpool->m_config->ledger(), std::move(_txs), _block, startT));
+    });
 }
 void bcos::txpool::TxPool::notifyConnectedNodes(
     bcos::crypto::NodeIDSet const& _connectedNodes, std::function<void(Error::Ptr)> _onResponse)

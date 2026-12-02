@@ -1,4 +1,5 @@
 #include "bcos-framework/storage2/MemoryStorage.h"
+#include "bcos-framework/storage2/MultiLayerStorage.h"
 #include "bcos-framework/storage2/Storage.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-task/Wait.h"
@@ -11,9 +12,8 @@
 #include <boost/test/unit_test.hpp>
 #include <filesystem>
 #include <range/v3/view/enumerate.hpp>
-#include <range/v3/view/iota.hpp>
-#include <range/v3/view/repeat.hpp>
-#include <range/v3/view/zip.hpp>
+#include <ranges>
+#include <stdexcept>
 #include <string_view>
 
 using namespace bcos;
@@ -85,27 +85,28 @@ BOOST_AUTO_TEST_CASE(readWriteRemoveSeek)
             co_await storage2::readOne(rocksDB, StateKey{"Non exists table"sv, "Non exists key"sv});
         BOOST_REQUIRE(!notExistsValue);
 
-        auto keys = ::ranges::views::iota(0, 100) | ::ranges::views::transform([](int num) {
+        auto keys = std::ranges::views::iota(0, 100) | std::ranges::views::transform([](int num) {
             auto tableName = fmt::format("Table~{}", num % 10);
             auto key = fmt::format("Key~{}", num);
             auto stateKey = StateKey{std::string_view(tableName), std::string_view(key)};
             return stateKey;
         });
-        auto values = ::ranges::views::iota(0, 100) | ::ranges::views::transform([](int num) {
+        auto values = std::ranges::views::iota(0, 100) | std::ranges::views::transform([](int num) {
             storage::Entry entry;
             entry.set(fmt::format("Entry value is: i am a value!!!!!!! {}", num));
             return entry;
         });
 
         BOOST_CHECK_NO_THROW(
-            co_await storage2::writeSome(rocksDB, ::ranges::views::zip(keys, values)));
+            co_await storage2::writeSome(rocksDB, std::ranges::views::zip(keys, values)));
 
-        auto queryKeys = ::ranges::views::iota(0, 150) | ::ranges::views::transform([](int num) {
-            auto tableName = fmt::format("Table~{}", num % 10);
-            auto key = fmt::format("Key~{}", num);
-            auto stateKey = StateKey{std::string_view(tableName), std::string_view(key)};
-            return stateKey;
-        });
+        auto queryKeys =
+            std::ranges::views::iota(0, 150) | std::ranges::views::transform([](int num) {
+                auto tableName = fmt::format("Table~{}", num % 10);
+                auto key = fmt::format("Key~{}", num);
+                auto stateKey = StateKey{std::string_view(tableName), std::string_view(key)};
+                return stateKey;
+            });
         auto gotValues = co_await rocksDB.readSomeRaw(queryKeys);
         for (auto&& [i, value] : ::ranges::views::enumerate(gotValues))
         {
@@ -122,12 +123,13 @@ BOOST_AUTO_TEST_CASE(readWriteRemoveSeek)
         }
 
         // Remove some
-        auto removeKeys = ::ranges::views::iota(50, 70) | ::ranges::views::transform([](int num) {
-            auto tableName = fmt::format("Table~{}", num % 10);
-            auto key = fmt::format("Key~{}", num);
-            StateKey stateKey{std::string_view(tableName), std::string_view(key)};
-            return stateKey;
-        });
+        auto removeKeys =
+            std::ranges::views::iota(50, 70) | std::ranges::views::transform([](int num) {
+                auto tableName = fmt::format("Table~{}", num % 10);
+                auto key = fmt::format("Key~{}", num);
+                StateKey stateKey{std::string_view(tableName), std::string_view(key)};
+                return stateKey;
+            });
         co_await storage2::removeSome(rocksDB, removeKeys);
 
         auto gotValues2 = co_await rocksDB.readSomeRaw(queryKeys);
@@ -160,18 +162,18 @@ BOOST_AUTO_TEST_CASE(merge)
             storage2::memory_storage::ORDERED>
             memoryStorage;
 
-        auto keys = ::ranges::views::iota(0, 100) | ::ranges::views::transform([](int num) {
+        auto keys = std::ranges::views::iota(0, 100) | std::ranges::views::transform([](int num) {
             auto tableName = fmt::format("Table~{}", num % 10);
             auto key = fmt::format("Key~{}", num);
             auto stateKey = StateKey{std::string_view(tableName), std::string_view(key)};
             return stateKey;
         });
-        auto values = ::ranges::views::iota(0, 100) | ::ranges::views::transform([](int num) {
+        auto values = std::ranges::views::iota(0, 100) | std::ranges::views::transform([](int num) {
             storage::Entry entry;
             entry.set(fmt::format("Entry value is: i am a value!!!!!!! {}", num));
             return entry;
         });
-        co_await storage2::writeSome(memoryStorage, ::ranges::views::zip(keys, values));
+        co_await storage2::writeSome(memoryStorage, std::ranges::views::zip(keys, values));
 
         RocksDBStorage2<StateKey, StateValue, StateKeyResolver,
             bcos::storage2::rocksdb::StateValueResolver>
@@ -207,22 +209,22 @@ BOOST_AUTO_TEST_CASE(merge)
             bcos::storage2::rocksdb::StateValueResolver>
             rocksDB2(*originRocksDB, StateKeyResolver{}, StateValueResolver{});
 
-        co_await storage2::writeSome(
-            storage3, ::ranges::views::zip(
-                          ::ranges::views::iota(0, 10) | ::ranges::views::transform([](int i) {
-                              return StateKey{"Hello"sv, fmt::format("key{}", i)};
-                          }),
-                          ::ranges::views::repeat(storage::Entry{"Hello"})));
-        co_await storage2::writeSome(
-            storage4, ::ranges::views::zip(
-                          ::ranges::views::iota(10, 20) | ::ranges::views::transform([](int i) {
-                              return StateKey{"Hello"sv, fmt::format("key{}", i)};
-                          }),
-                          ::ranges::views::repeat(storage::Entry{"Hello"})));
+        co_await storage2::writeSome(storage3,
+            std::ranges::views::zip(
+                std::ranges::views::iota(0, 10) | std::ranges::views::transform([](int i) {
+                    return StateKey{"Hello"sv, fmt::format("key{}", i)};
+                }),
+                std::ranges::views::repeat(storage::Entry{"Hello"})));
+        co_await storage2::writeSome(storage4,
+            std::ranges::views::zip(
+                std::ranges::views::iota(10, 20) | std::ranges::views::transform([](int i) {
+                    return StateKey{"Hello"sv, fmt::format("key{}", i)};
+                }),
+                std::ranges::views::repeat(storage::Entry{"Hello"})));
         co_await storage2::merge(rocksDB2, storage3, storage4);
 
         auto values2 = co_await rocksDB2.readSomeRaw(
-            ::ranges::views::iota(0, 20) | ::ranges::views::transform([](int i) {
+            std::ranges::views::iota(0, 20) | std::ranges::views::transform([](int i) {
                 return StateKey{"Hello"sv, fmt::format("key{}", i)};
             }));
         BOOST_CHECK_EQUAL(values2.size(), 20);
@@ -274,6 +276,124 @@ BOOST_AUTO_TEST_CASE(mergeAppliesSourcesInArgumentOrder)
 
         co_return;
     }());
+}
+
+BOOST_AUTO_TEST_CASE(finalizedSnapshotsKeepTheOldBackendAndBypassTheCache)
+{
+    using namespace storage2::memory_storage;
+    using Layer = MemoryStorage<StateKey, StateValue, ORDERED | LOGICAL_DELETION>;
+    using Cache = MemoryStorage<StateKey, StateValue, CONCURRENT | LRU>;
+    TestCheckpointStorage checkpoint(path + "/checkpoints");
+    Cache cache(1);
+    cache.setMaxCapacity(1024 * 1024);
+    storage2::MultiLayerStorage<Layer, Cache, TestCheckpointStorage> storage(checkpoint, cache);
+
+    StateKey const key{"state"sv, "account"sv};
+    StateKey const added{"state"sv, "winner-only"sv};
+    Layer block;
+    task::syncWait(storage2::writeOne(block, key, bcos::storage::Entry{"old"}));
+    task::syncWait(storage.mergeFinalized(block));
+    auto before = storage.forkCommittedSnapshot();
+
+    task::syncWait(storage2::writeOne(block, key, bcos::storage::Entry{"new"}));
+    task::syncWait(storage2::writeOne(block, added, bcos::storage::Entry{"visible after publish"}));
+    task::syncWait(storage.mergeFinalized(block));
+    auto during = storage.forkCommittedSnapshot(&before);
+    auto after = storage.forkCommittedSnapshot();
+
+    auto const old = task::syncWait(storage2::readOne(before, key));
+    auto const duringRows = task::syncWait(storage2::readSome(during, std::array{key, added}));
+    auto const current = task::syncWait(storage2::readOne(after, key));
+    BOOST_REQUIRE(old && duringRows[0] && current);
+    BOOST_CHECK_EQUAL(old->get(), "old");
+    BOOST_CHECK_EQUAL(duringRows[0]->get(), "old");
+    BOOST_CHECK(!duringRows[1]);
+    BOOST_CHECK_EQUAL(current->get(), "new");
+    auto const cached = task::syncWait(storage2::readOne(cache, key));
+    BOOST_REQUIRE(cached);
+    BOOST_CHECK_EQUAL(cached->get(), "new");
+}
+
+BOOST_AUTO_TEST_CASE(failedFinalizedWriteLeavesTheCacheUnchanged)
+{
+    struct ReadOnlyCheckpoint : TestCheckpointStorage
+    {
+        using TestCheckpointStorage::open;
+        using TestCheckpointStorage::TestCheckpointStorage;
+
+        Storage open()
+        {
+            ::rocksdb::DB* db = nullptr;
+            auto status = ::rocksdb::DB::OpenForReadOnly({}, latestPath(), &db);
+            BOOST_REQUIRE_MESSAGE(status.ok(), status.ToString());
+            return Storage(std::unique_ptr<::rocksdb::DB>(db));
+        }
+    };
+
+    using namespace storage2::memory_storage;
+    using Layer = MemoryStorage<StateKey, StateValue, ORDERED | LOGICAL_DELETION>;
+    using Cache = MemoryStorage<StateKey, StateValue, CONCURRENT | LRU>;
+    ReadOnlyCheckpoint checkpoint(path + "/checkpoints");
+    auto const key = StateKey{"state"sv, "account"sv};
+    {
+        auto writable = checkpoint.TestCheckpointStorage::open();
+        task::syncWait(storage2::writeOne(writable, key, storage::Entry{"old"}));
+    }
+    Cache cache(1);
+    cache.setMaxCapacity(1024 * 1024);
+    task::syncWait(storage2::writeOne(cache, key, storage::Entry{"old"}));
+    storage2::MultiLayerStorage<Layer, Cache, ReadOnlyCheckpoint> mls(checkpoint, cache);
+
+    Layer block;
+    task::syncWait(storage2::writeOne(block, key, storage::Entry{"new"}));
+    BOOST_CHECK_THROW(task::syncWait(mls.mergeFinalized(block)), RocksDBException);
+    auto const cached = task::syncWait(storage2::readOne(cache, key));
+    auto const disk = task::syncWait(storage2::readOne(mls.latestBackend(), key));
+    BOOST_REQUIRE(cached && disk);
+    BOOST_CHECK_EQUAL(cached->get(), "old");
+    BOOST_CHECK_EQUAL(disk->get(), "old");
+}
+
+BOOST_AUTO_TEST_CASE(failedFinalizedCacheRefreshClearsTheCache)
+{
+    using namespace storage2::memory_storage;
+    using Layer = MemoryStorage<StateKey, StateValue, ORDERED | LOGICAL_DELETION>;
+    using Cache = MemoryStorage<StateKey, StateValue, CONCURRENT | LRU>;
+    struct FailingCache : Cache
+    {
+        using Cache::Cache;
+        bool wrotePartialEntry = false;
+
+        task::Task<void> merge(Layer& block)
+        {
+            StateKey const key{"state"sv, "account"sv};
+            auto entry = co_await storage2::readOne(block, key);
+            co_await storage2::writeOne(*this, key, std::move(entry.value()));
+            wrotePartialEntry = true;
+            throw std::runtime_error("Injected cache refresh failure");
+        }
+    };
+
+    TestCheckpointStorage checkpoint(path + "/checkpoints");
+    FailingCache cache(1);
+    cache.setMaxCapacity(1024 * 1024);
+    storage2::MultiLayerStorage<Layer, FailingCache, TestCheckpointStorage> mls(checkpoint, cache);
+
+    StateKey const priorKey{"state"sv, "cached-account"sv};
+    StateKey const updatedKey{"state"sv, "account"sv};
+    task::syncWait(storage2::writeOne(cache, priorKey, storage::Entry{"cached"}));
+    Layer block;
+    task::syncWait(storage2::writeOne(block, updatedKey, storage::Entry{"finalized"}));
+
+    BOOST_CHECK_NO_THROW(task::syncWait(mls.mergeFinalized(block)));
+    BOOST_REQUIRE(cache.wrotePartialEntry);
+    BOOST_CHECK(!task::syncWait(storage2::readOne(cache, priorKey)));
+    BOOST_CHECK(!task::syncWait(storage2::readOne(cache, updatedKey)));
+
+    auto view = mls.forkCommitted();
+    auto const finalized = task::syncWait(storage2::readOne(view, updatedKey));
+    BOOST_REQUIRE(finalized);
+    BOOST_CHECK_EQUAL(finalized->get(), "finalized");
 }
 
 BOOST_AUTO_TEST_CASE(openLatestOrCheckpointByDirectory)
