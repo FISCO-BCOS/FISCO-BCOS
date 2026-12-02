@@ -74,6 +74,6 @@ template <class Storage>
 std::shared_ptr<bcos::storage2::AnyStorage<executor_v1::StateKey, executor_v1::StateValue>>
 forkCommittedStateView(Storage& storage)
 {
-    return forkLatestStateView(storage.forkCommitted());
+    return forkLatestStateView(storage.fork(false, false));
 }
 }  // namespace bcos::initializer

@@ -1173,10 +1173,7 @@ BOOST_AUTO_TEST_CASE(new_payload_honest_retry_does_not_recommit)
     BOOST_CHECK_EQUAL(stillBuilt->executionPayload.blockHash, payload->executionPayload.blockHash);
 }
 
-// A transient prewrite failure must not be masked as success: the first newPayload
-// THROWS, and the retry COMPLETES the commit — the header row actually lands in
-// storage. Before the consume-artifacts-after-durable-write fix, the failed attempt
-// destroyed the entry's artifacts and the retry answered VALID without ever persisting.
+// A prewrite failure retains the artifact; the normal whole-commit retry persists the header.
 BOOST_AUTO_TEST_CASE(new_payload_retry_after_failed_prewrite_recommits)
 {
     MemPoolImpl memPool;
@@ -1199,15 +1196,9 @@ BOOST_AUTO_TEST_CASE(new_payload_retry_after_failed_prewrite_recommits)
     globalStateStorageFixture.setBlockNumber(
         payload->executionPayload.blockHash, c_svcInitialBlockNumber + 1);
     auto honest = makeNewPayloadRequestV3(payload->executionPayload);
-
-    // First attempt: the injected prewrite error must propagate, never become VALID,
-    // and no header row may exist yet.
     BOOST_CHECK_THROW(task::syncWait(engineService.newPayload(honest, 3)), bcos::Error);
     BOOST_REQUIRE(svcReadPersistedHeader(globalStateStorageFixture.backendStorage,
                       c_svcInitialBlockNumber + 1) == nullptr);
-
-    // Retry: the entry survived the failed attempt, so the commit completes for real —
-    // the header row lands with the same extraData the payload carries.
     auto retryStatus = task::syncWait(engineService.newPayload(honest, 3));
     BOOST_CHECK_EQUAL(
         static_cast<int>(retryStatus.status), static_cast<int>(PayloadValidationStatus::Valid));

@@ -706,7 +706,7 @@ class SpyCommitObserver : public ledger::mpt::CommitObserver
 public:
     bool needsRefCountDeltas() const noexcept override { return true; }
 
-    task::Task<ledger::mpt::PruneRowBatch> coPreparePruneRows(
+    task::Task<ledger::mpt::PruneRowBatch> coPreparePruneRows(ledger::mpt::PruneStateView&,
         protocol::BlockNumber blockNumber, ledger::mpt::MPTDeltaLayer const& delta) override
     {
         BOOST_CHECK(!delta.refCountDeltas.empty());

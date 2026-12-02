@@ -390,7 +390,7 @@ BOOST_AUTO_TEST_CASE(failedFinalizedCacheRefreshClearsTheCache)
     BOOST_CHECK(!task::syncWait(storage2::readOne(cache, priorKey)));
     BOOST_CHECK(!task::syncWait(storage2::readOne(cache, updatedKey)));
 
-    auto view = mls.forkCommitted();
+    auto view = mls.fork(false, false);
     auto const finalized = task::syncWait(storage2::readOne(view, updatedKey));
     BOOST_REQUIRE(finalized);
     BOOST_CHECK_EQUAL(finalized->get(), "finalized");

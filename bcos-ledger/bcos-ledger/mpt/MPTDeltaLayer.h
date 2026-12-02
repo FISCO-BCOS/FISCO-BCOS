@@ -41,12 +41,11 @@ struct MPTDeltaLayer
     bcos::h256 stateRoot;
     /// Every newly produced node (hash → raw RLP), aggregated from every commitTrie() result of
     /// this block. buildAndCollect's end-of-build flush writes these as ordinary "/mpt/:<hash>"
-    /// state rows into the block's mutable layer. With a counting observer, the commit helper
-    /// replaces those provisional rows with the observer's final rows before the backend merge;
+    /// state rows into the block's mutable layer. With a counting observer, the execution helper
+    /// replaces those provisional rows with absolute final rows before the layer is published;
     /// otherwise the mutable rows persist directly with flat state in one WriteBatch. The flush
     /// COPIES each node's RLP into its row's Entry (it takes the map by const reference and never
-    /// moves out of it), so newNodes is still complete when CommitObserver::onCommit receives the
-    /// delta after the WriteBatch lands.
+    /// moves out of it), so newNodes remains complete for pruning and post-commit notification.
     std::unordered_map<bcos::h256, bcos::bytes> newNodes;
     /// Nodes that the tries rebuilt by THIS block no longer reference, disjoint from newNodes.
     ///

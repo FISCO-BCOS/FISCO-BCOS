@@ -892,7 +892,7 @@ struct MWFinalNodeObserver final : ledger::mpt::CommitObserver
     bool coverAll = true;
     void onCommit(protocol::BlockNumber, ledger::mpt::MPTDeltaLayer const&) override {}
     bool needsRefCountDeltas() const noexcept override { return true; }
-    task::Task<ledger::mpt::PruneRowBatch> coPreparePruneRows(
+    task::Task<ledger::mpt::PruneRowBatch> coPreparePruneRows(ledger::mpt::PruneStateView&,
         protocol::BlockNumber, ledger::mpt::MPTDeltaLayer const& delta) override
     {
         ledger::mpt::PruneRowBatch out;
@@ -929,18 +929,16 @@ BOOST_AUTO_TEST_CASE(queuedLayerDrainCannotRestoreProvisionalNodeCounts)
         storage::Entry provisional;
         provisional.set(ledger::mpt::encodeStoredNode(bcos::ref(raw), 1));
         task::syncWait(storage2::writeOne(view, storage2::mptNodeStateKey(hash), provisional));
-        auto layer = view.m_mutableStorage;
-        storage.pushView(std::move(view));
-
         ledger::mpt::MPTDeltaLayer delta;
         delta.newNodes.emplace(hash, raw);
-        Pending pending{layer, {}};
-        task::syncWait(scheduler_v1::prepareMPTPruneRowsForMerge(
-            observer, blockNumber, delta, *layer, pending.prewrite));
+        task::syncWait(
+            scheduler_v1::prepareMPTPruneRowsForExecution(observer, blockNumber, delta, view));
 
+        Pending pending{view.m_mutableStorage, {}};
+        storage.pushView(std::move(view));
         auto published = storage.fork();
-        auto visible = task::syncWait(
-            storage2::readOne(published, storage2::mptNodeStateKey(hash)));
+        auto visible =
+            task::syncWait(storage2::readOne(published, storage2::mptNodeStateKey(hash)));
         BOOST_REQUIRE(visible.has_value());
         auto const stored = ledger::mpt::decodeStoredNode(visible->get());
         BOOST_CHECK_EQUAL(stored.refCount, 2U);
@@ -954,8 +952,8 @@ BOOST_AUTO_TEST_CASE(queuedLayerDrainCannotRestoreProvisionalNodeCounts)
     task::syncWait(storage.mergeBackStorage(current.prewrite));
     task::syncWait(storage.mergeBackStorage());
 
-    auto committed = task::syncWait(
-        storage2::readOne(storage.latestBackend(), storage2::mptNodeStateKey(hash)));
+    auto committed =
+        task::syncWait(storage2::readOne(storage.latestBackend(), storage2::mptNodeStateKey(hash)));
     BOOST_REQUIRE(committed.has_value());
     auto const stored = ledger::mpt::decodeStoredNode(committed->get());
     BOOST_CHECK_EQUAL(stored.refCount, 2U);
@@ -973,20 +971,17 @@ BOOST_AUTO_TEST_CASE(queuedLayerDrainCannotRestoreProvisionalNodeCounts)
     probe.newMutable();
     storage::Entry probeProvisional;
     probeProvisional.set(ledger::mpt::encodeStoredNode(bcos::ref(raw), 1));
-    task::syncWait(
-        storage2::writeOne(probe, storage2::mptNodeStateKey(hash), probeProvisional));
+    task::syncWait(storage2::writeOne(probe, storage2::mptNodeStateKey(hash), probeProvisional));
     ledger::mpt::MPTDeltaLayer probeDelta;
     probeDelta.newNodes.emplace(hash, raw);
-    MWMutableStorage probePrewrite;
-    task::syncWait(scheduler_v1::prepareMPTPruneRowsForMerge(
-        observer, 3, probeDelta, mutableStorage(probe), probePrewrite));
-    auto provisional = task::syncWait(
-        storage2::readOne(mutableStorage(probe), storage2::mptNodeStateKey(hash)));
+    task::syncWait(scheduler_v1::prepareMPTPruneRowsForExecution(observer, 3, probeDelta, probe));
+    auto provisional =
+        task::syncWait(storage2::readOne(mutableStorage(probe), storage2::mptNodeStateKey(hash)));
     BOOST_REQUIRE(provisional.has_value());
     BOOST_CHECK_EQUAL(ledger::mpt::decodeStoredNode(provisional->get()).refCount, 1U);
 }
 
-BOOST_AUTO_TEST_CASE(mergeFailureKeepsPublishedNodesReadableAndRetryable)
+BOOST_AUTO_TEST_CASE(mergeFailureKeepsPublishedNodesReadableAndLayerIdempotent)
 {
     MWFailingBackendStorage backend;
     MWFailingCheckpointBackend checkpointBackend{backend};
@@ -1000,14 +995,12 @@ BOOST_AUTO_TEST_CASE(mergeFailureKeepsPublishedNodesReadableAndRetryable)
     storage::Entry provisional;
     provisional.set(ledger::mpt::encodeStoredNode(bcos::ref(raw), 1));
     task::syncWait(storage2::writeOne(view, storage2::mptNodeStateKey(hash), provisional));
-    auto layer = view.m_mutableStorage;
-    storage.pushView(std::move(view));
-
     ledger::mpt::MPTDeltaLayer delta;
     delta.newNodes.emplace(hash, raw);
+    task::syncWait(scheduler_v1::prepareMPTPruneRowsForExecution(observer, 1, delta, view));
+    storage.pushView(std::move(view));
+
     MWMutableStorage prewrite;
-    task::syncWait(scheduler_v1::prepareMPTPruneRowsForMerge(
-        observer, 1, delta, *layer, prewrite));
     backend.failMerges = 1;
     BOOST_CHECK_THROW(task::syncWait(storage.mergeBackStorage(prewrite)), std::runtime_error);
 
@@ -1016,12 +1009,9 @@ BOOST_AUTO_TEST_CASE(mergeFailureKeepsPublishedNodesReadableAndRetryable)
     BOOST_REQUIRE(visible.has_value());
     BOOST_CHECK_EQUAL(ledger::mpt::decodeStoredNode(visible->get()).refCount, 2U);
 
-    MWMutableStorage retryPrewrite;
-    task::syncWait(scheduler_v1::prepareMPTPruneRowsForMerge(
-        observer, 1, delta, *layer, retryPrewrite));
-    task::syncWait(storage.mergeBackStorage(retryPrewrite));
-    auto committed = task::syncWait(
-        storage2::readOne(storage.latestBackend(), storage2::mptNodeStateKey(hash)));
+    task::syncWait(storage.mergeBackStorage());
+    auto committed =
+        task::syncWait(storage2::readOne(storage.latestBackend(), storage2::mptNodeStateKey(hash)));
     BOOST_REQUIRE(committed.has_value());
     auto const stored = ledger::mpt::decodeStoredNode(committed->get());
     BOOST_CHECK_EQUAL(stored.refCount, 2U);

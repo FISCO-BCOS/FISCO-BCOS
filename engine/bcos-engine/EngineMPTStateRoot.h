@@ -37,19 +37,16 @@ namespace bcos::engine::engine_common
 {
 
 /// The result of resolveEngineBlockStateRoot: the header's state root plus, on the MPT branch,
-/// the block's full node delta. The engine commit path stashes the delta in the payload
-/// artifact so newPayload can hand it to the CommitObserver (MPT pruning) when the block
-/// commits — the observer hooks live at the "MPT delta -> backend merge" layer, not in this
-/// derivation.
+/// the block's full node delta. Pruning finalizes the private execution layer here; the payload
+/// artifact retains the delta only for post-commit notification.
 struct EngineStateRootResolution
 {
     h256 stateRoot;
     std::optional<ledger::mpt::MPTDeltaLayer> mptDelta;
 };
 
-/// Wrap a resolved MPT delta for payload-artifact storage: the entry keeps it until the
-/// durable write succeeds, and the commit path's retry re-reads it — shared ownership avoids
-/// copying the node map per attempt.
+/// Wrap a resolved MPT delta for payload-artifact storage. The entry shares the immutable delta
+/// with post-commit notification without copying the node map.
 inline std::shared_ptr<const ledger::mpt::MPTDeltaLayer> shareMptDelta(
     std::optional<ledger::mpt::MPTDeltaLayer> mptDelta)
 {
@@ -75,7 +72,7 @@ template <class ViewType>
 task::Task<EngineStateRootResolution> resolveEngineBlockStateRoot(ViewType& view,
     protocol::BlockHeader& blockHeader, ledger::LedgerConfig const& ledgerConfig,
     crypto::Hash const& hashImpl, protocol::BlockFactory& blockFactory,
-    ledger::mpt::CommitObserver const& commitObserver)
+    ledger::mpt::CommitObserver& commitObserver)
 {
     auto const blockNumber = blockHeader.number();
     if (scheduler_v1::shouldBuildMPT(
@@ -84,6 +81,8 @@ task::Task<EngineStateRootResolution> resolveEngineBlockStateRoot(ViewType& view
         auto mptDelta = co_await scheduler_v1::buildMPTStateRootForView(
             view, blockHeader, ledgerConfig, blockFactory, commitObserver.needsRefCountDeltas());
         auto const stateRoot = mptDelta.stateRoot;
+        co_await scheduler_v1::prepareMPTPruneRowsForExecution(
+            commitObserver, blockNumber, mptDelta, view);
         blockHeader.setStateRoot(stateRoot);
         co_await scheduler_v1::publishPendingBlockHeaderForMPT(view, blockHeader);
         co_return EngineStateRootResolution{stateRoot, std::move(mptDelta)};

@@ -377,7 +377,7 @@ void fillCommitments(bcos::protocol::EthBlockHeaderData& d, opeth::OpEthBlockCom
 opeth::OpEthBlockCommitments probeCommitments(VerifierFixture& f,
     bcos::protocol::EthBlockHeaderData const& ethHeader, std::vector<bcos::bytes> const& rawTxBytes)
 {
-    auto view = f.multiLayerStorage.forkCommitted();
+    auto view = f.multiLayerStorage.fork(false, false);
     view.newMutable();
     auto const number = ethHeader.number;
     // The p2p header timestamp is SECONDS (EthBlockHeaderData keeps the Ethereum RLP domain) —

@@ -216,13 +216,13 @@ struct RollbackResult
 /// the pending-layer deque — the caller guarantees it is empty, which the serialized
 /// commit path under the verifier's commit mutex provides).
 ///
-/// @tparam GlobalStateStorage MultiLayerStorage-like: forkCommitted()/mergeToBackends()/
+/// @tparam GlobalStateStorage MultiLayerStorage-like: fork(false, false)/mergeToBackends()/
 ///         MutableStorage
 template <class GlobalStateStorage>
 task::Task<RollbackResult> rollbackCommittedChain(
     GlobalStateStorage& globalStateStorage, protocol::BlockNumber targetNumber, int64_t reorgWindow)
 {
-    auto committed = globalStateStorage.forkCommitted();
+    auto committed = globalStateStorage.fork(false, false);
     auto const head = co_await ledger::getCurrentBlockNumber(committed, ledger::fromStorage);
     if (targetNumber < 0 || targetNumber >= head)
     {

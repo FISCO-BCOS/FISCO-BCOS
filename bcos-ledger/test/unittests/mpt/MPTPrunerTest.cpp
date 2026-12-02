@@ -73,10 +73,7 @@ struct InstrumentedPruneBackend
     {
         return storage.readSome(std::move(keys), std::forward<decltype(args)>(args)...);
     }
-    auto range(auto&&... args)
-    {
-        return storage.range(std::forward<decltype(args)>(args)...);
-    }
+    auto range(auto&&... args) { return storage.range(std::forward<decltype(args)>(args)...); }
     auto removeSome(std::ranges::input_range auto keys, auto&&... args)
     {
         return storage.removeSome(std::move(keys), std::forward<decltype(args)>(args)...);
@@ -111,8 +108,9 @@ struct InstrumentedPruneBackend
     bcos::task::Task<void> writeOne(
         bcos::executor_v1::StateKey key, bcos::executor_v1::StateValue value)
     {
-        co_await writeSome(std::vector<std::pair<bcos::executor_v1::StateKey,
-            bcos::executor_v1::StateValue>>{{std::move(key), std::move(value)}});
+        co_await writeSome(
+            std::vector<std::pair<bcos::executor_v1::StateKey, bcos::executor_v1::StateValue>>{
+                {std::move(key), std::move(value)}});
     }
 };
 
@@ -349,12 +347,20 @@ Pruner::StateRootLookup rootLookupOf(std::map<bcos::protocol::BlockNumber, bcos:
     };
 }
 
+template <class Backend, class Observer>
+bcos::task::Task<PruneRowBatch> preparePruneRows(Backend& backend, Observer& observer,
+    bcos::protocol::BlockNumber blockNumber, MPTDeltaLayer const& delta)
+{
+    PruneStateView parentView(backend);
+    co_return co_await observer.coPreparePruneRows(parentView, blockNumber, delta);
+}
+
 /// One full commit of block @p blockNumber over @p delta, in the production commit flow's order:
 /// prepare → apply node/metadata upserts and deletions → apply queue changes → onCommit.
 void commitPruneBlock(PruneBackend& backend, Pruner& pruner,
     bcos::protocol::BlockNumber blockNumber, MPTDeltaLayer const& delta)
 {
-    auto batch = bcos::task::syncWait(pruner.coPreparePruneRows(blockNumber, delta));
+    auto batch = bcos::task::syncWait(preparePruneRows(backend, pruner, blockNumber, delta));
     if (!batch.upserts.empty())
     {
         bcos::task::syncWait(bcos::storage2::writeSome(backend, std::move(batch.upserts)));
@@ -420,9 +426,10 @@ MPTDeltaLayer commitAccountBlock(PruneBackend& backend, auto& nodes, Pruner& pru
 BOOST_AUTO_TEST_CASE(DefaultObserverHookReturnsNoRows)
 {
     NoopCommitObserver observer;
+    PruneBackend backend;
     MPTDeltaLayer delta;
     delta.newNodes[makeHash(0x01)] = bcos::bytes{0x01};
-    auto batch = bcos::task::syncWait(observer.coPreparePruneRows(3, delta));
+    auto batch = bcos::task::syncWait(preparePruneRows(backend, observer, 3, delta));
     BOOST_CHECK(batch.deletions.empty());
 }
 
@@ -445,7 +452,7 @@ BOOST_AUTO_TEST_CASE(UncountedDeltaThrowsFailLoud)
     delta.obsoletedNodes.insert(h2);
 
     BOOST_CHECK_THROW(
-        bcos::task::syncWait(pruner.coPreparePruneRows(7, delta)), MPTInvariantViolation);
+        bcos::task::syncWait(preparePruneRows(backend, pruner, 7, delta)), MPTInvariantViolation);
     BOOST_CHECK(!pruner.countOf(h1).has_value());
     BOOST_CHECK(!pruner.countOf(h2).has_value());
     BOOST_CHECK_EQUAL(pruner.pendingCount(), 0U);
@@ -473,7 +480,7 @@ BOOST_AUTO_TEST_CASE(EmptyDeltaPassesSilently)
     BOOST_REQUIRE_EQUAL(pruner.pendingCount(), 1U);
 
     // Empty blocks still consume the matured deletion.
-    auto batch = bcos::task::syncWait(pruner.coPreparePruneRows(3, MPTDeltaLayer{}));
+    auto batch = bcos::task::syncWait(preparePruneRows(backend, pruner, 3, MPTDeltaLayer{}));
     BOOST_CHECK(batch.deletions.empty());  // not yet due
     runEmptyBlocks(backend, pruner, 4, 4);
     BOOST_CHECK(!nodeRowExists(backend, h1));
@@ -544,14 +551,10 @@ BOOST_AUTO_TEST_CASE(SharedRefCountSurvivesSingleObsoletion)
     BOOST_CHECK_EQUAL(pruner.pendingCount(), 0U);
 }
 
-BOOST_AUTO_TEST_CASE(CommitRetryPrepareIsIdempotent)
+BOOST_AUTO_TEST_CASE(PreparedRowsAreDeterministicAndAbsolute)
 {
-    // The commit flow retries a block whose merge failed by re-running coPreparePruneRows with
-    // the SAME delta (BaselineScheduler keeps the pending result; onCommit never ran). The
-    // block's effects are staged on an overlay until onCommit, so the retry recomputes from the
-    // pre-block state: identical batch, no double-applied refCountDeltas. Regression pinned:
-    // applying the deltas directly at prepare time drove a count-2 shared node 2→1→0 across the
-    // retry and scheduled the deletion of a node a second trie still referenced.
+    // Preparation is a pure transition over the parent view. Repeating the same execution
+    // produces the same absolute rows without changing the backend or sharing staged state.
     PruneBackend backend;
     BackendNodeStorage nodes(backend);
     Pruner pruner(backend, /*pruneWindow=*/5);
@@ -580,12 +583,12 @@ BOOST_AUTO_TEST_CASE(CommitRetryPrepareIsIdempotent)
     MPTDeltaLayer delta3;
     delta3.refCountDeltas[shared] = -1;
     delta3.obsoletedNodes.insert(shared);
-    auto first = bcos::task::syncWait(pruner.coPreparePruneRows(3, delta3));
+    auto first = bcos::task::syncWait(preparePruneRows(backend, pruner, 3, delta3));
     BOOST_CHECK(first.deletions.empty());
     // The base tables are untouched until onCommit: the pre-block count still reads 2.
     BOOST_CHECK(pruner.countOf(shared) == std::optional<uint64_t>{2});
 
-    auto retry = bcos::task::syncWait(pruner.coPreparePruneRows(3, delta3));
+    auto retry = bcos::task::syncWait(preparePruneRows(backend, pruner, 3, delta3));
     BOOST_CHECK(retry.deletions == first.deletions);
     // The retry armed no schedule: the only pending entry is still the expiring node's.
     BOOST_CHECK(!pruner.deadlineOf(shared).has_value());
@@ -604,15 +607,174 @@ BOOST_AUTO_TEST_CASE(CommitRetryPrepareIsIdempotent)
     // The same idempotency at a DELETION block: the expiring node matures at block 7. Two
     // prepares produce the same one-key batch; one onCommit + one apply removes the row once.
     runEmptyBlocks(backend, pruner, 4, 6);
-    auto firstAt7 = bcos::task::syncWait(pruner.coPreparePruneRows(7, MPTDeltaLayer{}));
+    auto firstAt7 = bcos::task::syncWait(preparePruneRows(backend, pruner, 7, MPTDeltaLayer{}));
     BOOST_REQUIRE_EQUAL(firstAt7.deletions.size(), 1U);
-    auto retryAt7 = bcos::task::syncWait(pruner.coPreparePruneRows(7, MPTDeltaLayer{}));
+    auto retryAt7 = bcos::task::syncWait(preparePruneRows(backend, pruner, 7, MPTDeltaLayer{}));
     BOOST_CHECK(retryAt7.deletions == firstAt7.deletions);
     pruner.onCommit(7, MPTDeltaLayer{});
     bcos::task::syncWait(bcos::storage2::removeSome(backend, std::move(firstAt7.deletions)));
+    bcos::task::syncWait(bcos::storage2::removeSome(backend, std::move(firstAt7.queueDeletions)));
     BOOST_CHECK(!nodeRowExists(backend, expiring));
     BOOST_CHECK(!pruner.countOf(expiring).has_value());
     BOOST_CHECK_EQUAL(pruner.pendingCount(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(ShardedBackendConsumesMaturedQueueEntries)
+{
+    using ShardedBackend =
+        bcos::storage2::memory_storage::MemoryStorage<bcos::executor_v1::StateKey,
+            bcos::executor_v1::StateValue,
+            bcos::storage2::memory_storage::Attribute(bcos::storage2::memory_storage::ORDERED |
+                                                      bcos::storage2::memory_storage::CONCURRENT),
+            std::hash<bcos::executor_v1::StateKey>>;
+    using ShardedView = bcos::storage2::View<FlatMutableStorage, void, ShardedBackend>;
+    static_assert(!bcos::storage2::kGloballyOrderedStorage<ShardedView>);
+
+    ShardedBackend backend;
+    MPTPruner<ShardedBackend> pruner(backend, /*pruneWindow=*/1);
+    auto const expiring = makeHash(0x02);
+    bcos::bytes const raw{0x22};
+    auto apply = [&backend](ShardedView& view, PruneRowBatch batch) {
+        if (!batch.upserts.empty())
+        {
+            bcos::task::syncWait(
+                bcos::storage2::writeSome(mutableStorage(view), std::move(batch.upserts)));
+        }
+        if (!batch.deletions.empty())
+        {
+            bcos::task::syncWait(
+                bcos::storage2::removeSome(mutableStorage(view), std::move(batch.deletions)));
+        }
+        if (!batch.queueUpserts.empty())
+        {
+            bcos::task::syncWait(
+                bcos::storage2::writeSome(mutableStorage(view), std::move(batch.queueUpserts)));
+        }
+        if (!batch.queueDeletions.empty())
+        {
+            bcos::task::syncWait(
+                bcos::storage2::removeSome(mutableStorage(view), std::move(batch.queueDeletions)));
+        }
+        bcos::task::syncWait(bcos::storage2::merge(backend, mutableStorage(view)));
+    };
+    auto prepare = [&pruner](ShardedView& view, bcos::protocol::BlockNumber block,
+                       MPTDeltaLayer const& delta) {
+        auto parent = view.fork(false, true);
+        PruneStateView parentStorage(parent);
+        return bcos::task::syncWait(pruner.coPreparePruneRows(parentStorage, block, delta));
+    };
+
+    ShardedView view1(&backend);
+    view1.newMutable();
+    MPTDeltaLayer delta1;
+    delta1.refCountDeltas[expiring] = 1;
+    delta1.newNodes[expiring] = raw;
+    apply(view1, prepare(view1, 1, delta1));
+
+    ShardedView view2(&backend);
+    view2.newMutable();
+    MPTDeltaLayer delta2;
+    delta2.refCountDeltas[expiring] = -1;
+    delta2.obsoletedNodes.insert(expiring);
+    apply(view2, prepare(view2, 2, delta2));
+    BOOST_CHECK_EQUAL(pruner.pendingCount(), 1U);
+
+    ShardedView view3(&backend);
+    view3.newMutable();
+    auto batch3 = prepare(view3, 3, MPTDeltaLayer{});
+    BOOST_REQUIRE_EQUAL(batch3.deletions.size(), 1U);
+    apply(view3, std::move(batch3));
+    BOOST_CHECK_EQUAL(pruner.pendingCount(), 0U);
+    BOOST_CHECK(!nodeRowExists(backend, expiring));
+}
+
+BOOST_AUTO_TEST_CASE(PendingParentLayersSupplyAbsoluteCounts)
+{
+    PruneBackend backend;
+    Pruner pruner(backend, /*pruneWindow=*/5);
+    auto const shared = makeHash(0x01);
+    auto const expiring = makeHash(0x02);
+    bcos::bytes const sharedRaw{0x11};
+    bcos::bytes const expiringRaw{0x22};
+
+    auto apply = [](FlatStateView& view, PruneRowBatch batch) {
+        if (!batch.upserts.empty())
+        {
+            bcos::task::syncWait(
+                bcos::storage2::writeSome(mutableStorage(view), std::move(batch.upserts)));
+        }
+        if (!batch.deletions.empty())
+        {
+            bcos::task::syncWait(
+                bcos::storage2::removeSome(mutableStorage(view), std::move(batch.deletions)));
+        }
+        if (!batch.queueUpserts.empty())
+        {
+            bcos::task::syncWait(
+                bcos::storage2::writeSome(mutableStorage(view), std::move(batch.queueUpserts)));
+        }
+        if (!batch.queueDeletions.empty())
+        {
+            bcos::task::syncWait(
+                bcos::storage2::removeSome(mutableStorage(view), std::move(batch.queueDeletions)));
+        }
+    };
+    auto prepare = [&pruner](FlatStateView& view, bcos::protocol::BlockNumber block,
+                       MPTDeltaLayer const& delta) {
+        auto parent = view.fork(false, true);
+        PruneStateView parentStorage(parent);
+        return bcos::task::syncWait(pruner.coPreparePruneRows(parentStorage, block, delta));
+    };
+    auto storedCount = [](FlatStateView& view, bcos::h256 const& hash) {
+        auto entry = bcos::task::syncWait(
+            bcos::storage2::readOne(view, bcos::ledger::mptNodeStateKey(hash)));
+        BOOST_REQUIRE(entry.has_value());
+        return decodeStoredNode(entry->get()).refCount;
+    };
+
+    auto view1 = makeFlatView(backend);
+    MPTDeltaLayer delta1;
+    delta1.refCountDeltas[shared] = 1;
+    delta1.newNodes[shared] = sharedRaw;
+    delta1.refCountDeltas[expiring] = 1;
+    delta1.newNodes[expiring] = expiringRaw;
+    apply(view1, prepare(view1, 1, delta1));
+    BOOST_CHECK_EQUAL(storedCount(view1, shared), 1U);
+
+    auto view2 = makeFlatView(backend);
+    view2.m_immutableStorages.push_back(view1.m_mutableStorage);
+    MPTDeltaLayer delta2;
+    delta2.refCountDeltas[shared] = 1;
+    delta2.newNodes[shared] = sharedRaw;
+    delta2.refCountDeltas[expiring] = -1;
+    delta2.obsoletedNodes.insert(expiring);
+    apply(view2, prepare(view2, 2, delta2));
+    BOOST_CHECK_EQUAL(storedCount(view2, shared), 2U);
+    BOOST_CHECK(!nodeRowExists(backend, shared));
+
+    auto view3 = makeFlatView(backend);
+    view3.m_immutableStorages.push_back(view2.m_mutableStorage);
+    view3.m_immutableStorages.push_back(view1.m_mutableStorage);
+    MPTDeltaLayer delta3;
+    delta3.refCountDeltas[shared] = -1;
+    delta3.obsoletedNodes.insert(shared);
+    apply(view3, prepare(view3, 3, delta3));
+    BOOST_CHECK_EQUAL(storedCount(view3, shared), 1U);
+    BOOST_CHECK(!nodeRowExists(backend, shared));
+
+    auto view7 = makeFlatView(backend);
+    view7.m_immutableStorages.push_back(view3.m_mutableStorage);
+    view7.m_immutableStorages.push_back(view2.m_mutableStorage);
+    view7.m_immutableStorages.push_back(view1.m_mutableStorage);
+    auto batch7 = prepare(view7, 7, MPTDeltaLayer{});
+    BOOST_REQUIRE_EQUAL(batch7.deletions.size(), 1U);
+    BOOST_CHECK(batch7.deletions.front() == bcos::ledger::mptNodeStateKey(expiring));
+    BOOST_CHECK(!batch7.queueDeletions.empty());
+    apply(view7, std::move(batch7));
+    auto deleted = bcos::task::syncWait(
+        bcos::storage2::readOne(view7, bcos::ledger::mptNodeStateKey(expiring)));
+    BOOST_CHECK(!deleted.has_value());
+    BOOST_CHECK(!nodeRowExists(backend, expiring));
 }
 
 BOOST_AUTO_TEST_CASE(RevivalRevokesPendingDelete)
@@ -1832,7 +1994,7 @@ BOOST_AUTO_TEST_CASE(RebuildInvalidatesUntrackedStoredCounts)
     BOOST_CHECK_EQUAL(rebuilt.trackedCount(), trackedAfterRebuild);
 }
 
-BOOST_AUTO_TEST_CASE(FailedRollbackRebuildRecoversBeforeNextCommit)
+BOOST_AUTO_TEST_CASE(FailedRollbackRebuildRequiresExplicitRestart)
 {
     InstrumentedPruneBackend backend;
     BackendNodeStorage nodes(backend);
@@ -1856,22 +2018,27 @@ BOOST_AUTO_TEST_CASE(FailedRollbackRebuildRecoversBeforeNextCommit)
     backend.failOnMptBatch = backend.mptBatches + 2;
     BOOST_CHECK_THROW(
         bcos::task::syncWait(pruner.coOnRollback(1, rootLookupOf(roots))), std::runtime_error);
-    auto marker = bcos::task::syncWait(bcos::storage2::readOne(backend,
-        bcos::executor_v1::StateKey{bcos::storage2::kMPTPruneMetaTable,
-            bcos::storage2::kMPTPruneRebuildInProgressKey}));
+    auto marker = bcos::task::syncWait(bcos::storage2::readOne(
+        backend, bcos::executor_v1::StateKey{bcos::storage2::kMPTPruneMetaTable,
+                     bcos::storage2::kMPTPruneRebuildInProgressKey}));
     BOOST_REQUIRE(marker.has_value());
     BOOST_CHECK_EQUAL(marker->get(), "1");
 
-    backend.failOnMptBatch = backend.mptBatches + 1;
-    BOOST_CHECK_THROW(
-        bcos::task::syncWait(pruner.coPreparePruneRows(2, MPTDeltaLayer{})), std::runtime_error);
     backend.failOnMptBatch = -1;
+    auto const batchesBeforePrepare = backend.mptBatches;
+    BOOST_CHECK_THROW(bcos::task::syncWait(preparePruneRows(backend, pruner, 2, MPTDeltaLayer{})),
+        MPTInvariantViolation);
+    BOOST_CHECK_EQUAL(backend.mptBatches, batchesBeforePrepare);
+
+    bcos::task::syncWait(pruner.init(1, /*executorVersion=*/0, rootLookupOf(roots),
+        /*sweepGarbage=*/false, /*progress=*/{}, /*forceRebuild=*/true));
     PruneRowBatch next;
-    BOOST_CHECK_NO_THROW(next = bcos::task::syncWait(pruner.coPreparePruneRows(2, MPTDeltaLayer{})));
+    BOOST_CHECK_NO_THROW(
+        next = bcos::task::syncWait(preparePruneRows(backend, pruner, 2, MPTDeltaLayer{})));
     BOOST_CHECK(!next.upserts.empty());
-    marker = bcos::task::syncWait(bcos::storage2::readOne(backend,
-        bcos::executor_v1::StateKey{bcos::storage2::kMPTPruneMetaTable,
-            bcos::storage2::kMPTPruneRebuildInProgressKey}));
+    marker = bcos::task::syncWait(bcos::storage2::readOne(
+        backend, bcos::executor_v1::StateKey{bcos::storage2::kMPTPruneMetaTable,
+                     bcos::storage2::kMPTPruneRebuildInProgressKey}));
     BOOST_REQUIRE(marker.has_value());
     BOOST_CHECK_EQUAL(marker->get(), "0");
     BOOST_CHECK(pruner.countOf(rootA) == std::optional<uint64_t>{1});
@@ -1919,8 +2086,8 @@ BOOST_AUTO_TEST_CASE(MalformedMetadataIntegerThrowsTypedException)
     bcos::storage::Entry invalid;
     invalid.set(std::string_view{"1 trailing"});
     bcos::task::syncWait(bcos::storage2::writeOne(backend,
-        bcos::executor_v1::StateKey{bcos::storage2::kMPTPruneMetaTable,
-            bcos::storage2::kMPTPruneTrackedCountKey},
+        bcos::executor_v1::StateKey{
+            bcos::storage2::kMPTPruneMetaTable, bcos::storage2::kMPTPruneTrackedCountKey},
         std::move(invalid)));
     Pruner restored(backend, 2);
     BOOST_CHECK_THROW(bcos::task::syncWait(restored.init(
@@ -2053,7 +2220,7 @@ BOOST_AUTO_TEST_CASE(NewNodesGuardKeepsQueueEntryForRecheck)
     MPTDeltaLayer delta4;
     delta4.refCountDeltas[h1] = 0;
     delta4.newNodes[h1] = bcos::bytes{0x11};
-    auto batch4 = bcos::task::syncWait(pruner.coPreparePruneRows(4, delta4));
+    auto batch4 = bcos::task::syncWait(preparePruneRows(backend, pruner, 4, delta4));
     BOOST_CHECK(batch4.deletions.empty());
     pruner.onCommit(4, delta4);
     BOOST_CHECK(nodeRowExists(backend, h1));
@@ -2065,9 +2232,10 @@ BOOST_AUTO_TEST_CASE(NewNodesGuardKeepsQueueEntryForRecheck)
 
     // The next block's prepare re-checks the kept entry: with a clean delta the matured
     // deletion confirms normally.
-    auto batch5 = bcos::task::syncWait(pruner.coPreparePruneRows(5, MPTDeltaLayer{}));
+    auto batch5 = bcos::task::syncWait(preparePruneRows(backend, pruner, 5, MPTDeltaLayer{}));
     BOOST_REQUIRE_EQUAL(batch5.deletions.size(), 1U);
     bcos::task::syncWait(bcos::storage2::removeSome(backend, std::move(batch5.deletions)));
+    bcos::task::syncWait(bcos::storage2::removeSome(backend, std::move(batch5.queueDeletions)));
     pruner.onCommit(5, MPTDeltaLayer{});
     BOOST_CHECK(!nodeRowExists(backend, h1));
     BOOST_CHECK(!pruner.countOf(h1).has_value());

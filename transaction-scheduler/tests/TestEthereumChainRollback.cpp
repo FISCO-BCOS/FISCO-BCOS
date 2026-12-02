@@ -489,7 +489,7 @@ BOOST_FIXTURE_TEST_CASE(staleReorgRetryRollsBackAndCommits, RBFixture)
         // must see head 3 only after the test writes the row the real ledger would. Here
         // the rollback's own write is what's stored:
         {
-            auto view = multiLayerStorage.forkCommitted();
+            auto view = multiLayerStorage.fork(false, false);
             auto head = co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
             BOOST_CHECK_EQUAL(head, 2);
         }
@@ -531,7 +531,7 @@ BOOST_FIXTURE_TEST_CASE(rollbackChainRestoresAndRefuses, RBFixture)
         BOOST_CHECK_EQUAL(result.newHead, 2);
         BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(200));
         {
-            auto view = multiLayerStorage.forkCommitted();
+            auto view = multiLayerStorage.fork(false, false);
             auto head = co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
             BOOST_CHECK_EQUAL(head, 2);
         }
@@ -545,7 +545,7 @@ BOOST_FIXTURE_TEST_CASE(rollbackChainRestoresAndRefuses, RBFixture)
         BOOST_CHECK_THROW(co_await verifier.rollbackChain(multiLayerStorage, 1), RollbackRefused);
         BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(200));
         {
-            auto view = multiLayerStorage.forkCommitted();
+            auto view = multiLayerStorage.fork(false, false);
             auto head = co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
             BOOST_CHECK_EQUAL(head, 2);
         }
@@ -596,7 +596,7 @@ BOOST_FIXTURE_TEST_CASE(staleNonCanonicalParentStillThrows, RBFixture)
             StaleOrOutOfOrderBlock);
         BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(400));
         {
-            auto view = multiLayerStorage.forkCommitted();
+            auto view = multiLayerStorage.fork(false, false);
             auto head = co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
             BOOST_CHECK_EQUAL(head, 4);
         }

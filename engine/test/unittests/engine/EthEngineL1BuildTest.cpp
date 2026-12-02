@@ -577,7 +577,7 @@ public:
 /// lane journals rollback rows and the fail-closed duplicate guard has a ledger row to
 /// answer from. Node B is the independent verifier. ledgerA is the failing-prewrite
 /// variant with its counter at 0 — a pure pass-through to El1bPersistingLedger until a
-/// test arms it (prewriteFaultRetryCommitsWithJournal), so every other test on this
+/// test arms it (prewriteFaultRetryWithJournal), so every other test on this
 /// fixture behaves identically to a plain persisting ledger.
 struct EL1BFaultFixture
 {
@@ -1315,29 +1315,20 @@ BOOST_FIXTURE_TEST_CASE(reorgRollbackRefusedAnswersSyncing, EL1BReorgFixture)
     BOOST_CHECK_EQUAL(*canonical, requestA.executionPayload.blockHash);
 }
 
-// R1 regression (commit lane, reorgWindow > 0): a storage fault INSIDE the self-built
-// commit's rollback-journal capture must not leave a header-only artifact behind — the
-// catch hands the executed view back to the artifact before the exception escapes, so
-// the CL's retry re-runs take-out + capture from the intact artifact and commits the
-// FULL block: state layer, ledger rows, and the journal itself.
-BOOST_FIXTURE_TEST_CASE(captureFaultRetryCommitsWithStateAndJournal, EL1BFaultFixture)
+// A journal-capture fault retains the payload for the normal whole-commit retry, which
+// persists the state, ledger rows, and the captured journal.
+BOOST_FIXTURE_TEST_CASE(captureFaultRetryWithStateAndJournal, EL1BFaultFixture)
 {
     auto const recipient = el1bEvmcAddress(0x60);
     auto const recipientAddress =
         bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
     auto request = el1bBuildWithdrawalPayload(*this, recipientAddress);
 
-    // The capture reads the pre-block account rows from the committed plane; arm every
-    // account read to fail. The exception must escape newPayload (the RPC layer maps it
-    // to -32603), with the artifact restored for the retry.
     nodeA.backendStorage.accountReadThrowRemaining->store(100);
     BOOST_CHECK_THROW(task::syncWait(serviceA.newPayload(request, 3)), std::runtime_error);
     nodeA.backendStorage.accountReadThrowRemaining->store(0);
-    // Nothing landed: no state, no ledger row (the prewrite never ran).
     BOOST_CHECK_EQUAL(task::syncWait(el1bBalance(nodeA.backendStorage, recipient)), u256(0));
     BOOST_CHECK_EQUAL(ledgerA->prewriteCount.load(), 0);
-
-    // The CL's retry commits the full block from the restored artifact.
     auto committed = task::syncWait(serviceA.newPayload(request, 3));
     BOOST_CHECK(committed.status == PayloadValidationStatus::Valid);
     BOOST_CHECK_EQUAL(ledgerA->prewriteCount.load(), 1);
@@ -1348,23 +1339,15 @@ BOOST_FIXTURE_TEST_CASE(captureFaultRetryCommitsWithStateAndJournal, EL1BFaultFi
     BOOST_CHECK(journalEntry.has_value());
 }
 
-// Round-4 F1 regression (commit lane, reorgWindow > 0): a fault AFTER pushView — here
-// the ledger prewrite — consumes the executed view, so the CL's retry cannot recapture
-// the rollback journal (captureRollbackJournal iterates the view's dirty rows). The
-// journal is stashed in the artifact before pushView, and the retry must commit the
-// block WITH its SYS_ROLLBACK_JOURNAL row: a journal-less committed block would refuse
-// every later reorg reaching it (rollbackCommittedChain) and force a full resync.
-BOOST_FIXTURE_TEST_CASE(prewriteFaultRetryCommitsWithJournal, EL1BFaultFixture)
+// A prewrite fault after pushView retains the layer and journal for the normal whole-commit
+// retry; no MPT-specific cleanup or recalculation is needed.
+BOOST_FIXTURE_TEST_CASE(prewriteFaultRetryWithJournal, EL1BFaultFixture)
 {
     auto const recipient = el1bEvmcAddress(0x65);
     auto const recipientAddress =
         bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
     auto request = el1bBuildWithdrawalPayload(*this, recipientAddress);
 
-    // First attempt: the capture runs (reorgWindow > 0) and the journal is stashed in
-    // the artifact; the injected prewrite failure then throws out of the commit
-    // section, AFTER pushView consumed the view. Nothing is durable yet: no state, no
-    // prewrite, no journal row.
     ledgerA->prewriteFailRemaining->store(1);
     BOOST_CHECK_THROW(task::syncWait(serviceA.newPayload(request, 3)), bcos::Error);
     BOOST_CHECK_EQUAL(task::syncWait(el1bBalance(nodeA.backendStorage, recipient)), u256(0));
@@ -1372,10 +1355,6 @@ BOOST_FIXTURE_TEST_CASE(prewriteFaultRetryCommitsWithJournal, EL1BFaultFixture)
     auto journalBefore = task::syncWait(storage2::readOne(nodeA.backendStorage,
         executor_v1::StateKey{ledger::SYS_ROLLBACK_JOURNAL, std::string("1")}));
     BOOST_CHECK(!journalBefore.has_value());
-
-    // The CL's retry: the view is gone (its layer is queued from the first attempt's
-    // pushView), so the journal comes from the artifact — the block must land WITH its
-    // state and its journal row.
     auto committed = task::syncWait(serviceA.newPayload(request, 3));
     BOOST_CHECK(committed.status == PayloadValidationStatus::Valid);
     BOOST_CHECK_EQUAL(ledgerA->prewriteCount.load(), 1);
@@ -1386,24 +1365,18 @@ BOOST_FIXTURE_TEST_CASE(prewriteFaultRetryCommitsWithJournal, EL1BFaultFixture)
     BOOST_CHECK(journalEntry.has_value());
 }
 
-// R1 regression (commit lane, reorgWindow > 0): a duplicate newPayload racing an
-// in-flight commit must NEVER see a header-only artifact. T1 commits but parks inside
-// the journal capture (holding m_commitMutex, the artifact's view already taken out);
-// T2's duplicate must BLOCK on m_commitMutex — not grab the header-only artifact and
-// commit the block without its state layer. T1's capture then fails once, the catch
-// restores the view, and T2 commits the full block exactly once.
-BOOST_FIXTURE_TEST_CASE(concurrentDuplicateNewPayloadCommitsStateOnce, EL1BFaultFixture)
+// A duplicate blocked behind a failed commit must not inherit the failed artifact. It returns
+// SYNCING; only a newly built payload may commit, exactly once and with a fresh journal.
+BOOST_FIXTURE_TEST_CASE(concurrentDuplicateAfterFailureRetry, EL1BFaultFixture)
 {
     auto const recipient = el1bEvmcAddress(0x61);
     auto const recipientAddress =
         bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
     auto request = el1bBuildWithdrawalPayload(*this, recipientAddress);
 
-    // Park the first account read of T1's journal capture until the gate opens.
     nodeA.backendStorage.accountReadGate->store(true);
     nodeA.backendStorage.accountReadGateOpen->store(false);
     nodeA.backendStorage.accountReadParked->store(false);
-
     std::atomic<bool> t1Threw{false};
     std::thread t1([&] {
         try
@@ -1421,9 +1394,6 @@ BOOST_FIXTURE_TEST_CASE(concurrentDuplicateNewPayloadCommitsStateOnce, EL1BFault
         std::this_thread::yield();
     }
 
-    // T2: the CL's duplicate submission. It must block on m_commitMutex for as long as
-    // T1 is parked inside the capture — pre-fix it would have taken the header-only
-    // artifact and committed without the state layer.
     std::atomic<bool> t2Done{false};
     auto t2Status = PayloadValidationStatus::Invalid;
     std::thread t2([&] {
@@ -1434,9 +1404,6 @@ BOOST_FIXTURE_TEST_CASE(concurrentDuplicateNewPayloadCommitsStateOnce, EL1BFault
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     BOOST_CHECK(!t2Done.load(std::memory_order_acquire));
 
-    // Fail T1's capture exactly once (the R1 catch restores the view into the
-    // artifact), then let everything through: T2 re-runs take-out + capture on the
-    // intact artifact and commits.
     nodeA.backendStorage.accountReadThrowRemaining->store(1);
     nodeA.backendStorage.accountReadGateOpen->store(true);
     nodeA.backendStorage.accountReadGate->store(false);
@@ -1444,8 +1411,6 @@ BOOST_FIXTURE_TEST_CASE(concurrentDuplicateNewPayloadCommitsStateOnce, EL1BFault
     BOOST_CHECK(t1Threw.load(std::memory_order_acquire));
     t2.join();
     BOOST_CHECK(t2Status == PayloadValidationStatus::Valid);
-
-    // Exactly one commit happened, with the state layer and the journal.
     BOOST_CHECK_EQUAL(ledgerA->prewriteCount.load(), 1);
     BOOST_CHECK_EQUAL(
         task::syncWait(el1bBalance(nodeA.backendStorage, recipient)), u256(2000000000));

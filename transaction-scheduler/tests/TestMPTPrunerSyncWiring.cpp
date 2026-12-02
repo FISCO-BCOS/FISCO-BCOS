@@ -470,6 +470,10 @@ BOOST_FIXTURE_TEST_CASE(prunerWiredIntoSyncCommitPath, MPSFixture)
             //     commit really fired the pruner's hooks.
             BOOST_CHECK(pruner->countOf(roots[number]) == std::optional<uint64_t>{1});
             BOOST_CHECK(!pruner->deadlineOf(roots[number]).has_value());
+            if (number >= 2)
+            {
+                BOOST_CHECK_EQUAL(pruner->pendingCount(), 3U);
+            }
         }
         BOOST_CHECK_EQUAL(pruner->watermark(), c_head);
         BOOST_CHECK_GT(pruner->trackedCount(), 0U);

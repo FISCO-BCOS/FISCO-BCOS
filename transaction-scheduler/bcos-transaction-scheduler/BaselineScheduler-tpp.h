@@ -360,6 +360,8 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coExecute
             try
             {
                 mptDelta.emplace(co_await buildMPTStateRoot(view, *blockHeader, *ledgerConfig));
+                co_await prepareMPTPruneRowsForExecution(
+                    *m_mptCommitObserver, blockHeader->number(), *mptDelta, view);
                 mptStateRoot = mptDelta->stateRoot;
             }
             catch (std::exception& e)
@@ -443,8 +445,6 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coExecute
             std::unique_lock resultsLock(m_resultsMutex);
             assert(m_results.size() < MAX_PENDING_RESULTS);
 
-            executeResult->m_mptStateLayer =
-                executeResult->m_mptDelta ? view.m_mutableStorage : nullptr;
             m_multiLayerStorage.get().pushView(std::move(view));
             try
             {
@@ -601,47 +601,20 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
                 m_ledger.get(), result->m_transactions, result->m_block, prewriteStorage);
         }
 
-        // FIB-104: mergeBackStorage is a heavy IO step (RocksDB / cache
-        // write). Holding m_resultsMutex across it would needlessly serialize
-        // coExecuteBlock against commit IO. The pop_back must follow a
-        // successful merge so that on failure the pending entry is retained
-        // for retry, but it does not have to share the same critical section.
+        // FIB-104: merging the exact layer is a heavy IO step. Holding m_resultsMutex
+        // across it would needlessly serialize coExecuteBlock against commit IO. The
+        // result is consumed only after success; failure retains it for ordinary commit retry.
         //
-        // During the brief gap between mergeBackStorage's internal
-        // m_storages.pop_back and our m_results.pop_back, coExecuteBlock may
+        // During the brief gap between mergeBackStorage removing the oldest layer and our
+        // m_results.pop_back, coExecuteBlock may
         // see m_results.size() one larger than m_storages.size(); this is
         // harmless because (a) fork() snapshots m_storages directly under its
         // own mutex, (b) backpressure is only over-conservative by one, and
         // (c) m_results.back() cannot change here — m_commitMutex guarantees
         // a single committer.
-        // With pruning disabled, the builder's trie-node rows ride the block's mutable layer.
-        // With pruning enabled, the helper below replaces those provisional rows in the published
-        // layer and also writes the final rows to prewriteStorage. Both shapes land with flat
-        // state in one backend merge — one WriteBatch, one Write (RocksDBStorage2::merge).
-        //
-        // MPT pruning (CommitObserver::coPreparePruneRows): the observer turns the block's
-        // delta into node/metadata upserts, expired deletions and queue changes, applied to
-        // prewriteStorage so they land in the SAME WriteBatch as the block data —
-        // data and deletions can never diverge across a crash, and the deletion decision runs
-        // here, under m_commitMutex, so it can
-        // never race a concurrent commit reviving the node (F2 review fix: an earlier revision
-        // deleted from the observer's private worker thread, which could remove a node a
-        // concurrent block had just revived). The NoopCommitObserver default returns an empty
-        // batch, so a node without pruning configured pays nothing here — and pays nothing on the
-        // execute path either: buildMPTStateRoot skips the refCountDeltas tally unless the
-        // observer's needsRefCountDeltas() says it counts references.
-        // The observer is read ONCE per commit so coPreparePruneRows and onCommit below see
-        // the same observer even if stop()'s reset lands mid-commit (impossible today — the
-        // reset holds m_commitMutex, which this coroutine holds — but cheap insurance).
+        // MPT rows, including pruning metadata, were finalized in this layer during execution.
+        // Commit only pairs the immutable layer with the ledger prewrite.
         auto const commitObserver = m_mptCommitObserver;
-        if (result->m_mptDelta)
-        {
-            // The shared pre-commit hook (BaselineSchedulerMPTHelpers.h), also fired by the
-            // engine services' commit paths: deletion keys of expired node rows land in
-            // prewriteStorage, i.e. in the SAME WriteBatch as the block data.
-            co_await prepareMPTPruneRowsForMerge(*commitObserver, header->number(),
-                *result->m_mptDelta, *result->m_mptStateLayer, prewriteStorage);
-        }
         {
             ittapi::Report mergeReport(ittapi::ITT_DOMAINS::instance().BASE_SCHEDULER,
                 ittapi::ITT_DOMAINS::instance().MERGE_STATE);
@@ -985,7 +958,7 @@ void BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::trac
                 // traced dispatch performs cancellation before every opcode.
                 static_cast<evmone::VM*>(vm.get_raw_pointer())->add_tracer(std::move(collector));
 
-                auto view = self->m_multiLayerStorage.get().forkCommitted();
+                auto view = self->m_multiLayerStorage.get().fork(false, false);
                 auto receipt = co_await ledger::getReceipt(view, hash, self->m_blockFactory.get());
                 if (!receipt)
                 {
@@ -1098,7 +1071,7 @@ void BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::trac
                 }
                 if (!found || !tracer->result())
                     throw std::runtime_error("transaction body unavailable in canonical block");
-                auto finalView = self->m_multiLayerStorage.get().forkCommitted();
+                auto finalView = self->m_multiLayerStorage.get().fork(false, false);
                 auto finalCanonical =
                     co_await ledger::getBlockHash(finalView, number, ledger::fromStorage);
                 if (!finalCanonical || *finalCanonical != targetBlockHash)
@@ -1228,11 +1201,9 @@ template <class MultiLayerStorage, class Executor, class SchedulerImpl, class Le
     requires BaselineSchedulerParams<MultiLayerStorage, Executor, SchedulerImpl, Ledger>
 void BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::resetMPTCommitObserver()
 {
-    // Blocking lock, unlike coCommitBlock's try_to_lock: wait out any in-flight commit so
-    // that once this returns, no thread will ever dereference the previous observer from the
-    // commit path again (the commit path reads m_mptCommitObserver only while holding
-    // m_commitMutex). The execute path never dereferences the pointer — it reads the atomic
-    // m_trackRefCounts flag, whose stale value is harmless either way.
+    // Execution finalizes pruning rows and commit notifies the observer. Wait for both paths
+    // before releasing the observer and its backend.
+    std::unique_lock executeLock(m_executeMutex);
     std::unique_lock commitLock(m_commitMutex);
     m_mptCommitObserver = std::make_shared<ledger::mpt::NoopCommitObserver>();
     m_trackRefCounts.store(false, std::memory_order_relaxed);

@@ -20,7 +20,7 @@
  *        state-root producer applies the SAME transition rule; this header aliases the
  *        gates into scheduler_v1, forwards the XOR fold, and defines the shared
  *        build/publish/prune helpers (buildMPTStateRootForView,
- *        publishPendingBlockHeaderForMPT, prepareMPTPruneRows).
+ *        publishPendingBlockHeaderForMPT, prepareMPTPruneRowsForExecution).
  */
 #pragma once
 
@@ -155,100 +155,45 @@ task::Task<void> publishPendingBlockHeaderForMPT(
         std::move(headerEntry));
 }
 
-/// The pre-commit pruning hook, shared by every producer that lands an MPT delta (the PBFT
-/// BaselineScheduler::coCommitBlock and the engine services' newPayload commit): the observer
-/// turns the block's delta into node/metadata upserts, expired deletions and queue changes,
-/// applied to @p prewriteStorage so they land in the SAME WriteBatch as the block data
-/// (CommitObserver.h explains the crash-atomicity contract). The NoopCommitObserver default returns
-/// an empty batch, so a node without pruning configured pays nothing.
-///
-/// SERIALIZATION CONTRACT: MPTPruner stages the block's counting work on a single shared
-/// overlay between this call and the matching CommitObserver::onCommit, so the caller must
-/// hold its commit mutex across [prepareMPTPruneRows -> merge -> onCommit] and thereby
-/// serialize the triple against every other commit (BaselineScheduler::m_commitMutex, the
-/// engine services' m_commitMutex). A commit that fails before onCommit simply re-runs this
-/// helper on retry — the staged overlay is discarded and re-derived (idempotent).
 template <class MutableStorageType>
 task::Task<void> applyMPTPruneRows(
-    ledger::mpt::PruneRowBatch pruneRows, MutableStorageType& prewriteStorage)
+    ledger::mpt::PruneRowBatch pruneRows, MutableStorageType& stateLayer)
 {
     if (!pruneRows.upserts.empty())
     {
-        co_await storage2::writeSome(prewriteStorage, std::move(pruneRows.upserts));
+        co_await storage2::writeSome(stateLayer, std::move(pruneRows.upserts));
     }
     if (!pruneRows.deletions.empty())
     {
-        // The mutable layer is LOGICAL_DELETION: removeSome writes tombstones that the
-        // merge turns into physical deletes in the backend's WriteBatch (and removals
-        // in the cache fan-out).
-        co_await storage2::removeSome(prewriteStorage, std::move(pruneRows.deletions));
+        co_await storage2::removeSome(stateLayer, std::move(pruneRows.deletions));
     }
     if (!pruneRows.queueUpserts.empty())
     {
-        co_await storage2::writeSome(prewriteStorage, std::move(pruneRows.queueUpserts));
+        co_await storage2::writeSome(stateLayer, std::move(pruneRows.queueUpserts));
     }
     if (!pruneRows.queueDeletions.empty())
     {
-        co_await storage2::removeSome(prewriteStorage, std::move(pruneRows.queueDeletions));
+        co_await storage2::removeSome(stateLayer, std::move(pruneRows.queueDeletions));
     }
 }
 
-template <class MutableStorageType>
-task::Task<void> prepareMPTPruneRows(ledger::mpt::CommitObserver& commitObserver,
-    protocol::BlockNumber blockNumber, ledger::mpt::MPTDeltaLayer const& mptDelta,
-    MutableStorageType& prewriteStorage)
+/// Finalize pruning while the block's layer is still private to execution. The observer reads
+/// the parent chain without the provisional count=1 rows in the current mutable layer, then
+/// writes absolute final values back into that layer. Publication and commit never mutate the
+/// rows again, so later blocks see a stable layer and merging the same layer is idempotent.
+template <class ViewType>
+task::Task<void> prepareMPTPruneRowsForExecution(ledger::mpt::CommitObserver& commitObserver,
+    protocol::BlockNumber blockNumber, ledger::mpt::MPTDeltaLayer const& mptDelta, ViewType& view)
 {
-    auto pruneRows = co_await commitObserver.coPreparePruneRows(blockNumber, mptDelta);
-    co_await applyMPTPruneRows(std::move(pruneRows), prewriteStorage);
-}
-
-/// Variant for the block's own mutable state layer. When the prepared batch contains a final row
-/// for every new node, both the published layer and prewriteStorage receive that final row. The
-/// layer stays readable by later blocks and a queued-layer drain cannot restore count=1, while
-/// prewriteStorage keeps the current block's rows atomic even when FIFO merge pairs it with an
-/// older layer. Observers returning an empty or partial batch keep the provisional rows.
-template <class StateLayerType, class MutableStorageType>
-task::Task<void> prepareMPTPruneRowsForMerge(ledger::mpt::CommitObserver& commitObserver,
-    protocol::BlockNumber blockNumber, ledger::mpt::MPTDeltaLayer const& mptDelta,
-    StateLayerType& stateLayer, MutableStorageType& prewriteStorage)
-{
-    auto pruneRows = co_await commitObserver.coPreparePruneRows(blockNumber, mptDelta);
-    bool replaceProvisional = commitObserver.needsRefCountDeltas() && !mptDelta.newNodes.empty();
-    std::unordered_set<bcos::executor_v1::StateKey> newNodeKeys;
-    if (replaceProvisional)
+    if (!commitObserver.needsRefCountDeltas())
     {
-        std::unordered_set<bcos::executor_v1::StateKey> finalRows;
-        finalRows.reserve(pruneRows.upserts.size());
-        for (auto const& [key, value] : pruneRows.upserts)
-        {
-            finalRows.insert(key);
-        }
-        newNodeKeys.reserve(mptDelta.newNodes.size());
-        for (auto const& [hash, raw] : mptDelta.newNodes)
-        {
-            auto key = bcos::storage2::mptNodeStateKey(hash);
-            newNodeKeys.insert(key);
-            if (!finalRows.contains(key))
-            {
-                replaceProvisional = false;
-                break;
-            }
-        }
+        co_return;
     }
-    if (replaceProvisional)
-    {
-        std::vector<std::pair<bcos::executor_v1::StateKey, bcos::storage::Entry>> finalLayerRows;
-        finalLayerRows.reserve(newNodeKeys.size());
-        for (auto const& row : pruneRows.upserts)
-        {
-            if (newNodeKeys.contains(row.first))
-            {
-                finalLayerRows.push_back(row);
-            }
-        }
-        co_await storage2::writeSome(stateLayer, std::move(finalLayerRows));
-    }
-    co_await applyMPTPruneRows(std::move(pruneRows), prewriteStorage);
+    auto parent = view.fork(false, true);
+    ledger::mpt::PruneStateView parentStorage(parent);
+    auto pruneRows =
+        co_await commitObserver.coPreparePruneRows(parentStorage, blockNumber, mptDelta);
+    co_await applyMPTPruneRows(std::move(pruneRows), mutableStorage(view));
 }
 
 }  // namespace bcos::scheduler_v1
