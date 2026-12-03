@@ -769,6 +769,15 @@ public:
         co_await mergeIntoBackends(fromStorage...);
     }
 
+    void clearCacheStorage()
+    {
+        std::unique_lock mergeLock(m_mergeMutex);
+        if constexpr (withCacheStorage)
+        {
+            m_cacheStorage.get().clear();
+        }
+    }
+
     /// Publish the durable block before touching the cache. If cache refresh fails, drop it
     /// so future non-snapshot reads fall through to disk.
     task::Task<void> mergeFinalized(auto&... fromStorage)
@@ -788,12 +797,8 @@ public:
         }
     }
 
-    /// Cache-layer read (nullopt when this composition has no cache layer — a caller
-    /// cannot distinguish that from "key absent"; the intended consumer, the engine's
-    /// canonicalize undo journal, is a follow-up (OpScheduler.h marks it so) and will
-    /// pair this with writeCacheLayer: mergeToBackends merges into backend AND cache,
-    /// so a failed batch must restore BOTH or the cache keeps half-applied canonical
-    /// state that fork()/fork(false, false) read first).
+    /// Read directly from the cache layer. Returns nullopt when there is no cache layer
+    /// or the key is absent, without falling back to the backend.
     task::Task<std::optional<Value>> readCacheLayer(Key key)
     {
         if constexpr (withCacheStorage)
@@ -804,25 +809,6 @@ public:
         {
             co_return std::nullopt;
         }
-    }
-
-    /// Cache-layer counterpart of readCacheLayer: write @p value, or remove the key when
-    /// absent. No-op without a cache layer.
-    task::Task<void> writeCacheLayer(Key key, std::optional<Value> value)
-    {
-        if constexpr (withCacheStorage)
-        {
-            if (value.has_value())
-            {
-                co_await storage2::writeOne(
-                    m_cacheStorage.get(), std::move(key), std::move(*value));
-            }
-            else
-            {
-                co_await storage2::removeOne(m_cacheStorage.get(), std::move(key));
-            }
-        }
-        co_return;
     }
 
     auto fork(CheckpointName const& blockhash)

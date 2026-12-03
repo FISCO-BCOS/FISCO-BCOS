@@ -20,38 +20,26 @@
  *
  * Design (Phase 3 of the EL-mode reorg plan):
  *  - Journal: the commit of every block N writes ONE row into SYS_ROLLBACK_JOURNAL
- *    (key = block number) recording, for every flat-state row the block's executed view
- *    dirtied, the row's PRE-BLOCK value (absent = the row did not exist). The raw "/mpt/"
- *    node RLP is content-addressed, while its inline count/deadline metadata is mutable;
- *    these rows are therefore NOT journaled with flat state — after a rollback the pruner
- *    rebuilds that metadata from the new head instead. The two
- *    SYS_CURRENT_STATE counters (total/failed transaction count) are bumped by the
- *    ledger prewrite OUTSIDE the executed view, so their pre-block values are appended
- *    to the journal unconditionally. The journal row lands in the block's own prewrite
- *    buffer — the SAME WriteBatch as the block data — so a crash can never leave a
- *    committed block without its journal (or the reverse).
+ *    (key = block number) recording the PRE-BLOCK value of every row the executed view
+ *    dirtied (absent = the row did not exist). This includes complete "/mpt/" rows, so
+ *    node RLP, inline count/deadline and physically deleted nodes can all be restored
+ *    without a reachability rebuild. Prune metadata and queue rows are journaled too.
+ *    The two SYS_CURRENT_STATE counters are bumped by the ledger prewrite OUTSIDE the
+ *    executed view, so their pre-block values are appended unconditionally. The journal
+ *    row lands in the SAME WriteBatch as the block data.
+ *  - Format: version 1 journals contain MPT preimages. Legacy unversioned journals remain
+ *    decodable, but pruning-enabled rollback refuses them during read-only preflight;
+ *    treating them as complete could restore flat state while retaining abandoned counts.
  *  - Retention: the commit of block N deletes journal row N - reorgWindow. Rolling back
  *    to r needs journals r+1..head, so the deepest supported target is head - reorgWindow.
- *  - Rollback: a read-only preflight (depth within the window, every journal present —
- *    refusing LOUDLY otherwise, never a partial rewind) then ONE MutableStorage batch
- *    merged straight into the backends via mergeToBackends: restore the oldest journaled
- *    value of every touched row (lowest block first wins), restore the counters, set
- *    current_number = r, and delete the rolled-back blocks' number-keyed ledger rows
- *    (number->hash, hash->number, header, txs metadata, nonces, withdrawals, journal).
- *    The hash->number rows MUST go: the Engine API newPayload idempotence check resolves
- *    a payload's number through them, and a stale row would answer VALID for a block the
- *    canonical chain no longer contains, wedging the CL sync at the ledger hole.
- *    SYS_HASH_2_TX / SYS_HASH_2_RECEIPT stay: they are content-addressed and harmless
- *    for blocks that never become canonical (the same treatment reorgs get on every
- *    Ethereum client).
- *  - MPT pruning interaction: with the startup check mpt_prune_window >= reorg_window,
- *    every node reachable from a rollback target's state root is still on disk (a node
- *    deleted at block b was obsoleted at b - pruneWindow <= head - reorgWindow <= r, so
- *    root(r >= that) cannot reference it). The pruner rebuilds its persistent counts from
- *    the new head after a rollback (CommitObserver::coOnRollback) — with pruning enabled
- *    that costs a full head-trie walk per reorg, the accepted trade-off for exact
- *    self-healing; with the default (pruning disabled, NoopCommitObserver) the hook is a
- *    no-op and rollback costs nothing beyond the batch itself.
+ *    Full MPT preimages make this independent of mpt_prune_window: nodes deleted after r
+ *    are restored from the same journals even when their original pruning window elapsed.
+ *  - Rollback: a read-only preflight then ONE MutableStorage batch merged straight into
+ *    the backends via mergeToBackends. The oldest journaled value of every touched row
+ *    wins (lowest block first), current_number becomes r, and the rolled-back blocks'
+ *    number-keyed ledger rows are deleted. Restoring MPT and flat state in one durable
+ *    batch leaves no post-rollback rebuild window. The caller clears the volatile cache
+ *    afterwards. SYS_HASH_2_TX / SYS_HASH_2_RECEIPT stay because they are content-addressed.
  */
 #pragma once
 
@@ -100,49 +88,68 @@ inline void decode(bcos::bytesRef& from, RollbackJournalEntry& entry)
     bcos::codec::rlp::decode(from, entry.table, entry.key, entry.oldValue);
 }
 
-/// One block's journal: every dirtied flat-state row's pre-block value, plus the two
-/// transaction counters' pre-block values (appended by the capture unconditionally).
+inline constexpr uint64_t kRollbackJournalVersion = 1;
+
+/// One block's journal: every dirtied row's absolute pre-block value, plus the two ledger
+/// counters' pre-block values. Version 1 proves the capture included the MPT tables;
+/// includesMPT is false only for a decoded legacy journal.
 struct RollbackJournal
 {
     std::vector<RollbackJournalEntry> entries;
+    bool includesMPT = false;
 };
 
 inline bcos::bytes encodeRollbackJournal(RollbackJournal const& journal)
 {
     bcos::bytes out;
-    bcos::codec::rlp::encode(out, journal.entries);
+    bcos::codec::rlp::encode(out, kRollbackJournalVersion, journal.entries);
     return out;
 }
 
-/// @throws bcos::codec::rlp::RlpDecodeException on malformed input — a corrupted journal
-///         row is local disk corruption, surfaced to the rollback caller which refuses.
+/// @throws bcos::codec::rlp::RlpDecodeException on malformed or unsupported input — a
+///         corrupted journal row is local disk corruption, surfaced to the rollback caller.
 inline RollbackJournal decodeRollbackJournal(bcos::bytesConstRef encoded)
 {
     RollbackJournal journal;
+    bcos::bytesRef input(const_cast<bcos::byte*>(encoded.data()), encoded.size());
+    auto const header = bcos::codec::rlp::decodeHeader(input);
+    if (header.isList && header.payloadLength > 0 && input[0] < bcos::codec::rlp::LIST_HEAD_BASE)
+    {
+        uint64_t version = 0;
+        bcos::bytesRef versioned(const_cast<bcos::byte*>(encoded.data()), encoded.size());
+        bcos::codec::rlp::decode(versioned, version, journal.entries);
+        if (!versioned.empty())
+        {
+            bcos::codec::rlp::throwRlpDecodeError(
+                bcos::codec::rlp::UnexpectedListElements, "trailing bytes after rollback journal");
+        }
+        if (version != kRollbackJournalVersion)
+        {
+            bcos::codec::rlp::throwRlpDecodeError(bcos::codec::rlp::InvalidFieldset,
+                "unsupported rollback journal version " + std::to_string(version));
+        }
+        journal.includesMPT = true;
+        return journal;
+    }
+
     bcos::codec::rlp::decodeExact(encoded, journal.entries);
     return journal;
 }
 
-/// Capture the rollback journal of the block whose executed (but not yet pushed) view is
-/// @p view: every dirty row of the view's top mutable layer OUTSIDE the content-addressed
-/// "/mpt/" node table, plus the two ledger counters the commit's prewrite bumps outside
-/// the view. Pre-block values are batch-read from @p committed — a COMMITTED-plane view
-/// (MultiLayerStorage::forkCommitted), so in-flight layers of other blocks can never leak
-/// into the journal. The caller runs on the commit path under the commit mutex, so the
-/// committed plane is exactly the parent block's state.
+/// Capture every dirty row of the view's top mutable layer, including complete MPT node
+/// preimages, plus the two ledger counters the commit's prewrite bumps outside the view.
+/// Pre-block values are batch-read from @p committed, a COMMITTED-plane view without
+/// in-flight layers. The caller runs on the commit path under the commit mutex.
 template <class ViewType, class CommittedStorage>
 task::Task<RollbackJournal> captureRollbackJournal(ViewType& view, CommittedStorage& committed)
 {
     RollbackJournal journal;
+    journal.includesMPT = true;
     auto iterator = co_await bcos::storage2::range(mutableStorage(view));
     while (auto keyValue = co_await iterator.next())
     {
         auto const& [stateKey, dataValue] = *keyValue;
         executor_v1::StateKeyView const keyView{stateKey};
-        if (keyView.m_table == bcos::storage2::kMPTTable)
-        {
-            continue;
-        }
         journal.entries.push_back(RollbackJournalEntry{
             std::string(keyView.m_table), std::string(keyView.m_key), std::nullopt});
     }
@@ -219,8 +226,8 @@ struct RollbackResult
 /// @tparam GlobalStateStorage MultiLayerStorage-like: fork(false, false)/mergeToBackends()/
 ///         MutableStorage
 template <class GlobalStateStorage>
-task::Task<RollbackResult> rollbackCommittedChain(
-    GlobalStateStorage& globalStateStorage, protocol::BlockNumber targetNumber, int64_t reorgWindow)
+task::Task<RollbackResult> rollbackCommittedChain(GlobalStateStorage& globalStateStorage,
+    protocol::BlockNumber targetNumber, int64_t reorgWindow, bool requireMPTPreimages = true)
 {
     auto committed = globalStateStorage.fork(false, false);
     auto const head = co_await ledger::getCurrentBlockNumber(committed, ledger::fromStorage);
@@ -253,8 +260,15 @@ task::Task<RollbackResult> rollbackCommittedChain(
                                 "cannot rewind safely)"});
         }
         auto const raw = entry->get();
-        journals.push_back(decodeRollbackJournal(
-            bcos::bytesConstRef(reinterpret_cast<bcos::byte const*>(raw.data()), raw.size())));
+        auto journal = decodeRollbackJournal(
+            bcos::bytesConstRef(reinterpret_cast<bcos::byte const*>(raw.data()), raw.size()));
+        if (requireMPTPreimages && !journal.includesMPT)
+        {
+            BOOST_THROW_EXCEPTION(
+                RollbackRefused{"rollback journal for block " + std::to_string(block) +
+                                " predates MPT preimages; cannot restore pruning state safely"});
+        }
+        journals.push_back(std::move(journal));
     }
 
     typename GlobalStateStorage::MutableStorage batch;

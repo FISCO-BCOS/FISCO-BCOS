@@ -65,8 +65,8 @@
     ; false refuses that rebuild with an actionable error; set true only when you
     ; explicitly allow the startup cost. The first start after enabling pruning has
     ; no restorable metadata and therefore requires true; matching metadata on later
-    ; starts needs no rebuild. When pruning is enabled with ethereum.reorg_window > 0,
-    ; true is always required because a rollback also needs a full reachability rebuild.
+    ; starts needs no rebuild. Rollback restores MPT preimages from its journal and
+    ; does not require this startup-recovery permission.
     ;mpt_prune_allow_rebuild=false
     ;mpt_prune_window=-1
     ; Startup garbage sweep: set true to scan the whole MPT node table at boot and

@@ -1186,8 +1186,8 @@ BOOST_FIXTURE_TEST_CASE(selfBuiltCommitJournalsForShallowReorg, EL1BReorgFixture
         auto const value = journalEntry->get();
         auto journal = scheduler_v1::decodeRollbackJournal(
             bcos::bytesConstRef(reinterpret_cast<const bcos::byte*>(value.data()), value.size()));
-        // The block dirtied the recipient's account rows (plus the two ledger counters
-        // the capture appends unconditionally).
+        // The self-built lane also persists a versioned journal with MPT preimages.
+        BOOST_CHECK(journal.includesMPT);
         BOOST_CHECK_GE(journal.entries.size(), 3);
     }
 

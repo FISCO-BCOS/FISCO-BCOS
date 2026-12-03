@@ -54,8 +54,7 @@ public:
     CommitObserver() = default;
     virtual ~CommitObserver() = default;
 
-    /// The stateRoot of block @p n (nullopt when that block's header is unavailable),
-    /// shared by the rollback hook below and MPTPruner's startup rebuild.
+    /// The stateRoot of block @p n (nullopt when unavailable), used by startup recovery.
     using StateRootLookup =
         std::function<bcos::task::Task<std::optional<bcos::h256>>(bcos::protocol::BlockNumber)>;
 
@@ -63,7 +62,9 @@ public:
     /// has landed on disk and BEFORE lastCommittedBlockNumber advances, so the delta the
     /// observer sees is exactly the persisted state. Runs on the commit path — implementations
     /// must not throw and must not block on slow work.
-    virtual void onCommit(bcos::protocol::BlockNumber blockNumber, MPTDeltaLayer const& delta) = 0;
+    virtual void onCommit(
+        bcos::protocol::BlockNumber /*blockNumber*/, MPTDeltaLayer const& /*delta*/)
+    {}
 
     /// Execution-time counterpart of onCommit. parentView is the exact parent chain, excluding
     /// the current block's provisional rows. The implementation only reads it and returns
@@ -83,19 +84,6 @@ public:
     /// NoopCommitObserver keeps the default; MPTPruner overrides it to true.
     virtual bool needsRefCountDeltas() const noexcept { return false; }
 
-    /// EL-mode shallow-reorg hook (EthereumChainRollback.h): called on the commit path AFTER a
-    /// rollback to @p newHead has landed (its WriteBatch merged), so the observer can re-sync
-    /// whatever in-memory state it derives from the committed chain. @p stateRootAt resolves
-    /// post-rollback state roots (every queried block is <= newHead, whose rows the rollback
-    /// keeps). The default is a no-op — an observer that keeps no per-chain state (Noop) has
-    /// nothing to rebuild. MAY throw: a failed rebuild must surface to the rollback caller and
-    /// leave the observer refusing later execution until initialization is restarted explicitly.
-    virtual bcos::task::Task<void> coOnRollback(
-        bcos::protocol::BlockNumber /*newHead*/, StateRootLookup /*stateRootAt*/)
-    {
-        co_return;
-    }
-
 protected:
     // Protected, not public: derived observers keep their own defaults, but outside code cannot
     // slice a CommitObserver through a base reference (Core Guidelines C.67).
@@ -108,10 +96,6 @@ protected:
 /// The default observer until the pruning spec lands: receives and ignores every delta.
 class NoopCommitObserver : public CommitObserver
 {
-public:
-    void onCommit(
-        bcos::protocol::BlockNumber /*blockNumber*/, MPTDeltaLayer const& /*delta*/) override
-    {}
 };
 
 }  // namespace bcos::ledger::mpt

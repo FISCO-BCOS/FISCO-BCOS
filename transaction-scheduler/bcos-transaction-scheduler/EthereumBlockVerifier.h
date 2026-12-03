@@ -1316,12 +1316,10 @@ public:
         co_return std::move(result);
     }
 
-    /// Roll the committed chain back to @p targetNumber (EL shallow reorg, Phase 3 —
-    /// EthereumChainRollback.h), restoring flat state, counters and the ledger head and
-    /// deleting the rolled-back blocks' number-keyed rows, then re-sync the commit observer
-    /// (the MPT pruner rebuilds its counts from the new head). Serialized against
-    /// verifyAndCommit on m_commitMutex. @throws RollbackRefused when the target is beyond
-    /// the reorg window or a journal row is missing — the caller turns that into a resync.
+    /// Restore flat state, MPT/pruning rows, counters and the ledger head from journals in
+    /// one batch, then clear the cache. Serialized against verifyAndCommit on m_commitMutex.
+    /// @throws RollbackRefused when
+    /// the target exceeds the window or a usable journal is missing; the caller resyncs.
     template <class GlobalStateStorage>
     task::Task<RollbackResult> rollbackChain(
         GlobalStateStorage& globalStateStorage, protocol::BlockNumber targetNumber)
@@ -1460,29 +1458,14 @@ public:
 
 private:
     /// m_commitMutex must already be held (verifyAndCommit's stale-reorg retry and the public
-    /// rollbackChain both are): the rollback body plus the observer re-sync.
+    /// rollbackChain both are).
     template <class GlobalStateStorage>
     task::Task<RollbackResult> rollbackChainLocked(
         GlobalStateStorage& globalStateStorage, protocol::BlockNumber targetNumber)
     {
-        auto result =
-            co_await rollbackCommittedChain(globalStateStorage, targetNumber, m_reorgWindow);
-        // Re-sync the observer's chain-derived in-memory state AFTER the rollback batch
-        // landed (MPTPruner re-walks the post-rollback roots; Noop ignores the hook). The
-        // lookup only ever resolves blocks <= newHead, whose header rows the rollback keeps.
-        typename ledger::mpt::CommitObserver::StateRootLookup stateRootAt =
-            [&globalStateStorage, this](
-                protocol::BlockNumber number) -> task::Task<std::optional<bcos::h256>> {
-            auto committed = globalStateStorage.fork(false, false);
-            auto block = co_await ledger::getBlockData(
-                committed, number, ledger::HEADER, m_blockFactory.get());
-            if (!block || !block->blockHeader())
-            {
-                co_return std::nullopt;
-            }
-            co_return std::make_optional(block->blockHeader()->stateRoot());
-        };
-        co_await m_commitObserver->coOnRollback(result.newHead, std::move(stateRootAt));
+        auto result = co_await rollbackCommittedChain(globalStateStorage, targetNumber,
+            m_reorgWindow, m_commitObserver->needsRefCountDeltas());
+        globalStateStorage.clearCacheStorage();
         co_return result;
     }
 

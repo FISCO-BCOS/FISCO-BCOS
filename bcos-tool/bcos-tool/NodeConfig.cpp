@@ -930,28 +930,6 @@ void NodeConfig::validateELModeInvariants() const
                                   "executor.eest_replay_mode requires executor.version=2 (the L1 "
                                   "EL lane) in config.genesis"));
     }
-    // Phase 3 shallow reorg (EthereumChainRollback.h) vs MPT pruning: a rollback target's
-    // state root must stay fully resolvable on disk. A node row deleted at block b was
-    // obsoleted at b - mpt_prune_window, so with prune_window >= reorg_window every node a
-    // rollback target (>= head - reorg_window) references is still present. Pruning
-    // disabled (-1) is always safe. Only EL mode rolls back, so only EL mode is gated.
-    if (ethereumELModeEnabled() && m_ethereumReorgWindow > 0 && m_mptPruneWindow != -1 &&
-        m_mptPruneWindow < m_ethereumReorgWindow)
-    {
-        BOOST_THROW_EXCEPTION(InvalidConfig() << errinfo_comment(
-                                  "storage.mpt_prune_window (" + std::to_string(m_mptPruneWindow) +
-                                  ") must be -1 (disabled) or >= ethereum.reorg_window (" +
-                                  std::to_string(m_ethereumReorgWindow) +
-                                  "): an EL rollback target's trie nodes would already be pruned"));
-    }
-    if (ethereumELModeEnabled() && m_ethereumReorgWindow > 0 && m_mptPruneWindow != -1 &&
-        !m_mptPruneAllowRebuild)
-    {
-        BOOST_THROW_EXCEPTION(InvalidConfig() << errinfo_comment(
-                                  "storage.mpt_prune_allow_rebuild=true is required when MPT "
-                                  "pruning and ethereum.reorg_window are both enabled: an EL "
-                                  "rollback requires a full reference-count rebuild"));
-    }
     // The challenger data plane (debug_dbGet, gated by enable_debug_api on either listener)
     // reads MPT preimages straight out of the node store with no retention guarantee: a block
     // still inside a dispute game's challenge window can have its trie nodes pruned, and

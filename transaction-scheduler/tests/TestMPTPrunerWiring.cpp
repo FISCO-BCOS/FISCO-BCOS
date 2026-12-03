@@ -163,7 +163,6 @@ BOOST_AUTO_TEST_CASE(prunerWiredIntoCommitPath)
     auto pruner2 = std::make_shared<FCPruner>(backend, c_pruneWindow);
     task::syncWait(pruner2->init(
         c_head, /*executorVersion=*/0, stateRootLookup(fixture.m_ledger), /*sweepGarbage=*/false));
-    BOOST_CHECK_EQUAL(pruner2->watermark(), c_head);
     BOOST_CHECK_EQUAL(pruner2->trackedCount(), pruner->trackedCount());
     BOOST_CHECK_EQUAL(pruner2->pendingCount(), pruner->pendingCount());
     BOOST_CHECK_EQUAL(fixture.backendNodeCount(), nodeCounts[8]);

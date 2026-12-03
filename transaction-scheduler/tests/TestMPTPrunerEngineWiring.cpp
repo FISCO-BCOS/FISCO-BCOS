@@ -21,8 +21,8 @@
  *        engine service's CommitObserver and blocks are driven through the CL flow; every
  *        block carries one sealed Web3 transaction so buildPayload takes the non-empty branch
  *        and FCWritingScheduler writes the block's planned state rows. Asserts:
- *          (a) the engine path really fires the hooks: the pruner's tracked count grows and
- *              its watermark advances to the head;
+ *          (a) the engine path really fires the hooks: the pruner's persistent tracked count
+ *              grows;
  *          (b) past the window the committed "/mpt/" node-row count plateaus (bounded);
  *          (c) roots inside [head-N, head] keep their nodes, older roots are deleted;
  *          (d) counts and deletion metadata persist inline and in the prune tables.
@@ -278,8 +278,7 @@ BOOST_AUTO_TEST_CASE(prunerWiredIntoEngineCommitPath)
     }
 
     // (a) The engine commit path really fired the hooks: the pruner tracks the live window's
-    // nodes and its watermark advanced to the head.
-    BOOST_CHECK_EQUAL(pruner->watermark(), c_head);
+    // nodes in persistent state.
     BOOST_CHECK_GT(pruner->trackedCount(), 0U);
 
     // (b) Bounded, converged node count: with every block an MPT block, the first deletion

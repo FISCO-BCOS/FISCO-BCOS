@@ -352,6 +352,20 @@ bcos::task::Task<PruneRowBatch> preparePruneRows(Backend& backend, Observer& obs
     bcos::protocol::BlockNumber blockNumber, MPTDeltaLayer const& delta)
 {
     PruneStateView parentView(backend);
+    if (delta.stateRoot == bcos::h256{})
+    {
+        auto const root = co_await bcos::storage2::readOne(
+            backend, bcos::executor_v1::StateKey{
+                         bcos::storage2::kMPTPruneMetaTable, bcos::storage2::kMPTPruneHeadRootKey});
+        if (!root)
+        {
+            // Production builders always supply a root. Seed the first synthetic delta with
+            // the canonical empty root instead of relying on observer-owned head state.
+            auto seeded = delta;
+            seeded.stateRoot = emptyRootHash();
+            co_return co_await observer.coPreparePruneRows(parentView, blockNumber, seeded);
+        }
+    }
     co_return co_await observer.coPreparePruneRows(parentView, blockNumber, delta);
 }
 
@@ -667,6 +681,7 @@ BOOST_AUTO_TEST_CASE(ShardedBackendConsumesMaturedQueueEntries)
     ShardedView view1(&backend);
     view1.newMutable();
     MPTDeltaLayer delta1;
+    delta1.stateRoot = emptyRootHash();
     delta1.refCountDeltas[expiring] = 1;
     delta1.newNodes[expiring] = raw;
     apply(view1, prepare(view1, 1, delta1));
@@ -734,6 +749,7 @@ BOOST_AUTO_TEST_CASE(PendingParentLayersSupplyAbsoluteCounts)
 
     auto view1 = makeFlatView(backend);
     MPTDeltaLayer delta1;
+    delta1.stateRoot = emptyRootHash();
     delta1.refCountDeltas[shared] = 1;
     delta1.newNodes[shared] = sharedRaw;
     delta1.refCountDeltas[expiring] = 1;
@@ -1121,12 +1137,11 @@ BOOST_AUTO_TEST_CASE(WindowedRandomWorkloadInvariants)
     }
 }
 
-BOOST_AUTO_TEST_CASE(OnCommitAdvancesWatermarkAfterBatchDeletion)
+BOOST_AUTO_TEST_CASE(CommitAppliesBatchDeletionToPersistentState)
 {
     // The production commit order (commitAccountBlock runs it inline): coPreparePruneRows'
-    // deletions land with the block's WriteBatch; onCommit afterwards applies the block's
-    // staged counting to the base tables and advances the in-memory watermark. The end state
-    // matches what a deletion pass run to the same horizon produces.
+    // absolute rows land with the block's WriteBatch. The persistent state then matches a
+    // deletion pass run to the same horizon.
     constexpr int64_t N = 2;
     PruneBackend backend;
     BackendNodeStorage nodes(backend);
@@ -1152,7 +1167,6 @@ BOOST_AUTO_TEST_CASE(OnCommitAdvancesWatermarkAfterBatchDeletion)
         root = delta.stateRoot;
         history.emplace_back(block, root);
     }
-    BOOST_CHECK_EQUAL(pruner.watermark(), 5);
 
     // Deletion caught up to block 5 inline: on-disk nodes are exactly the live set of the
     // window [5−N, 5].
@@ -1340,7 +1354,6 @@ BOOST_AUTO_TEST_CASE(RebuildAfterRestartMatchesIncrementalState)
     Pruner prunerB(backend, N);
     bcos::task::syncWait(
         prunerB.init(BLOCKS, /*executorVersion=*/0, rootLookupOf(roots), /*sweepGarbage=*/false));
-    BOOST_CHECK_EQUAL(prunerB.watermark(), BLOCKS);
 
     // Every hash tracked by either pruner lives in the union of the window's live sets
     // (scheduled nodes are still referenced by some in-window root until their deletion runs).
@@ -1435,7 +1448,7 @@ BOOST_AUTO_TEST_CASE(RebuildDeletesSmallGarbageAtStartup)
 
     // Restart with the sweep enabled: init rebuilds and deletes the garbage on the spot.
     Pruner prunerB(backend, N);
-    bcos::task::syncWait(
+    auto const initResult = bcos::task::syncWait(
         prunerB.init(3, /*executorVersion=*/0, rootLookupOf(roots), /*sweepGarbage=*/true));
     for (auto const& hash : garbage)
     {
@@ -1443,7 +1456,7 @@ BOOST_AUTO_TEST_CASE(RebuildDeletesSmallGarbageAtStartup)
         BOOST_CHECK(!prunerB.countOf(hash).has_value());
         BOOST_CHECK(!prunerB.deadlineOf(hash).has_value());
     }
-    BOOST_CHECK_EQUAL(prunerB.lastSweepDeleted(), 3U);
+    BOOST_CHECK_EQUAL(initResult.lastSweepDeleted, 3U);
 
     // The ordinary per-block consumption still works afterwards: at head 4 the window is
     // [2, 4], so root 1's unique nodes (deadline 4) leave with it. On disk remains exactly the
@@ -1499,9 +1512,9 @@ BOOST_AUTO_TEST_CASE(StartupSweepDisabled)
     auto const rowsBefore = countRowsInTable(backend, bcos::storage2::kMPTTable);
 
     Pruner pruner(backend, N);
-    bcos::task::syncWait(
+    auto const initResult = bcos::task::syncWait(
         pruner.init(1, /*executorVersion=*/0, rootLookupOf(roots), /*sweepGarbage=*/false));
-    BOOST_CHECK_EQUAL(pruner.lastSweepDeleted(), 0U);
+    BOOST_CHECK_EQUAL(initResult.lastSweepDeleted, 0U);
     BOOST_CHECK_EQUAL(countRowsInTable(backend, bcos::storage2::kMPTTable), rowsBefore);
     BOOST_CHECK(nodeRowExists(backend, garbageHash(0)));
     BOOST_CHECK(nodeRowExists(backend, garbageHash(garbageCount - 1)));
@@ -1533,7 +1546,8 @@ BOOST_AUTO_TEST_CASE(StartupSweepEnabled)
 
     std::vector<std::pair<uint64_t, uint64_t>> progress;
     Pruner pruner(backend, N);
-    bcos::task::syncWait(pruner.init(1, /*executorVersion=*/0, rootLookupOf(roots),
+    auto const initResult = bcos::task::syncWait(pruner.init(1, /*executorVersion=*/0,
+        rootLookupOf(roots),
         /*sweepGarbage=*/true, [&progress, &backend](uint64_t done, uint64_t total) {
             progress.emplace_back(done, total);
             if (done == Pruner::SWEEP_DELETE_CHUNK)
@@ -1551,7 +1565,7 @@ BOOST_AUTO_TEST_CASE(StartupSweepEnabled)
     BOOST_CHECK_EQUAL(progress[0].second, Pruner::SWEEP_DELETE_CHUNK);
     BOOST_CHECK_EQUAL(progress[1].first, garbageCount);
     BOOST_CHECK_EQUAL(progress[1].second, garbageCount);
-    BOOST_CHECK_EQUAL(pruner.lastSweepDeleted(), garbageCount);
+    BOOST_CHECK_EQUAL(initResult.lastSweepDeleted, garbageCount);
 
     for (uint32_t i = 0; i < garbageCount; ++i)
     {
@@ -1621,7 +1635,8 @@ BOOST_FIXTURE_TEST_CASE(StartupSweepParallelShardsOnRocksDB, RocksDBSweepFixture
     std::atomic<uint64_t> maxInFlight{0};
     RocksPruner pruner(backend, N);
     std::map<bcos::protocol::BlockNumber, bcos::h256> const roots{{1, root}};
-    bcos::task::syncWait(pruner.init(1, /*executorVersion=*/0, rootLookupOf(roots),
+    auto const initResult = bcos::task::syncWait(pruner.init(1, /*executorVersion=*/0,
+        rootLookupOf(roots),
         /*sweepGarbage=*/true, [&progress, &inFlight, &maxInFlight](uint64_t done, uint64_t total) {
             auto const depth = inFlight.fetch_add(1, std::memory_order_acq_rel) + 1;
             auto observed = maxInFlight.load(std::memory_order_relaxed);
@@ -1653,7 +1668,7 @@ BOOST_FIXTURE_TEST_CASE(StartupSweepParallelShardsOnRocksDB, RocksDBSweepFixture
     // totals after its own final add).
     BOOST_CHECK_EQUAL(progress.back().first, garbageCount);
     BOOST_CHECK_EQUAL(progress.back().second, garbageCount);
-    BOOST_CHECK_EQUAL(pruner.lastSweepDeleted(), garbageCount);
+    BOOST_CHECK_EQUAL(initResult.lastSweepDeleted, garbageCount);
 
     // Every garbage row is gone, from every shard; every live row survives; the table holds
     // exactly the live set.
@@ -1918,7 +1933,6 @@ BOOST_AUTO_TEST_CASE(RebuildSkippedBeforeActivationThenDeltaSeeds)
         pruner.init(2, /*executorVersion=*/0, rootLookupOf(emptyRoots), /*sweepGarbage=*/false));
     BOOST_CHECK_EQUAL(pruner.trackedCount(), 0U);
     BOOST_CHECK_EQUAL(pruner.pendingCount(), 0U);
-    BOOST_CHECK_EQUAL(pruner.watermark(), 2);
 
     // Governance activates the feature at block 2 → block 3 is the first MPT block, a full
     // build from emptyRootHash() emitting every node.
@@ -1994,54 +2008,17 @@ BOOST_AUTO_TEST_CASE(RebuildInvalidatesUntrackedStoredCounts)
     BOOST_CHECK_EQUAL(rebuilt.trackedCount(), trackedAfterRebuild);
 }
 
-BOOST_AUTO_TEST_CASE(FailedRollbackRebuildRequiresExplicitRestart)
+BOOST_AUTO_TEST_CASE(MissingDeltaAndPersistentHeadRootFails)
 {
-    InstrumentedPruneBackend backend;
-    BackendNodeStorage nodes(backend);
-    writeMptActivation(backend, /*activation=*/0);
-    constexpr int64_t N = 2;
-    auto const rootA = seedTrieFlushed(nodes, emptyRootHash(),
-        {{accountKeyHash(makeAddress(1)), makePruneAccount(0, 100).encode()}})
-                           .root;
-    auto const rootB = seedTrieFlushed(
-        nodes, rootA, {{accountKeyHash(makeAddress(1)), makePruneAccount(1, 200).encode()}})
-                           .root;
-    std::map<bcos::protocol::BlockNumber, bcos::h256> const roots{{1, rootA}, {2, rootB}};
+    PruneBackend backend;
+    Pruner pruner(backend, 2);
+    PruneStateView parentView(backend);
 
-    using RecoveryPruner = MPTPruner<InstrumentedPruneBackend>;
-    RecoveryPruner pruner(backend, N);
-    bcos::task::syncWait(
-        pruner.init(2, /*executorVersion=*/0, rootLookupOf(roots), /*sweepGarbage=*/false));
-    auto const abandoned = garbageHash(0xF1);
-    bcos::task::syncWait(nodes.writeOne(abandoned, bcos::bytes{0xBB}));
-
-    backend.failOnMptBatch = backend.mptBatches + 2;
+    // No in-memory head is consulted: without a delta root or persistent parent root, the
+    // pruning input is incomplete and the block must fail instead of writing a zero root.
     BOOST_CHECK_THROW(
-        bcos::task::syncWait(pruner.coOnRollback(1, rootLookupOf(roots))), std::runtime_error);
-    auto marker = bcos::task::syncWait(bcos::storage2::readOne(
-        backend, bcos::executor_v1::StateKey{bcos::storage2::kMPTPruneMetaTable,
-                     bcos::storage2::kMPTPruneRebuildInProgressKey}));
-    BOOST_REQUIRE(marker.has_value());
-    BOOST_CHECK_EQUAL(marker->get(), "1");
-
-    backend.failOnMptBatch = -1;
-    auto const batchesBeforePrepare = backend.mptBatches;
-    BOOST_CHECK_THROW(bcos::task::syncWait(preparePruneRows(backend, pruner, 2, MPTDeltaLayer{})),
+        bcos::task::syncWait(pruner.coPreparePruneRows(parentView, 1, MPTDeltaLayer{})),
         MPTInvariantViolation);
-    BOOST_CHECK_EQUAL(backend.mptBatches, batchesBeforePrepare);
-
-    bcos::task::syncWait(pruner.init(1, /*executorVersion=*/0, rootLookupOf(roots),
-        /*sweepGarbage=*/false, /*progress=*/{}, /*forceRebuild=*/true));
-    PruneRowBatch next;
-    BOOST_CHECK_NO_THROW(
-        next = bcos::task::syncWait(preparePruneRows(backend, pruner, 2, MPTDeltaLayer{})));
-    BOOST_CHECK(!next.upserts.empty());
-    marker = bcos::task::syncWait(bcos::storage2::readOne(
-        backend, bcos::executor_v1::StateKey{bcos::storage2::kMPTPruneMetaTable,
-                     bcos::storage2::kMPTPruneRebuildInProgressKey}));
-    BOOST_REQUIRE(marker.has_value());
-    BOOST_CHECK_EQUAL(marker->get(), "0");
-    BOOST_CHECK(pruner.countOf(rootA) == std::optional<uint64_t>{1});
 }
 
 BOOST_AUTO_TEST_CASE(RebuildSkipsUnchangedNodeWrites)

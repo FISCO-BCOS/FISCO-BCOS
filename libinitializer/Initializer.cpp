@@ -484,7 +484,7 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
         // SWEEP_DELETE_CHUNK batches while scanning (MPTPruner.h Phase 3). Throws
         // MPTInvariantViolation on a missing reachable node row; fails loudly at boot.
         auto const currentBlock = task::syncWait(ledger::getCurrentBlockNumber(*ledger));
-        task::syncWait(pruner->init(
+        auto const initResult = task::syncWait(pruner->init(
             currentBlock, m_executorVersion,
             [ledger](BlockNumber number) -> task::Task<std::optional<h256>> {
                 auto block = co_await ledger::getBlockData(*ledger, number, ledger::HEADER);
@@ -500,9 +500,9 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
 
         INITIALIZER_LOG(INFO) << LOG_DESC("MPT pruning enabled")
                               << LOG_KV("window", m_nodeConfig->mptPruneWindow())
-                              << LOG_KV("trackedNodes", pruner->trackedCount())
-                              << LOG_KV("scheduledDeletions", pruner->pendingCount())
-                              << LOG_KV("garbageDeleted", pruner->lastSweepDeleted());
+                              << LOG_KV("trackedNodes", initResult.trackedCount)
+                              << LOG_KV("scheduledDeletions", initResult.scheduledCount)
+                              << LOG_KV("garbageDeleted", initResult.lastSweepDeleted);
         m_mptCommitObserver = std::move(pruner);
     }
 

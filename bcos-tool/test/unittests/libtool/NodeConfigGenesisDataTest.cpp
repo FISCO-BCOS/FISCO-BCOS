@@ -501,10 +501,9 @@ BOOST_AUTO_TEST_CASE(ethereumMaxBatchSizeBounds)
     }
 }
 
-// [ethereum] reorg_window bounds the EL shallow-reorg depth (EthereumChainRollback.h);
-// pairing with storage.mpt_prune_window is enforced by validateELModeInvariants: a
-// rollback target's trie nodes must still be on disk, so pruning (when enabled) must
-// retain at least as many blocks as a reorg may rewind.
+// [ethereum] reorg_window bounds the EL shallow-reorg depth (EthereumChainRollback.h).
+// Full MPT preimages in each journal make it independent of storage.mpt_prune_window and
+// mpt_prune_allow_rebuild: rollback restores nodes deleted after the target without rebuilding.
 BOOST_AUTO_TEST_CASE(elReorgWindowVsMptPruneWindow)
 {
     auto keyFactory = std::make_shared<bcos::crypto::KeyFactoryImpl>();
@@ -540,32 +539,15 @@ BOOST_AUTO_TEST_CASE(elReorgWindowVsMptPruneWindow)
         BOOST_REQUIRE_NO_THROW(cfg.validateELModeInvariants());
         BOOST_CHECK_EQUAL(cfg.ethereumReorgWindow(), 256);
     }
-    // Pruning window larger than / equal to the reorg window: accepted.
-    for (auto const* ini :
-        {"[ethereum]\n[storage]\nmpt_prune_window=300\nmpt_prune_allow_rebuild=true\n",
-            "[ethereum]\nreorg_window=100\n[storage]\nmpt_prune_window=100\nmpt_prune_allow_"
-            "rebuild=true\n"})
+    // Pruning and reorgs work independently: rollback replays full MPT preimages from
+    // journals, so neither a larger pruning window nor rebuild permission is required.
+    for (auto const* ini : {"[ethereum]\n[storage]\nmpt_prune_window=300\n",
+             "[ethereum]\nreorg_window=100\n[storage]\nmpt_prune_window=100\n",
+             "[ethereum]\nreorg_window=100\n[storage]\nmpt_prune_window=1\n"})
     {
         NodeConfig cfg(keyFactory);
         loadBoth(cfg, ini);
         BOOST_REQUIRE_NO_THROW(cfg.validateELModeInvariants());
-    }
-    // Pruning and reorgs are enabled, but the operator did not accept the rebuild cost:
-    // reject before any rollback can mutate the ledger and leave the pruner inconsistent.
-    {
-        NodeConfig cfg(keyFactory);
-        loadBoth(cfg, "[ethereum]\n[storage]\nmpt_prune_window=300\n");
-        BOOST_CHECK_EXCEPTION(cfg.validateELModeInvariants(), InvalidConfig,
-            [](auto const& e) { return errinfoContains(e, "mpt_prune_allow_rebuild=true"); });
-    }
-    // Pruning enabled below the reorg window: rejected — an in-window rollback target
-    // would have its trie nodes pruned already.
-    {
-        NodeConfig cfg(keyFactory);
-        loadBoth(cfg, "[ethereum]\n[storage]\nmpt_prune_window=100\n");
-        BOOST_CHECK_EXCEPTION(cfg.validateELModeInvariants(), InvalidConfig, [](auto const& e) {
-            return errinfoContains(e, "must be -1 (disabled) or >= ethereum.reorg_window");
-        });
     }
     // Rollback disabled (reorg_window=0): no rewind can happen, so a small pruning
     // window is fine.
