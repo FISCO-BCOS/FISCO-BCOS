@@ -52,7 +52,7 @@ WsSession::~WsSession() noexcept
 
 bool WsSession::isConnected()
 {
-    return !m_isDrop && m_wsStreamDelegate && m_wsStreamDelegate->open();
+    return !m_isDrop && !m_closing && m_wsStreamDelegate && m_wsStreamDelegate->open();
 }
 
 std::string WsSession::endPoint() const
@@ -174,7 +174,8 @@ void WsSession::setNeedCheckRspPacket(bool _needCheckRespPacket)
 }
 void WsSession::drop(WsError _reason)
 {
-    if (m_isDrop)
+    m_closing = true;
+    if (m_isDrop.exchange(true))
     {
         WEBSOCKET_SESSION(INFO) << LOG_BADGE("drop")
                                 << LOG_DESC("the session has already been dropped")
@@ -182,23 +183,32 @@ void WsSession::drop(WsError _reason)
         return;
     }
 
-    m_isDrop = true;
+    std::unordered_map<std::string, CallBack::Ptr> callbacks;
+    {
+        Guard lockGuard(x_callback);
+        callbacks.swap(m_callbacks);
+    }
+
+    {
+        Guard lock(x_writeQueue);
+        std::queue<std::shared_ptr<Message>> empty;
+        m_writeQueue.swap(empty);
+    }
 
     WEBSOCKET_SESSION(INFO) << LOG_BADGE("drop") << LOG_KV("reason", wsErrorToString(_reason))
-                            << LOG_KV("endpoint", m_endPoint)
-                            << LOG_KV("cb size", m_callbacks.size()) << LOG_KV("session", this);
+                            << LOG_KV("endpoint", m_endPoint) << LOG_KV("cb size", callbacks.size())
+                            << LOG_KV("session", this);
 
     auto self = std::weak_ptr<WsSession>(shared_from_this());
     // call callbacks
+    if (!callbacks.empty())
     {
         auto error = BCOS_ERROR_PTR(WsError::SessionDisconnect,
             "Drop, the session has been disconnected, reason: " + wsErrorToString(_reason));
 
-        Guard lockGuard(x_callback);
-
-        for (auto& cbEntry : m_callbacks)
+        for (auto& cbEntry : callbacks)
         {
-            auto callback = cbEntry.second;
+            auto callback = std::move(cbEntry.second);
             if (callback->timer)
             {
                 callback->timer->cancel();
@@ -207,30 +217,40 @@ void WsSession::drop(WsError _reason)
             WEBSOCKET_SESSION(TRACE)
                 << LOG_DESC("the session has been disconnected") << LOG_KV("seq", cbEntry.first);
 
-            m_ioServicePool->dispatch([callback = std::move(callback), error]() mutable {
-                callback->respCallBack(error, WsMessage(), nullptr);
-            });
+            if (m_ioServicePool)
+            {
+                m_ioServicePool->dispatch([callback = std::move(callback), error]() mutable {
+                    callback->respCallBack(error, WsMessage(), nullptr);
+                });
+            }
         }
-    }
-
-    // clear callbacks
-    {
-        Guard lockGuard(x_callback);
-        m_callbacks.clear();
     }
 
     if (m_wsStreamDelegate)
     {
-        m_wsStreamDelegate->close();
+        bool const abortStream =
+            (_reason == WsError::WriteError || _reason == WsError::ReadError ||
+                _reason == WsError::AcceptError || _reason == WsError::PacketError);
+        if (abortStream)
+        {
+            m_wsStreamDelegate->abort();
+        }
+        else
+        {
+            m_wsStreamDelegate->close();
+        }
     }
 
-    m_ioServicePool->post([self]() {
-        auto session = self.lock();
-        if (session)
-        {
-            session->disconnectHandler()(nullptr, session);
-        }
-    });
+    if (m_ioServicePool)
+    {
+        m_ioServicePool->post([self]() {
+            auto session = self.lock();
+            if (session && session->disconnectHandler())
+            {
+                session->disconnectHandler()(nullptr, session);
+            }
+        });
+    }
 }
 
 // start WsSession as client
@@ -391,20 +411,23 @@ void WsSession::onWritePacket()
     {
         return;
     }
-    Guard l(x_writeQueue);
-    if (m_writing)
+    std::shared_ptr<Message> msg;
     {
-        return;
+        Guard l(x_writeQueue);
+        if (m_writing)
+        {
+            return;
+        }
+        if (m_writeQueue.empty())
+        {
+            m_writing = false;
+            return;
+        }
+        m_writing = true;
+        msg = std::move(m_writeQueue.front());
+        m_writeQueue.pop();
     }
-    if (m_writeQueue.empty())
-    {
-        m_writing = false;
-        return;
-    }
-    m_writing = true;
-    auto msg = m_writeQueue.front();
-    m_writeQueue.pop();
-    asyncWrite(msg);
+    asyncWrite(std::move(msg));
 }
 
 void WsSession::asyncWrite(std::shared_ptr<Message> _message)
@@ -453,16 +476,55 @@ void WsSession::asyncWrite(std::shared_ptr<Message> _message)
     }
 }
 
-void WsSession::enqueueWrite(std::shared_ptr<Message> message)
+bool WsSession::enqueueWrite(std::shared_ptr<Message> message)
 {
-    Guard lock(x_writeQueue);
-    m_writeQueue.push(std::move(message));
+    std::size_t queueSize = 0;
+    std::size_t const limit = m_maxWriteQueueSize > 0 ?
+                                  m_maxWriteQueueSize :
+                                  (m_rawMessage ? c_defaultRawMaxWriteQueueSize : 0);
+    {
+        Guard lock(x_writeQueue);
+        if (m_isDrop.load(std::memory_order_acquire) || m_closing.load(std::memory_order_acquire))
+        {
+            return false;
+        }
+        if (limit > 0 && m_writeQueue.size() >= limit)
+        {
+            queueSize = m_writeQueue.size();
+        }
+        else
+        {
+            m_writeQueue.push(std::move(message));
+            return true;
+        }
+    }
+    if (m_closing.exchange(true, std::memory_order_acq_rel))
+    {
+        return false;
+    }
+    WEBSOCKET_SESSION(WARNING) << LOG_BADGE("enqueueWrite")
+                               << LOG_DESC("write queue overflow, dropping slow session")
+                               << LOG_KV("endpoint", endPoint()) << LOG_KV("queueSize", queueSize)
+                               << LOG_KV("maxWriteQueueSize", limit) << LOG_KV("session", this);
+    if (m_wsStreamDelegate)
+    {
+        auto executor = m_wsStreamDelegate->tcpStream().get_executor();
+        boost::asio::post(
+            executor, [self = shared_from_this()]() { self->drop(WsError::WriteError); });
+    }
+    else
+    {
+        drop(WsError::WriteError);
+    }
+    return false;
 }
 
 void WsSession::send(std::shared_ptr<Message> message)
 {
-    enqueueWrite(std::move(message));
-    onWritePacket();
+    if (enqueueWrite(std::move(message)))
+    {
+        onWritePacket();
+    }
 }
 
 /**
@@ -567,9 +629,11 @@ void WsSession::asyncSendMessage(const WsMessage& _msg, Options _options, RespCa
     {
         // Web3 activates subscriptions once their reply is in the FIFO. Post only the
         // write pump so posts from different threads cannot put a notification first.
-        enqueueWrite(std::move(message));
-        boost::asio::post(executor,
-            boost::beast::bind_front_handler(&WsSession::onWritePacket, shared_from_this()));
+        if (enqueueWrite(std::move(message)))
+        {
+            boost::asio::post(executor,
+                boost::beast::bind_front_handler(&WsSession::onWritePacket, shared_from_this()));
+        }
         return;
     }
     boost::asio::post(executor,

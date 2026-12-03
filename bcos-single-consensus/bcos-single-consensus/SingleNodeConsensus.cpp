@@ -391,7 +391,16 @@ bool SingleNodeConsensus::produceBlock()
                                       request.executionPayload.stateRoot.hexPrefixed());
     if (m_blockNumberNotifier)
     {
-        m_blockNumberNotifier(m_headNumber);
+        try
+        {
+            m_blockNumberNotifier(m_headNumber);
+        }
+        catch (...)
+        {
+            SINGLE_CONSENSUS_LOG(WARNING)
+                << LOG_DESC("blockNumberNotifier threw") << LOG_KV("number", m_headNumber)
+                << LOG_KV("error", boost::current_exception_diagnostic_information());
+        }
     }
     return sealedTxBlock;
 }

@@ -11,14 +11,81 @@
 #include <bcos-boostssl/websocket/Common.h>
 #include <bcos-boostssl/websocket/WsMessage.h>
 #include <bcos-boostssl/websocket/WsSession.h>
+#include <bcos-boostssl/websocket/WsStream.h>
+#include <bcos-utilities/IOServicePool.h>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
 #include <boost/test/unit_test.hpp>
+#include <chrono>
 #include <functional>
+#include <future>
+#include <memory>
+#include <string>
+#include <vector>
 
 using namespace bcos;
 using namespace bcos::boostssl::ws;
 
 namespace bcos::test
 {
+namespace
+{
+struct OpenWsPair
+{
+    WsStreamDelegate::Ptr server;
+    std::shared_ptr<boost::beast::websocket::stream<boost::beast::tcp_stream>> client;
+};
+
+OpenWsPair makeOpenWsPair(boost::asio::io_context& ioCtx)
+{
+    using tcp = boost::asio::ip::tcp;
+    tcp::acceptor acceptor(ioCtx, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+    tcp::socket serverSock(ioCtx);
+    tcp::socket clientSock(ioCtx);
+    bool accepted = false;
+    bool connected = false;
+    acceptor.async_accept(serverSock, [&](boost::system::error_code ec) {
+        BOOST_REQUIRE(!ec);
+        accepted = true;
+    });
+    clientSock.async_connect(acceptor.local_endpoint(), [&](boost::system::error_code ec) {
+        BOOST_REQUIRE(!ec);
+        connected = true;
+    });
+    while (!accepted || !connected)
+    {
+        BOOST_REQUIRE_GT(ioCtx.run_one_for(std::chrono::seconds(2)), 0U);
+    }
+    acceptor.close();
+    ioCtx.restart();
+
+    auto rawServer =
+        std::make_shared<RawWsStream>(boost::beast::websocket::stream<boost::beast::tcp_stream>(
+            boost::beast::tcp_stream(std::move(serverSock))));
+    auto clientWs = std::make_shared<boost::beast::websocket::stream<boost::beast::tcp_stream>>(
+        boost::beast::tcp_stream(std::move(clientSock)));
+    bool srvDone = false;
+    bool cliDone = false;
+    rawServer->stream().async_accept([&](boost::beast::error_code ec) {
+        BOOST_REQUIRE(!ec);
+        srvDone = true;
+    });
+    clientWs->async_handshake("127.0.0.1", "/", [&](boost::beast::error_code ec) {
+        BOOST_REQUIRE(!ec);
+        cliDone = true;
+    });
+    while (!srvDone || !cliDone)
+    {
+        BOOST_REQUIRE_GT(ioCtx.run_one_for(std::chrono::seconds(2)), 0U);
+    }
+    ioCtx.restart();
+    return OpenWsPair{
+        .server = std::make_shared<WsStreamDelegate>(std::move(rawServer)),
+        .client = std::move(clientWs),
+    };
+}
+}  // namespace
+
 BOOST_AUTO_TEST_SUITE(RawWsMessageTest)
 
 BOOST_AUTO_TEST_CASE(rawModeIsFixedAtConstruction)
@@ -106,6 +173,98 @@ BOOST_AUTO_TEST_CASE(backloggedSendsDequeueInSubmissionOrder)
     BOOST_CHECK_EQUAL(second.use_count(), 2);
     session.completeWrite();
     BOOST_CHECK_EQUAL(session.writeQueueSize(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(rawAsyncSendMessageEnqueuesSynchronouslyInOrder)
+{
+    struct CaptureSession : WsSession
+    {
+        CaptureSession() : WsSession(nullptr) { m_writing = true; }
+
+        std::vector<std::string> queuedPayloads()
+        {
+            Guard lock(x_writeQueue);
+            std::vector<std::string> payloads;
+            auto copy = m_writeQueue;
+            while (!copy.empty())
+            {
+                auto const& buf = copy.front()->buffer;
+                payloads.emplace_back(buf.begin(), buf.end());
+                copy.pop();
+            }
+            return payloads;
+        }
+    };
+
+    boost::asio::io_context ioCtx;
+    auto pair = makeOpenWsPair(ioCtx);
+
+    auto session = std::make_shared<CaptureSession>();
+    session->setWsStreamDelegate(pair.server);
+    session->setRawMessage(true);
+    session->setMaxWriteMsgSize(1024 * 1024);
+
+    WsMessage first(true);
+    first.setPayload(bcos::bytes{'a', 'c', 'k'});
+    WsMessage second(true);
+    second.setPayload(bcos::bytes{'h', 'e', 'a', 'd'});
+
+    session->asyncSendMessage(first);
+    session->asyncSendMessage(second);
+
+    // Enqueued synchronously before ioCtx.run() drains any posted write-pump tasks.
+    BOOST_REQUIRE_EQUAL(session->writeQueueSize(), 2U);
+    auto payloads = session->queuedPayloads();
+    BOOST_REQUIRE_EQUAL(payloads.size(), 2U);
+    BOOST_CHECK_EQUAL(payloads[0], "ack");
+    BOOST_CHECK_EQUAL(payloads[1], "head");
+
+    ioCtx.run();
+    pair.server->abort();
+}
+
+BOOST_AUTO_TEST_CASE(rawWriteQueueOverflowDropsSlowSession)
+{
+    std::promise<void> disconnected;
+    auto disconnectedFuture = disconnected.get_future();
+
+    boost::asio::io_context streamIo;
+    auto pair = makeOpenWsPair(streamIo);
+    auto ioPool = std::make_shared<IOServicePool>(1, "ws-overflow");
+    struct BusySession : WsSession
+    {
+        explicit BusySession(IOServicePool::Ptr pool) : WsSession(std::move(pool))
+        {
+            m_writing = true;
+        }
+    };
+
+    auto session = std::make_shared<BusySession>(ioPool);
+    session->setEndPoint("127.0.0.1:9001");
+    session->setWsStreamDelegate(pair.server);
+    session->setRawMessage(true);
+    session->setMaxWriteMsgSize(1024 * 1024);
+    session->setMaxWriteQueueSize(2);
+    session->setDisconnectHandler([&](Error::Ptr, WsSession::Ptr) { disconnected.set_value(); });
+
+    WsMessage msg(true);
+    msg.setPayload(bcos::bytes{'o', 'k'});
+    session->asyncSendMessage(msg);
+    session->asyncSendMessage(msg);
+    BOOST_CHECK(session->isConnected());
+    BOOST_REQUIRE_EQUAL(session->writeQueueSize(), 2U);
+
+    // Keep pair.client open and silent: overflow must return immediately without blocking
+    // on a synchronous WebSocket close handshake, then drop and clear the queue on streamIo.
+    session->asyncSendMessage(msg);
+    BOOST_CHECK(!session->isConnected());
+    while (session->writeQueueSize() > 0U)
+    {
+        BOOST_REQUIRE_GT(streamIo.run_one_for(std::chrono::seconds(2)), 0U);
+    }
+    BOOST_CHECK_EQUAL(session->writeQueueSize(), 0U);
+    BOOST_REQUIRE(
+        disconnectedFuture.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

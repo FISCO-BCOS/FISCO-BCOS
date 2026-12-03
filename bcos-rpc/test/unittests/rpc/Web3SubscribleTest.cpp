@@ -20,11 +20,17 @@
 
 #include "../common/RPCFixture.h"
 #include <bcos-boostssl/websocket/WsSession.h>
+#include <bcos-boostssl/websocket/WsStream.h>
+#include <bcos-rlp-protocol/BlockHeaderHash.h>
 #include <bcos-rpc/groupmgr/GroupManager.h>
 #include <bcos-rpc/web3jsonrpc/Web3JsonRpcImpl.h>
 #include <bcos-rpc/web3jsonrpc/Web3Subscribe.h>
+#include <bcos-utilities/Bloom.h>
 #include <bcos-utilities/IOServicePool.h>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
 #include <boost/test/unit_test.hpp>
+#include <chrono>
 using namespace bcos;
 using namespace bcos::rpc;
 using namespace bcos::crypto;
@@ -108,6 +114,182 @@ BOOST_AUTO_TEST_CASE(newHeadsSubscriptionsActivateAfterSendingTheirIds)
     checkActivation(R"([{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]},
                          {"jsonrpc":"2.0","id":3,"method":"eth_subscribe","params":["newHeads"]}])",
         2);
+}
+
+BOOST_AUTO_TEST_CASE(enqueueNewHeadHonorsCutoffAndFormatsHeaderOnly)
+{
+    auto makeOpenDelegate = [](boost::asio::io_context& ioCtx) {
+        using tcp = boost::asio::ip::tcp;
+        tcp::acceptor acceptor(ioCtx, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+        tcp::socket serverSock(ioCtx);
+        tcp::socket clientSock(ioCtx);
+        bool accepted = false;
+        bool connected = false;
+        acceptor.async_accept(serverSock, [&](boost::system::error_code ec) {
+            BOOST_REQUIRE(!ec);
+            accepted = true;
+        });
+        clientSock.async_connect(acceptor.local_endpoint(), [&](boost::system::error_code ec) {
+            BOOST_REQUIRE(!ec);
+            connected = true;
+        });
+        while (!accepted || !connected)
+        {
+            BOOST_REQUIRE_GT(ioCtx.run_one_for(std::chrono::seconds(2)), 0U);
+        }
+        acceptor.close();
+        ioCtx.restart();
+
+        auto rawServer =
+            std::make_shared<RawWsStream>(boost::beast::websocket::stream<boost::beast::tcp_stream>(
+                boost::beast::tcp_stream(std::move(serverSock))));
+        boost::beast::websocket::stream<boost::beast::tcp_stream> clientWs(
+            boost::beast::tcp_stream(std::move(clientSock)));
+        bool srvDone = false;
+        bool cliDone = false;
+        rawServer->stream().async_accept([&](boost::beast::error_code ec) {
+            BOOST_REQUIRE(!ec);
+            srvDone = true;
+        });
+        clientWs.async_handshake("127.0.0.1", "/", [&](boost::beast::error_code ec) {
+            BOOST_REQUIRE(!ec);
+            cliDone = true;
+        });
+        while (!srvDone || !cliDone)
+        {
+            BOOST_REQUIRE_GT(ioCtx.run_one_for(std::chrono::seconds(2)), 0U);
+        }
+        boost::beast::error_code ec;
+        boost::beast::get_lowest_layer(clientWs).socket().close(ec);
+        ioCtx.restart();
+        return std::make_shared<WsStreamDelegate>(std::move(rawServer));
+    };
+
+    struct CaptureSession : WsSession
+    {
+        CaptureSession(WsStreamDelegate::Ptr delegate, std::string endpoint) : WsSession(nullptr)
+        {
+            m_writing = true;
+            setEndPoint(std::move(endpoint));
+            setRawMessage(true);
+            setMaxWriteMsgSize(1024 * 1024);
+            m_delegate = std::move(delegate);
+            setWsStreamDelegate(m_delegate);
+        }
+
+        ~CaptureSession()
+        {
+            if (m_delegate)
+            {
+                m_delegate->abort();
+            }
+        }
+
+        std::vector<std::string> drainQueued()
+        {
+            Guard lock(x_writeQueue);
+            std::vector<std::string> out;
+            while (!m_writeQueue.empty())
+            {
+                auto const& buf = m_writeQueue.front()->buffer;
+                out.emplace_back(buf.begin(), buf.end());
+                m_writeQueue.pop();
+            }
+            return out;
+        }
+
+        WsStreamDelegate::Ptr m_delegate;
+    };
+
+    boost::asio::io_context ioCtx;
+    auto rpc = std::make_shared<MockWeb3JsonRpcImpl>();
+    auto subscriptions = std::make_shared<Web3Subscribe>(rpc);
+    rpc->setWeb3Subscribe(subscriptions);
+
+    auto pendingSession =
+        std::make_shared<CaptureSession>(makeOpenDelegate(ioCtx), "127.0.0.1:8081");
+    auto activeBeforeSession =
+        std::make_shared<CaptureSession>(makeOpenDelegate(ioCtx), "127.0.0.1:8082");
+    auto activeAfterSession =
+        std::make_shared<CaptureSession>(makeOpenDelegate(ioCtx), "127.0.0.1:8083");
+
+    Json::Value subReq;
+    subReq["jsonrpc"] = "2.0";
+    subReq["id"] = 1;
+    subReq["method"] = "eth_subscribe";
+    subReq["params"].append("newHeads");
+
+    (void)subscriptions->onSubscribeRequest(subReq, pendingSession);
+    auto beforeId = subscriptions->onSubscribeRequest(subReq, activeBeforeSession);
+    subscriptions->activateNewHeadSubscriptions({&beforeId, 1});
+
+    auto header = m_blockFactory->blockHeaderFactory()->createBlockHeader();
+    header->setNumber(1);
+    header->setTimestamp(1700000000 * 1000LL);
+    header->setParentInfo(bcos::protocol::ParentInfo{.blockNumber = 0,
+        .blockHash = bcos::crypto::HashType(
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")});
+    header->setCoinbase(bcos::Address("4200000000000000000000000000000000000011"));
+    header->setUncleHash(
+        bcos::h256("0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347"));
+    header->setDifficulty(bcos::u256(0));
+    header->setNonce(bcos::h64(0));
+    header->setPrevRandao(
+        bcos::h256("62293916ac98bc02b90472638bd2beb1b531a914395c34239abe6fc011b9011a"));
+    header->setGasLimit(bcos::u256(30000000));
+    header->setGasUsed(bcos::u256(21000));
+    header->setStateRoot(
+        bcos::h256("4444444444444444444444444444444444444444444444444444444444444444"));
+    header->setTxsRoot(
+        bcos::h256("5555555555555555555555555555555555555555555555555555555555555555"));
+    header->setReceiptsRoot(
+        bcos::h256("6666666666666666666666666666666666666666666666666666666666666666"));
+    bcos::Bloom bloom{};
+    header->setLogsBloom(bcos::bytesConstRef(bloom.data(), bloom.size()));
+    header->setExtraData(bcos::bytes{0x01, 0x00, 0x00, 0x00, 0xfa});
+    header->setBaseFee(bcos::u256(1000000000));
+    header->setWithdrawalsRoot(
+        bcos::h256("2222222222222222222222222222222222222222222222222222222222222222"));
+    header->setBlobGasUsed(bcos::u256(0));
+    header->setExcessBlobGas(bcos::u256(0));
+    header->setParentBeaconBlockRoot(
+        bcos::h256("3333333333333333333333333333333333333333333333333333333333333333"));
+    header->setRequestsHash(
+        bcos::h256("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    header->calculateHash(*hashImpl);
+
+    subscriptions->enqueueNewHead(nullptr, ioCtx.get_executor());
+    subscriptions->enqueueNewHead(header, ioCtx.get_executor());
+
+    // Activated after enqueueNewHead captured cutoff=1: must not receive this head.
+    auto afterId = subscriptions->onSubscribeRequest(subReq, activeAfterSession);
+    subscriptions->activateNewHeadSubscriptions({&afterId, 1});
+
+    ioCtx.run();
+
+    BOOST_CHECK(pendingSession->drainQueued().empty());
+    BOOST_CHECK(activeAfterSession->drainQueued().empty());
+    auto delivered = activeBeforeSession->drainQueued();
+    BOOST_REQUIRE_EQUAL(delivered.size(), 1U);
+
+    Json::Value msg;
+    Json::Reader reader;
+    BOOST_REQUIRE(reader.parse(delivered[0], msg));
+    BOOST_CHECK_EQUAL(msg["jsonrpc"].asString(), "2.0");
+    BOOST_CHECK_EQUAL(msg["method"].asString(), "eth_subscription");
+    BOOST_CHECK_EQUAL(msg["params"]["subscription"].asString(), beforeId);
+    auto const& result = msg["params"]["result"];
+    BOOST_CHECK_EQUAL(result["number"].asString(), "0x1");
+    BOOST_CHECK_EQUAL(
+        result["hash"].asString(), bcos::protocol::canonicalBlockHash(*header).hexPrefixed());
+    BOOST_CHECK_EQUAL(result["baseFeePerGas"].asString(), "0x3b9aca00");
+    BOOST_CHECK_EQUAL(result["withdrawalsRoot"].asString(),
+        "0x2222222222222222222222222222222222222222222222222222222222222222");
+    BOOST_CHECK(!result.isMember("transactions"));
+    BOOST_CHECK(!result.isMember("withdrawals"));
+    BOOST_CHECK(!result.isMember("totalDifficulty"));
+    BOOST_CHECK(!result.isMember("size"));
+    BOOST_CHECK(!result.isMember("uncles"));
 }
 
 BOOST_AUTO_TEST_CASE(testIsSubscribeRequest)

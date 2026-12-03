@@ -162,9 +162,14 @@ public:
     /// aliasing shared_ptr, like the engineService() handle does.
     bcos::engine::OpCanonicalReader::Ptr opCanonicalReader() const { return m_opCanonicalReader; }
 
+    /// Install the OP canonical-head notifier; a no-op on the Eth lane and when buildOp got no
+    /// OpScheduler delegate.
     void setOpHeadNotifier(bcos::engine::OpHeadNotifier notifier)
     {
-        m_setOpHeadNotifier(std::move(notifier));
+        if (m_setOpHeadNotifier)
+        {
+            m_setOpHeadNotifier(std::move(notifier));
+        }
     }
 
 private:

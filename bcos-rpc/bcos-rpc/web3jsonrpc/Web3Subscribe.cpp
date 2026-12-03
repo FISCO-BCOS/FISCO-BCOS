@@ -168,6 +168,10 @@ void Web3Subscribe::broadcastHead(const Sessions& sessions, Json::Value header)
 void Web3Subscribe::enqueueNewHead(
     bcos::protocol::BlockHeader::ConstPtr header, const boost::asio::any_io_executor& executor)
 {
+    if (!header)
+    {
+        return;
+    }
     // Record the latest subscriber at publication without enumerating sessions in forkchoice.
     // The queued delivery sees only subscriptions that existed then and are still active.
     std::uint64_t subscriptionCutoff;

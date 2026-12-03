@@ -303,20 +303,31 @@ OpEngineService<MemPoolType, GlobalStateStorageType, SchedulerType>::updateForkc
                 didFinalize = true;
             }
             outcome = m_tracker.applyForkchoice(resolved);
-            if (headChanged && announcedHead)
+            if (headChanged)
             {
-                // Enqueue while serialized with tracker publication. The socket send is
-                // asynchronous, but another FCU cannot enqueue its event ahead of this one.
-                try
-                {
-                    m_headNotifier(std::move(announcedHead));
-                }
-                catch (...)
+                if (!announcedHead)
                 {
                     BCOS_LOG(WARNING)
-                        << LOG_BADGE("OpEngineService") << LOG_DESC("cannot enqueue newHeads")
+                        << LOG_BADGE("OpEngineService")
+                        << LOG_DESC("skipping newHeads notification: announced header unavailable")
                         << LOG_KV("head", head->hash.abridged())
-                        << LOG_KV("error", boost::current_exception_diagnostic_information());
+                        << LOG_KV("inWindow", head->inWindow);
+                }
+                else
+                {
+                    // Enqueue while serialized with tracker publication. The socket send is
+                    // asynchronous, but another FCU cannot enqueue its event ahead of this one.
+                    try
+                    {
+                        m_headNotifier(std::move(announcedHead));
+                    }
+                    catch (...)
+                    {
+                        BCOS_LOG(WARNING)
+                            << LOG_BADGE("OpEngineService") << LOG_DESC("cannot enqueue newHeads")
+                            << LOG_KV("head", head->hash.abridged())
+                            << LOG_KV("error", boost::current_exception_diagnostic_information());
+                    }
                 }
             }
         }
