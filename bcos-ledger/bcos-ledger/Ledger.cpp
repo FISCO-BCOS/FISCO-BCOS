@@ -745,37 +745,50 @@ Ledger::getBatchTxsWithProofs(crypto::HashListPtr txHashList, bool withProof)
         co_return {std::move(results), nullptr};
     }
 
-    // One proof coroutine per hash, composed with task::whenAll. Current storage backends
-    // complete inline, so proofs run serially on the starting thread; genuinely asynchronous
-    // completions may overlap. A failed proof degrades to a missing map entry (the historical
-    // per-proof callback swallowed the error and counted on), so it never aborts the batch.
-    auto proofOrNull = [](Ledger& self, crypto::HashType txHash) -> task::Task<MerkleProofPtr> {
+    // A missing receipt omits its hash. A failed block read omits that block's proofs.
+    // Group by receipt block so interleaved requests share one ordered transaction read.
+    auto findBlock =
+        [](Ledger& ledger,
+            crypto::HashType hash) -> task::Task<std::optional<protocol::BlockNumber>> {
         try
         {
-            co_return co_await self.getTxProof(txHash);
+            auto result = co_await ledger.getTransactionReceiptByHash(hash, false);
+            co_return result.receipt->blockNumber();
         }
-        catch (std::exception& e)
+        catch (std::exception const& e)
         {
-            LEDGER_LOG(DEBUG) << LOG_BADGE("GetBatchTxsByHashList") << LOG_DESC("getTxProof failed")
-                              << LOG_KV("txHash", txHash.hex()) << boost::diagnostic_information(e);
-            co_return nullptr;
+            LEDGER_LOG(DEBUG) << LOG_DESC("Cannot locate transaction for proof")
+                              << LOG_KV("txHash", hash.hex()) << boost::diagnostic_information(e);
+            co_return std::nullopt;
         }
     };
-    std::vector<task::Task<MerkleProofPtr>> proofTasks;
-    proofTasks.reserve(txHashList->size());
-    for (auto& txHash : *txHashList)
+    std::vector<task::Task<std::optional<protocol::BlockNumber>>> lookups;
+    lookups.reserve(txHashList->size());
+    for (auto const& hash : *txHashList)
     {
-        proofTasks.emplace_back(proofOrNull(*this, txHash));
+        lookups.emplace_back(findBlock(*this, hash));
+    }
+    auto blocks = co_await task::whenAll(std::move(lookups));
+    std::map<protocol::BlockNumber, std::set<crypto::HashType>> grouped;
+    for (size_t i = 0; i < blocks.size(); ++i)
+    {
+        if (blocks[i])
+        {
+            grouped[*blocks[i]].insert((*txHashList)[i]);
+        }
+    }
+
+    std::vector<task::Task<TxProofMap>> proofTasks;
+    proofTasks.reserve(grouped.size());
+    for (auto& [number, hashes] : grouped)
+    {
+        proofTasks.emplace_back(getBlockTxProofs(number, std::move(hashes)));
     }
     auto proofs = co_await task::whenAll(std::move(proofTasks));
-
-    auto proofMap = std::make_shared<std::map<std::string, MerkleProofPtr>>();
-    for (size_t i = 0; i < proofs.size(); ++i)
+    auto proofMap = std::make_shared<TxProofMap>();
+    for (auto& blockProofs : proofs)
     {
-        if (proofs[i])
-        {
-            proofMap->emplace((*txHashList)[i].hex(), std::move(proofs[i]));
-        }
+        proofMap->merge(blockProofs);
     }
     LEDGER_LOG(TRACE) << LOG_BADGE("GetBatchTxsByHashList success")
                       << LOG_KV("txHashListSize", txHashList->size())
@@ -1203,107 +1216,72 @@ task::Task<std::vector<protocol::TransactionReceipt::Ptr>> Ledger::batchGetRecei
 }
 
 template <typename MerkleType, typename HashRangeType>
-static std::shared_ptr<std::vector<h256>> getMerkleTreeFromCache(int64_t blockNumber,
-    Ledger::CacheType& cache, RecursiveMutex& mutex, const std::string& cacheName,
+static std::shared_ptr<const std::vector<h256>> getMerkleTreeFromCache(int64_t blockNumber,
+    Ledger::CacheType& cache, RecursiveMutex& mutex, std::string_view cacheName,
     const MerkleType& merkle, const HashRangeType& hashesRange)
 {
-    std::shared_ptr<std::vector<h256>> merkleTree = std::make_shared<std::vector<h256>>();
     {
-        RecursiveGuard l(mutex);
-        auto merkleTreePtr = cache.get(blockNumber);
-        if (!merkleTreePtr.has_value())
+        RecursiveGuard lock(mutex);
+        if (auto cached = cache.get(blockNumber))
         {
-            cache.insert(blockNumber, merkleTree);
-        }
-        else
-        {
-            merkleTree = merkleTreePtr.get();
-            LEDGER_LOG(DEBUG) << LOG_BADGE(cacheName) << LOG_DESC("Hit ptr cache")
+            LEDGER_LOG(DEBUG) << LOG_BADGE(cacheName) << LOG_DESC("Hit Merkle tree cache")
                               << LOG_KV("blockNumber", blockNumber);
+            return *cached;
         }
     }
 
-    if (merkleTree->empty())
+    // TBB may run other work on this thread while generating the tree. Publish only the
+    // finished tree under the cache lock, and use a concurrent publisher's result if present.
+    auto tree = std::make_shared<std::vector<h256>>();
+    merkle.generateMerkle(hashesRange, *tree);
+    RecursiveGuard lock(mutex);
+    if (auto cached = cache.get(blockNumber))
     {
-        auto newMerkleTree = std::make_shared<std::vector<h256>>();
-        // Notice: generateMerkle will use tbb thread. Should not place in RecursiveGuard below to
-        // avoid locking each other in tbb thread pool and RecursiveGuard
-        merkle.generateMerkle(hashesRange, *newMerkleTree);
-        {
-            RecursiveGuard l(mutex);
-            if (!merkleTree->empty())
-            {
-                LEDGER_LOG(DEBUG) << LOG_BADGE(cacheName) << LOG_DESC("Hit cache")
-                                  << LOG_KV("blockNumber", blockNumber);
-            }
-            else
-            {
-                *merkleTree = std::move(*newMerkleTree);
-                LEDGER_LOG(DEBUG)
-                    << LOG_BADGE(cacheName)
-                    << LOG_DESC("Failed to hit the cache and build a new Merkel tree from scratch")
-                    << LOG_KV("blockNumber", blockNumber);
-            }
-        }
+        return *cached;
     }
-
-    return merkleTree;
+    if (cache.capacity() != 0)
+    {
+        cache.insert(blockNumber, tree);
+    }
+    return tree;
 }
 
-task::Task<MerkleProofPtr> Ledger::getTxProof(const crypto::HashType& txHash)
+task::Task<Ledger::TxProofMap> Ledger::getBlockTxProofs(
+    protocol::BlockNumber blockNumber, std::set<crypto::HashType> requested)
 {
-    // txHash -> receipt -> blockNumber -> block tx hashes -> txs -> merkle proof
-    auto receiptEntry = co_await storage2::readOne(*getBlockStorage(),
-        executor_v1::StateKeyView{SYS_HASH_2_RECEIPT, bcos::concepts::bytebuffer::toView(txHash)});
-    if (!receiptEntry)
+    TxProofMap proofs;
+    try
     {
-        LEDGER_LOG(DEBUG) << LOG_BADGE("getTxProof")
-                          << LOG_DESC("getReceiptByTxHash from storage failed")
-                          << LOG_KV("txHash", txHash.hex());
-        BOOST_THROW_EXCEPTION(BCOS_ERROR(
-            LedgerError::GetStorageError, "getTxProof: receipt of the transaction not found"));
+        auto hashList = co_await ledger::getBlockTransactionHashStrings(
+            *m_stateStorage, blockNumber, *m_blockFactory);
+        if (hashList.empty())
+        {
+            co_return proofs;
+        }
+        auto transactions = co_await batchGetTransactions(
+            std::make_shared<std::vector<std::string>>(std::move(hashList)));
+        auto leaves = transactions | std::ranges::views::transform(
+                                         [](const Transaction::Ptr& tx) { return tx->hash(); });
+        bcos::crypto::merkle::Merkle merkle(m_blockFactory->cryptoSuite()->hashImpl()->hasher());
+        auto tree = getMerkleTreeFromCache(
+            blockNumber, m_txProofMerkleCache, m_txMerkleMtx, "getTxProof", merkle, leaves);
+        for (size_t i = 0; i < transactions.size() && !requested.empty(); ++i)
+        {
+            auto hash = leaves[i];
+            if (requested.erase(hash) != 0)
+            {
+                auto proof = std::make_shared<MerkleProof>();
+                merkle.generateMerkleProof(leaves, *tree, i, *proof);
+                proofs.emplace(hash.hex(), std::move(proof));
+            }
+        }
     }
-    auto value = receiptEntry->get();
-    auto receipt = m_blockFactory->receiptFactory()->createReceipt(
-        bcos::bytesConstRef((bcos::byte*)value.data(), value.size()));
-    auto blockNumber = receipt->blockNumber();
-
-    // Raw-byte-string hash list, fed back below as SYS_HASH_2_TX row keys.
-    auto hashList = co_await ledger::getBlockTransactionHashStrings(
-        *m_stateStorage, blockNumber, *m_blockFactory);
-    if (hashList.empty())
+    catch (std::exception const& e)
     {
-        LEDGER_LOG(DEBUG) << LOG_BADGE("getTxProof")
-                          << LOG_DESC("GetBlockTransactionHashes from storage failed")
-                          << LOG_KV("txHash", txHash.hex());
-        BOOST_THROW_EXCEPTION(
-            BCOS_ERROR(LedgerError::GetStorageError, "getTxProof: empty block transaction hashes"));
+        LEDGER_LOG(DEBUG) << LOG_DESC("Cannot generate transaction proofs")
+                          << LOG_KV("blockNumber", blockNumber) << boost::diagnostic_information(e);
     }
-
-    auto transactions = co_await batchGetTransactions(
-        std::make_shared<std::vector<std::string>>(std::move(hashList)));
-    if (transactions.empty())
-    {
-        LEDGER_LOG(DEBUG) << LOG_BADGE("getTxProof") << LOG_DESC("getTxs failed")
-                          << LOG_KV("txHash", txHash.hex());
-        BOOST_THROW_EXCEPTION(
-            BCOS_ERROR(LedgerError::GetStorageError, "getTxProof: empty block transactions"));
-    }
-
-    auto merkleProofPtr = std::make_shared<MerkleProof>();
-    bcos::crypto::merkle::Merkle merkle(m_blockFactory->cryptoSuite()->hashImpl()->hasher());
-    auto hashesRange =
-        transactions | ::ranges::views::transform(
-                           [](const Transaction::Ptr& transaction) { return transaction->hash(); });
-
-    auto merkleTree = getMerkleTreeFromCache(
-        blockNumber, m_txProofMerkleCache, m_txMerkleMtx, "getTxProof", merkle, hashesRange);
-    merkle.generateMerkleProof(hashesRange, *merkleTree, txHash, *merkleProofPtr);
-
-    LEDGER_LOG(TRACE) << LOG_BADGE("getTxProof") << LOG_DESC("get merkle proof success")
-                      << LOG_KV("txHash", txHash.hex());
-
-    co_return merkleProofPtr;
+    co_return proofs;
 }
 
 task::Task<MerkleProofPtr> Ledger::getReceiptProof(protocol::TransactionReceipt::Ptr _receipt)

@@ -117,9 +117,7 @@ Web3EnvelopeChainIdResult classifyWeb3EnvelopeChainId(bcos::bytesConstRef payloa
         return malformed();
     }
     auto const firstByte = payload[0];
-    // tryDecodeHeader/tryDecode require a mutable bytesRef cursor even for read-only parsing;
-    // the cast is safe because this function never writes through the cursor.
-    bcos::bytesRef cursor(const_cast<bcos::byte*>(payload.data()), payload.size());
+    auto cursor = payload;
     // 0x7E deposit: field 0 is sourceHash, not chainId.
     if (firstByte == 0x7E) [[unlikely]]
     {
@@ -128,8 +126,8 @@ Web3EnvelopeChainIdResult classifyWeb3EnvelopeChainId(bcos::bytesConstRef payloa
     // Every RLP failure below surfaces as Malformed (the caller maps it to a reject); the
     // non-throwing tryDecodeHeader/tryDecode cores keep this hot admission path free of
     // exception unwinds on attacker-controlled input.
-    auto const takeHeader = [](bcos::bytesRef& view, codec::rlp::Header& header) {
-        if (auto result = codec::rlp::tryDecodeHeader(view)) [[likely]]
+    auto const takeHeader = [](bcos::bytesConstRef& view, codec::rlp::Header& header) {
+        if (auto result = codec::rlp::tryDecodeHeaderFrom(view)) [[likely]]
         {
             header = *result;
             return true;
@@ -145,7 +143,7 @@ Web3EnvelopeChainIdResult classifyWeb3EnvelopeChainId(bcos::bytesConstRef payloa
         {
             return malformed();
         }
-        bcos::bytesRef listPayload = cursor.getCroppedData(0, header.payloadLength);
+        auto listPayload = cursor.getCroppedData(0, header.payloadLength);
         cursor = cursor.getCroppedData(header.payloadLength);
         uint64_t chainId = 0;
         if (!codec::rlp::tryDecode(listPayload, chainId)) [[unlikely]]
@@ -193,7 +191,7 @@ Web3EnvelopeChainIdResult classifyWeb3EnvelopeChainId(bcos::bytesConstRef payloa
     {
         return malformed();
     }
-    bcos::bytesRef walker(cursor.data(), header.payloadLength);
+    auto walker = cursor;
     for (int i = 0; i < 6; ++i)
     {
         codec::rlp::Header fieldHeader{};
@@ -211,20 +209,20 @@ Web3EnvelopeChainIdResult classifyWeb3EnvelopeChainId(bcos::bytesConstRef payloa
     }
     // Peek r/s emptiness before consuming field 7. Decode field 7 from the item start
     // (header + payload); a payload-only decode misreads multi-byte chainId/v.
-    bcos::bytesRef field7Item = walker;
+    auto field7Item = walker;
     codec::rlp::Header field7Header{};
     if (!takeHeader(walker, field7Header)) [[unlikely]]
     {
         return malformed();
     }
-    bcos::bytesRef afterField7 = walker.getCroppedData(field7Header.payloadLength);
+    auto afterField7 = walker.getCroppedData(field7Header.payloadLength);
     // ListEnd parity: both 9-item spellings — full form (v, r, s) and preimage tail
     // (chainId, 0, 0) — must END at the list boundary. Web3TxHandler's decode rejects
     // junk after the envelope, so the classifier must see the same bytes as invalid;
     // otherwise a junk-tailed envelope passes classifier-based admission gates it would
     // later fail in decode (poisoning window). Fail closed on any other tail shape.
     {
-        bcos::bytesRef tail = afterField7;
+        auto tail = afterField7;
         int tailItems = 0;
         while (!tail.empty())
         {
@@ -248,7 +246,7 @@ Web3EnvelopeChainIdResult classifyWeb3EnvelopeChainId(bcos::bytesConstRef payloa
     // nullopt = RLP failure -> Malformed (previously the same failure threw and was
     // caught into Malformed).
     std::optional<bool> const isPreimageTail = [&]() -> std::optional<bool> {
-        bcos::bytesRef tailProbe = afterField7;
+        auto tailProbe = afterField7;
         if (tailProbe.empty()) [[unlikely]]
         {
             return false;  // no 0,0 placeholders — treat as full form (or malformed)
@@ -279,7 +277,7 @@ Web3EnvelopeChainIdResult classifyWeb3EnvelopeChainId(bcos::bytesConstRef payloa
             return false;
         }
         uint64_t field7 = 0;
-        bcos::bytesRef field7Cursor = field7Item;
+        auto field7Cursor = field7Item;
         if (!codec::rlp::tryDecode(field7Cursor, field7)) [[unlikely]]
         {
             return std::nullopt;
@@ -298,7 +296,7 @@ Web3EnvelopeChainIdResult classifyWeb3EnvelopeChainId(bcos::bytesConstRef payloa
         // item classified Unprotected/Protected here but is rejected in decode — fail
         // closed instead. Anchored on the PRISTINE tail cursor (afterField7), never on a
         // cursor the preimage probe above moved.
-        bcos::bytesRef tailCheck = afterField7;
+        auto tailCheck = afterField7;
         bool emptySeen = false;
         for (int i = 0; i < 2; ++i)
         {
