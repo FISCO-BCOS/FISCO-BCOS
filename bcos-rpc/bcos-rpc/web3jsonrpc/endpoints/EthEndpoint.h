@@ -19,6 +19,7 @@
  */
 
 #pragma once
+#include <bcos-framework/dispatcher/SchedulerInterface.h>
 #include <bcos-framework/ledger/Ledger.h>
 #include <bcos-mempool/MemPoolImpl.h>
 #include <bcos-rpc/groupmgr/GroupManager.h>
@@ -176,6 +177,13 @@ private:
     static Json::Value transactionAtIndex(
         protocol::Block& block, uint64_t transactionIndex, crypto::HashType const& blockHash);
 
+    struct PreparedCall
+    {
+        protocol::Block::Ptr block;
+        protocol::BlockNumber head = 0;
+        scheduler::SchedulerInterface::SelectedCall execute;
+    };
+
     /// @param gasUsed when non-null, set to the receipt's gasUsed.
     /// @param isEstimate true for eth_estimateGas (sizes the budget from the target header and
     ///        refuses an unreadable one rather than substituting a constant).
@@ -184,7 +192,7 @@ private:
     ///        and the `gas == 0` treatment) is decided in one place, here; a caller that needs the
     ///        number must ask for it rather than re-deriving it, or the two copies drift.
     task::Task<void> call(const Json::Value&, Json::Value&, u256* gasUsed, bool isEstimate,
-        uint64_t* budgetUsed = nullptr);
+        uint64_t* budgetUsed = nullptr, PreparedCall* prepared = nullptr);
 };
 
 }  // namespace bcos::rpc

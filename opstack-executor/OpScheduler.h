@@ -38,6 +38,7 @@
 #include <bcos-framework/protocol/Transaction.h>
 #include <bcos-framework/protocol/TransactionReceipt.h>
 #include <bcos-framework/protocol/TransactionSubmitResult.h>
+#include <bcos-framework/storage2/AnyStorage.h>
 #include <bcos-framework/storage2/MemoryStorage.h>
 #include <bcos-framework/storage2/MultiLayerStorage.h>
 #include <bcos-framework/storage2/Storage.h>
@@ -545,6 +546,53 @@ public:
                         nullptr);
                 }
             }(this, std::move(transaction), blockNumber, std::move(callback)));
+    }
+
+    task::Task<SelectedCall> prepareCallAtState(
+        protocol::BlockHeader::Ptr header, std::shared_ptr<CallStateStorage> storage) override
+    {
+        if (!storage)
+        {
+            // A devp2p follow node has no Engine reader. Its selected blocks are on disk.
+            auto view = m_multiLayerStorage->forkCommittedSnapshot();
+            auto hash = co_await ledger::getBlockHash(view, header->number(), ledger::fromStorage);
+            if (hash != protocol::canonicalBlockHash(*header))
+            {
+                BOOST_THROW_EXCEPTION(BCOS_ERROR(scheduler::SchedulerError::InvalidStatus,
+                    "Selected OP block state unavailable after chain change"));
+            }
+            storage =
+                storage2::makeOwningAnyStorage<executor_v1::StateKey, executor_v1::StateValue>(
+                    std::move(view));
+        }
+        if (auto error = co_await callStateError(*storage, *header, true))
+        {
+            BOOST_THROW_EXCEPTION(*error);
+        }
+        co_return [this, header = std::move(header), storage = std::move(storage)](
+                      protocol::Transaction::Ptr transaction)
+                      -> task::Task<protocol::TransactionReceipt::Ptr> {
+            try
+            {
+                co_return co_await coCallWithRoot(*storage, *header, *transaction, true);
+            }
+            catch (const bcos::ledger::mpt::MPTInvariantViolation&)
+            {
+                BOOST_THROW_EXCEPTION(BCOS_ERROR(scheduler::SchedulerError::MPTStateUnavailable,
+                    "Selected OP block MPT state is unavailable"));
+            }
+            catch (...)
+            {
+                auto const exception = std::current_exception();
+                auto const code = classifyException(exception);
+                OP_SCHEDULER_LOG(WARNING)
+                    << LOG_DESC("eth_call at block failed") << LOG_KV("block", header->number())
+                    << LOG_KV("detail", describeException(exception));
+                BOOST_THROW_EXCEPTION(
+                    BCOS_ERROR(code, fmt::format("eth_call at block {} failed: {} (see node log)",
+                                         header->number(), rpcSafeReason(code))));
+            }
+        };
     }
 
     /// Contract code at the canonical head (headView). Do not use getLedgerConfig
@@ -2212,19 +2260,36 @@ private:
         return out;
     }
 
+    /// A selected call reports unavailable trie nodes as distinct from a storage fault.
+    static void rethrowMissingCallState(std::exception_ptr error)
+    {
+        if (error)
+        {
+            try
+            {
+                std::rethrow_exception(error);
+            }
+            catch (const bcos::ledger::mpt::MPTInvariantViolation&)
+            {
+                throw;
+            }
+            catch (...)
+            {}
+        }
+    }
+
     /// Dry-run one eth_call on @p view. errTag prefixes errors.
     template <class AnyView>
     task::Task<protocol::TransactionReceipt::Ptr> coCallOnView(AnyView& view,
         protocol::BlockHeader const& header, protocol::Transaction const& transaction,
-        bcos::ledger::LedgerConfig const& ledgerConfig, std::string_view errTag)
+        bcos::ledger::LedgerConfig const& ledgerConfig, std::string_view errTag, bool selected)
     {
         namespace detail = bcos::evm::engine::detail;
 
         // The block the call is evaluated AGAINST decides the fork.
         const auto spec = opForkSpecAt(m_forkSchedule, opForkTimestampSec(header.timestamp()));
-        // Fee params from the L1Block slots; a read fault here is a storage
-        // fault (-32603), never a consensus reject (the try/catch below — the
-        // retired adapter layer's poison check on loadOpFeeParams).
+        // Fee params come from the selected view's L1Block slots. Keep storage faults
+        // separate from transaction rejection and preserve missing historical nodes.
         OpFeeParams fee;
         try
         {
@@ -2232,11 +2297,19 @@ private:
         }
         catch (const std::exception& e)
         {
+            if (selected)
+            {
+                rethrowMissingCallState(std::current_exception());
+            }
             throw bcos::evm::engine::OpStorageError(
                 fmt::format("OpScheduler: {} fee-param read fault: {}", errTag, e.what()));
         }
         catch (...)
         {
+            if (selected)
+            {
+                rethrowMissingCallState(std::current_exception());
+            }
             throw bcos::evm::engine::OpStorageError(
                 fmt::format("OpScheduler: {} fee-param read fault: unknown exception", errTag));
         }
@@ -2251,6 +2324,18 @@ private:
         // ExecuteContext::execute, so nothing is shared across calls or threads.
         OpEthExecutor executor(m_receiptFactory, spec);
 
+        auto checkStorage = [&] {
+            auto const& errors = executor.opErrorSlot();
+            if (auto error = errors->firstException())
+            {
+                if (selected)
+                {
+                    rethrowMissingCallState(error);
+                }
+                throw bcos::evm::engine::OpStorageError(fmt::format(
+                    "OpScheduler: {} state read fault: {}", errTag, errors->firstErrorMessage()));
+            }
+        };
         protocol::TransactionReceipt::Ptr receipt;
         try
         {
@@ -2262,18 +2347,12 @@ private:
         {
             // A poisoned slot is a storage fault even if validation wrapped it as consensus
             // (missing inner node → get_account returns nullopt → insufficient funds).
-            if (executor.opErrorSlot()->poisoned())
-                throw bcos::evm::engine::OpStorageError(
-                    fmt::format("OpScheduler: {} state read fault: {}", errTag,
-                        executor.opErrorSlot()->firstErrorMessage()));
+            checkStorage();
             throw;
         }
 
         // Fail if the executor reported a storage read fault.
-        if (executor.opErrorSlot()->poisoned())
-            throw bcos::evm::engine::OpStorageError(
-                fmt::format("OpScheduler: {} state read fault: {}", errTag,
-                    executor.opErrorSlot()->firstErrorMessage()));
+        checkStorage();
         if (hashErr.has_value())
             throw bcos::evm::engine::OpStorageError(
                 fmt::format("OpScheduler: {} block-hash lookup failed: {}", errTag, *hashErr));
@@ -2317,44 +2396,64 @@ private:
         // blockHeader() returns a shared_ptr by value; keep it alive.
         auto blockHeader = block->blockHeader();
         auto const& header = *blockHeader;
+        if (auto error = co_await callStateError(latestView, header, false))
+        {
+            co_return std::tuple{std::move(error), protocol::TransactionReceipt::Ptr{}};
+        }
+        co_return std::tuple{
+            Error::Ptr{}, co_await coCallWithRoot(latestView, header, *transaction, false)};
+    }
+
+    template <class Source>
+    task::Task<Error::Ptr> callStateError(
+        Source& view, protocol::BlockHeader const& header, bool selected)
+    {
         auto const stateRoot = header.stateRoot();
         if (stateRoot == bcos::crypto::HashType{})
         {
-            co_return std::tuple{BCOS_ERROR_UNIQUE_PTR(scheduler::SchedulerError::InvalidStatus,
-                                     fmt::format("eth_call: no MPT state root recorded in block "
-                                                 "{}'s header",
-                                         blockNumber)),
-                protocol::TransactionReceipt::Ptr{nullptr}};
+            co_return BCOS_ERROR_PTR(scheduler::SchedulerError::InvalidStatus,
+                fmt::format(
+                    "eth_call: no MPT state root recorded in block {}'s header", header.number()));
         }
         // Empty root needs no nodes; any other missing root is an error.
         if (stateRoot != bcos::ledger::mpt::emptyRootHash() &&
-            !co_await storage2::existsOne(latestView, storage2::mptNodeStateKey(stateRoot)))
+            !co_await storage2::existsOne(view, storage2::mptNodeStateKey(stateRoot)))
         {
-            co_return std::tuple{
-                BCOS_ERROR_UNIQUE_PTR(scheduler::SchedulerError::InvalidStatus,
-                    fmt::format("eth_call: block {}'s state root has no persisted MPT nodes "
-                                "(trie-node persistence was not yet active at that height)",
-                        blockNumber)),
-                protocol::TransactionReceipt::Ptr{nullptr}};
+            auto const code = selected ? scheduler::SchedulerError::MPTStateUnavailable :
+                                         scheduler::SchedulerError::InvalidStatus;
+            co_return BCOS_ERROR_PTR(
+                code, fmt::format("eth_call: block {}'s state root has no persisted MPT nodes "
+                                  "(trie-node persistence was not yet active at that height)",
+                          header.number()));
         }
+        co_return nullptr;
+    }
 
+    template <class Source>
+    task::Task<protocol::TransactionReceipt::Ptr> coCallWithRoot(Source& view,
+        protocol::BlockHeader const& header, protocol::Transaction& transaction, bool selected)
+    {
         // The block the call is evaluated AGAINST decides the fork.
         const auto spec = opForkSpecAt(m_forkSchedule, opForkTimestampSec(header.timestamp()));
 
         auto ledgerConfig = std::make_shared<bcos::ledger::LedgerConfig>();
-        ledgerConfig->setBlockNumber(blockNumber);
+        ledgerConfig->setBlockNumber(header.number());
         ledgerConfig->setTimestamp(header.timestamp());
         ledgerConfig->setEVMCRevision(spec.rev);
 
         // Fresh mutable layer over the historical MPT; call writes are not persisted.
-        using HistoricalBackend = bcos::scheduler_v1::HistoricalStateBackend<ViewType>;
-        HistoricalBackend historicalBackend(latestView, stateRoot,
+        using HistoricalBackend = bcos::scheduler_v1::HistoricalStateBackend<Source>;
+        HistoricalBackend historicalBackend(view, header.stateRoot(),
             bcos::ledger::account::nodeAddressTableMode(), /*ethLaneNaming=*/true);
         storage2::View<typename MultiLayerStorage::MutableStorage, void, HistoricalBackend>
             historicalView(std::addressof(historicalBackend));
         historicalView.newMutable();
-        co_return std::tuple{Error::Ptr{nullptr}, co_await coCallOnView(historicalView, header,
-                                                      *transaction, *ledgerConfig, "historical")};
+        if (selected)
+        {
+            co_await bcos::scheduler_v1::setCallNonceFromState(historicalView, transaction, true);
+        }
+        co_return co_await coCallOnView(
+            historicalView, header, transaction, *ledgerConfig, "historical", selected);
     }
 
     bcos::protocol::TransactionReceiptFactory::Ptr m_receiptFactory;

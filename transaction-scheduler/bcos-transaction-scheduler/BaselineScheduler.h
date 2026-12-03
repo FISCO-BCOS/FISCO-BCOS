@@ -299,6 +299,8 @@ public:
     void callAtBlock(protocol::Transaction::Ptr transaction, protocol::BlockNumber blockNumber,
         std::function<void(Error::Ptr, protocol::TransactionReceipt::Ptr)> callback) override;
 
+    task::Task<SelectedCall> prepareCallAtState(
+        protocol::BlockHeader::Ptr header, std::shared_ptr<CallStateStorage>) override;
 
     void reset([[maybe_unused]] std::function<void(Error::Ptr)> callback) override;
 

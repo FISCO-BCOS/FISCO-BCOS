@@ -23,6 +23,7 @@
 #include "MPTNodeStorage.h"
 #include <bcos-framework/ledger/EVMAccount.h>
 #include <bcos-framework/ledger/LedgerTypeDef.h>
+#include <bcos-framework/protocol/Transaction.h>
 #include <bcos-framework/storage/Entry.h>
 #include <bcos-framework/storage2/Storage.h>
 #include <bcos-framework/transaction-executor/StateKey.h>
@@ -30,6 +31,7 @@
 #include <bcos-ledger/mpt/MPTAccount.h>
 #include <bcos-task/Task.h>
 #include <bcos-utilities/Common.h>
+#include <bcos-utilities/DataConvertUtility.h>
 #include <bcos-utilities/FixedBytes.h>
 #include <concepts>
 #include <map>
@@ -43,6 +45,24 @@
 
 namespace bcos::scheduler_v1
 {
+
+/// The legacy RPC path gets its nonce from the pending plane. A selected-state dry run
+/// must instead use the sender's nonce in the execution view.
+task::Task<void> setCallNonceFromState(
+    auto& view, protocol::Transaction& transaction, bool ethLaneNaming)
+{
+    auto const senderBytes = transaction.sender();
+    auto const sender = senderBytes.empty() ? Address{} : Address(senderBytes, Address::FromBinary);
+    auto const table = ethLaneNaming ? ledger::account::ethLaneAccountTableName(sender) :
+                                       ledger::account::accountTableName(
+                                           sender.hex(), ledger::account::nodeAddressTableMode());
+    auto nonce = co_await storage2::readOne(
+        view, executor_v1::StateKey{table, ledger::ACCOUNT_TABLE_FIELDS::NONCE});
+    if (nonce)
+    {
+        transaction.setNonce(toQuantity(u256(nonce->get())));
+    }
+}
 
 /// The backend of a historical eth_call view (spec §5.13): BaselineScheduler::callAtBlock
 /// stacks `storage2::View<MutableStorage, void, HistoricalStateBackend>` — a fresh writable
@@ -146,7 +166,7 @@ public:
             }
         }
         // Everything else: pass through to the latest view (see class comment).
-        co_return co_await m_latestView->readOneRaw(keyView);
+        co_return co_await readSource(keyView);
     }
 
     task::Task<std::vector<storage2::StorageValueType<Value>>> readSomeRaw(
@@ -238,6 +258,25 @@ public:
 
 private:
     std::set<Address> m_clearedAccounts;
+
+    task::Task<storage2::StorageValueType<Value>> readSource(executor_v1::StateKeyView const& key)
+    {
+        if constexpr (requires { m_latestView->readOneRaw(key); })
+        {
+            co_return co_await m_latestView->readOneRaw(key);
+        }
+        else
+        {
+            // The erased view has already applied branch tombstones to the point read.
+            auto value = co_await storage2::readOne(*m_latestView, key);
+            if (value)
+            {
+                co_return std::move(*value);
+            }
+            co_return storage2::NOT_EXISTS_TYPE{};
+        }
+    }
+
     static executor_v1::StateKeyView asStateKeyView(auto const& key)
     {
         using KeyType = std::decay_t<decltype(key)>;
@@ -346,7 +385,7 @@ private:
             // abi and friends: BCOS metadata outside the committed 4-tuple, deliberately
             // not historicised (PR #5324). Unclassified fields cannot be IN the trie at all
             // (MPTBuilder throws on them at build time), so latest is the only answer.
-            co_return co_await m_latestView->readOneRaw(keyView);
+            co_return co_await readSource(keyView);
         }
         // Unreachable: classifyRowKey covers every enumerator.
         co_return storage2::NOT_EXISTS_TYPE{};

@@ -826,5 +826,18 @@ BOOST_AUTO_TEST_CASE(callRejectsMalformedFromAddress)
     BOOST_CHECK(!ok.isMember("error"));
 }
 
+BOOST_AUTO_TEST_CASE(selectedCallRefusesSchedulersWithoutPinnedState)
+{
+    for (auto const method : {"eth_call", "eth_estimateGas"})
+    {
+        auto const selected = call(req(method,
+            R"([{"to":"0x1234567890abcdef1234567890abcdef12345678"},{"blockNumber":"0x1"}])"));
+        BOOST_CHECK_EQUAL(selected["error"]["code"].asInt(), -32004);
+    }
+    auto const legacy =
+        call(req("eth_call", R"([{"to":"0x1234567890abcdef1234567890abcdef12345678"}])"));
+    BOOST_CHECK(legacy.isMember("result"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 }  // namespace bcos::test
