@@ -37,6 +37,20 @@ using namespace tars;
 using namespace bcos::gateway;
 using namespace bcos::protocol;
 
+namespace
+{
+void sendAMOPErrorResponse(
+    WsSession& session, std::string const& seq, int errorCode, std::string_view message)
+{
+    WsMessage response;
+    response.setPacketType(AMOPClientMessageType::AMOP_RESPONSE);
+    response.setStatus(static_cast<int16_t>(errorCode));
+    response.setPayload(bcos::bytes(message.begin(), message.end()));
+    response.setSeq(seq);
+    session.asyncSendMessage(response);
+}
+}  // namespace
+
 void AMOPClient::initMsgHandler()
 {
     m_wsService->registerMsgHandler(AMOPClientMessageType::AMOP_SUBTOPIC,
@@ -164,16 +178,11 @@ void AMOPClient::onRecvAMOPRequest(
                 {
                     errorMsg = "Access to gateway timed out, please check gateway alive";
                 }
-                responseMsg.setStatus(errorCode);
-                // constructor the response
-                responseMsg.setPayload(bcos::bytes(errorMsg.begin(), errorMsg.end()));
-                // recover the seq
-                responseMsg.setSeq(orgSeq);
                 AMOP_CLIENT_LOG(ERROR)
                     << LOG_BADGE("onRecvAMOPRequest error")
                     << LOG_DESC("AMOP async send message callback") << LOG_KV("seq", seq)
                     << LOG_KV("code", error->errorCode()) << LOG_KV("msg", error->errorMessage());
-                session->asyncSendMessage(responseMsg);
+                sendAMOPErrorResponse(*session, orgSeq, errorCode, errorMsg);
                 co_return;
             }
             // Note: the decode function will recover m_seq of wsMessage, so it should be
@@ -201,7 +210,7 @@ bool AMOPClient::trySendAMOPRequestToLocalNode(
 {
     // the local node has no client subscribe to the topic
     auto selectedSession = randomChooseSession(_topic);
-    if (!selectedSession)
+    if (!selectedSession || !selectedSession->isConnected())
     {
         return false;
     }
@@ -212,11 +221,23 @@ bool AMOPClient::trySendAMOPRequestToLocalNode(
                    boostssl::ws::WsMessage msg) -> bcos::task::Task<void> {
         try
         {
+            auto seq = msg.seq();
             auto [error, responseData] = co_await keepAlive->sendMessageToClient(
                 topic, std::move(selectedSession), std::move(msg));
+            if (error)
+            {
+                sendAMOPErrorResponse(*session, seq, error->errorCode(), error->errorMessage());
+                co_return;
+            }
             bcos::boostssl::ws::WsMessage responseMsg;
             auto size = responseMsg.decode(ref(*responseData));
-            auto seq = responseMsg.seq();
+            if (size < 0)
+            {
+                sendAMOPErrorResponse(
+                    *session, seq, CommonError::MessageDecodeFailed, "Invalid AMOP response");
+                co_return;
+            }
+            responseMsg.setSeq(seq);
             session->asyncSendMessage(responseMsg);
             AMOP_CLIENT_LOG(DEBUG)
                 << LOG_BADGE("trySendAMOPRequestToLocalNode")
