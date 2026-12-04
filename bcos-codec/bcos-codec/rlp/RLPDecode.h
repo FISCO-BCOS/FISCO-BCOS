@@ -44,7 +44,10 @@
 namespace bcos::codec::rlp
 {
 
-inline RlpResult<Header> tryDecodeHeader(bytesRef& from)
+template <class T>
+concept DecodeCursor = std::same_as<T, bytesRef> || std::same_as<T, bytesConstRef>;
+
+inline RlpResult<Header> tryDecodeHeaderFrom(DecodeCursor auto& from)
 {
     if (from.size() == 0)
     {
@@ -154,6 +157,12 @@ inline RlpResult<Header> tryDecodeHeader(bytesRef& from)
     return header;
 }
 
+// Keep the mutable-cursor entry point usable as an ordinary function pointer.
+inline RlpResult<Header> tryDecodeHeader(bytesRef& from)
+{
+    return tryDecodeHeaderFrom(from);
+}
+
 inline Header decodeHeader(bytesRef& from)
 {
     auto result = tryDecodeHeader(from);
@@ -168,9 +177,11 @@ inline Header decodeHeader(bytesRef& from)
 // expected; fixed-size payloads must match their declared size exactly) reported as an
 // RlpResult value. Hot ingress paths (devp2p take* helpers, MessageCodec) call this
 // directly so malformed wire input never unwinds.
-inline RlpResult<void> tryDecode(bytesRef& from, bcos::concepts::ByteBuffer auto& to)
+template <bcos::concepts::ByteBuffer Buffer, DecodeCursor Cursor = bytesRef>
+    requires(!std::same_as<Buffer, bytesRef> || std::same_as<Cursor, bytesRef>)
+inline RlpResult<void> tryDecode(Cursor& from, Buffer& to)
 {
-    auto const header = tryDecodeHeader(from);
+    auto const header = tryDecodeHeaderFrom(from);
     if (!header)
     {
         return std::unexpected(header.error());
@@ -183,14 +194,14 @@ inline RlpResult<void> tryDecode(bytesRef& from, bcos::concepts::ByteBuffer auto
     {
         to = from.getCroppedData(0, header->payloadLength).toBytes();
     }
-    else if constexpr (std::same_as<std::decay_t<decltype(to)>, bcos::bytesRef>)
+    else if constexpr (DecodeCursor<Buffer>)
     {
         to = from.getCroppedData(0, header->payloadLength);
     }
     else if constexpr (bcos::concepts::StringLike<std::decay_t<decltype(to)>>)
     {
         to = from.getCroppedData(0, header->payloadLength)
-                 .toStringLike<std::decay_t<decltype(to)>>();
+                 .template toStringLike<std::decay_t<decltype(to)>>();
     }
     else if constexpr (std::same_as<std::decay_t<decltype(to)>, bcos::FixedBytes<32>> ||
                        std::same_as<std::decay_t<decltype(to)>, bcos::FixedBytes<20>> ||
@@ -243,9 +254,10 @@ inline void decode(bytesRef& from, bcos::concepts::ByteBuffer auto& to)
 // payload fits the target width, no non-canonical leading zero byte) reported as an
 // RlpResult value. This is the single source of truth for those rules — the devp2p wire
 // decoders (RlpTake.h take<T>, MessageCodec) call it instead of re-implementing them.
-inline RlpResult<void> tryDecode(bytesRef& from, UnsignedIntegral auto& to)
+template <UnsignedIntegral T, DecodeCursor Cursor = bytesRef>
+inline RlpResult<void> tryDecode(Cursor& from, T& to)
 {
-    auto const header = tryDecodeHeader(from);
+    auto const header = tryDecodeHeaderFrom(from);
     if (!header)
     {
         return std::unexpected(header.error());
@@ -267,8 +279,7 @@ inline RlpResult<void> tryDecode(bytesRef& from, UnsignedIntegral auto& to)
     {
         return rlpFail(DecodingError::NonCanonicalSize, "Non-canonical integer: leading zero byte");
     }
-    to = fromBigEndian<std::decay_t<decltype(to)>, bcos::bytesRef>(
-        from.getCroppedData(0, header->payloadLength));
+    to = fromBigEndian<T>(from.getCroppedData(0, header->payloadLength));
     from = from.getCroppedData(header->payloadLength);
     return {};
 }

@@ -35,6 +35,19 @@ namespace
 using ConfigStorage = storage2::memory_storage::MemoryStorage<executor_v1::StateKey,
     executor_v1::StateValue, storage2::memory_storage::ORDERED>;
 
+struct CountingConfigStorage : ConfigStorage
+{
+    size_t batches = 0;
+    size_t rows = 0;
+
+    auto readSome(auto keys)
+    {
+        ++batches;
+        rows += keys.size();
+        return ConfigStorage::readSome(std::move(keys));
+    }
+};
+
 task::Task<void> writeFlagAt(
     ConfigStorage& storage, std::string_view flagName, protocol::BlockNumber enableNumber)
 {
@@ -60,14 +73,20 @@ BOOST_AUTO_TEST_CASE(ActivationBlockReturnsMinusOneWhenUnset)
 
 BOOST_AUTO_TEST_CASE(MemberReadFromStorageRecordsEnableNumber)
 {
-    ConfigStorage storage;
+    CountingConfigStorage storage;
     task::syncWait(writeFlagAt(storage, "feature_mpt_state_root", 100));
+    task::syncWait(writeFlagAt(storage, "feature_balance", 101));
 
     Features features;
-    task::syncWait(features.readFromStorage(storage, /*blockNumber*/ 200));
+    features.set(Features::Flag::bugfix_revert);
+    task::syncWait(features.readFromStorage(storage, /*blockNumber*/ 100));
 
+    BOOST_CHECK_EQUAL(storage.batches, 1U);
+    BOOST_CHECK_EQUAL(storage.rows, magic_enum::enum_count<Features::Flag>());
     BOOST_CHECK(features.get(Features::Flag::feature_mpt_state_root));
     BOOST_CHECK_EQUAL(features.activationBlockOf(Features::Flag::feature_mpt_state_root), 100);
+    BOOST_CHECK(!features.get(Features::Flag::feature_balance));
+    BOOST_CHECK(features.get(Features::Flag::bugfix_revert));
 }
 
 BOOST_AUTO_TEST_CASE(FreeFunctionReadFromStorageRecordsEnableNumber)

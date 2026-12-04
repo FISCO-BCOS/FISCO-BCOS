@@ -8,27 +8,40 @@
 #include "bcos-task/Task.h"
 #include <boost/lexical_cast.hpp>
 #include <ranges>
+#include <vector>
 
 namespace bcos::ledger
 {
-inline task::Task<void> Features::readFromStorage(
-    storage2::ReadableStorage<executor_v1::StateKeyView> auto& storage, long blockNumber)
+inline task::Task<void> readFromStorage(Features& features, auto& storage, long blockNumber)
+    requires requires { storage2::readSome(storage, std::vector<executor_v1::StateKeyView>{}); }
 {
-    for (auto key : bcos::ledger::Features::featureKeys())
+    auto const& flags = magic_enum::enum_values<Features::Flag>();
+    std::vector<executor_v1::StateKeyView> keys;
+    keys.reserve(flags.size());
+    for (auto flag : flags)
     {
-        auto entry =
-            co_await storage2::readOne(storage, executor_v1::StateKeyView(ledger::SYS_CONFIG, key));
+        keys.emplace_back(SYS_CONFIG, magic_enum::enum_name(flag));
+    }
+    auto entries = co_await storage2::readSome(storage, std::move(keys));
+    for (auto&& [flag, entry] : std::ranges::views::zip(flags, entries))
+    {
         if (entry)
         {
             auto [value, enableNumber] =
                 storage::serialize::decode<ledger::SystemConfigEntry>(entry->get());
             if (blockNumber >= enableNumber)
             {
-                set(key);
-                setActivationBlock(string2Flag(key), enableNumber);
+                features.set(flag);
+                features.setActivationBlock(flag, enableNumber);
             }
         }
     }
+}
+
+inline task::Task<void> Features::readFromStorage(
+    storage2::ReadableStorage<executor_v1::StateKeyView> auto& storage, long blockNumber)
+{
+    return ledger::readFromStorage(*this, storage, blockNumber);
 }
 
 inline task::Task<void> Features::writeToStorage(
@@ -45,32 +58,6 @@ inline task::Task<void> Features::writeToStorage(
                 SystemConfigEntry{boost::lexical_cast<std::string>((int)value), blockNumber}));
             co_await storage2::writeOne(
                 storage, executor_v1::StateKey(ledger::SYS_CONFIG, name), std::move(entry));
-        }
-    }
-}
-
-inline task::Task<void> readFromStorage(Features& features,
-    storage2::ReadableStorage<executor_v1::StateKey> auto& storage, long blockNumber)
-{
-    decltype(auto) keys = bcos::ledger::Features::featureKeys();
-    // Materialize the key views: storage implementations require a sized range whose
-    // size is convertible to size_t; a vector avoids propagating a lazy view's
-    // difference type into readSome's reserve.
-    auto keyViews = keys | std::ranges::views::transform([](std::string_view key) {
-        return executor_v1::StateKeyView(ledger::SYS_CONFIG, key);
-    }) | std::ranges::to<std::vector>();
-    auto entries = co_await storage2::readSome(std::forward<decltype(storage)>(storage), keyViews);
-    for (auto&& [key, entry] : std::ranges::views::zip(keys, entries))
-    {
-        if (entry)
-        {
-            auto [value, enableNumber] =
-                storage::serialize::decode<ledger::SystemConfigEntry>(entry->get());
-            if (blockNumber >= enableNumber)
-            {
-                features.set(key);
-                features.setActivationBlock(Features::string2Flag(key), enableNumber);
-            }
         }
     }
 }

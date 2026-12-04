@@ -129,8 +129,8 @@ bcos::bytes bcostars::protocol::reassembleWeb3RawTransaction(
     };
     // Shared tryDecodeHeader-or-throw step: every header read below gates a malformed-input
     // failure through throwDecode with its own stage label.
-    auto readHeader = [&throwDecode](bcos::bytesRef& view, std::string_view stage) {
-        auto headerResult = bcos::codec::rlp::tryDecodeHeader(view);
+    auto readHeader = [&throwDecode](bcos::bytesConstRef& view, std::string_view stage) {
+        auto headerResult = bcos::codec::rlp::tryDecodeHeaderFrom(view);
         if (!headerResult) [[unlikely]]
         {
             throwDecode(stage);
@@ -150,13 +150,10 @@ bcos::bytes bcostars::protocol::reassembleWeb3RawTransaction(
         throwDecode("empty payload");
     }
 
-    // decodeHeader crops the header off the cursor as it parses, so work over a mutable copy of
-    // the preimage bytes -- the underlying bytes are only read, never written.
-    bcos::bytes buffer(payload.begin(), payload.end());
-    bcos::bytesRef cursor(buffer.data(), buffer.size());
+    auto cursor = payload;
 
     bcos::bytes full;
-    auto const firstByte = buffer[0];
+    auto const firstByte = payload[0];
     if (firstByte > 0 && firstByte < bcos::codec::rlp::BYTES_HEAD_BASE)
     {
         // Typed transaction (EIP-2718: EIP-2930 / EIP-1559 / EIP-4844).
@@ -198,7 +195,7 @@ bcos::bytes bcostars::protocol::reassembleWeb3RawTransaction(
                 throwDecode("typed unknown type");
             }
             std::size_t itemCount = 0;
-            bcos::bytesRef counter(cursor.data(), header.payloadLength);
+            auto counter = cursor;
             while (!counter.empty())
             {
                 auto const itemHeader = readHeader(counter, "typed item count");
@@ -215,8 +212,8 @@ bcos::bytes bcostars::protocol::reassembleWeb3RawTransaction(
                 // against the tars signature before adopting it verbatim — same rule as
                 // the legacy wire form below — so a tampered envelope cannot produce a
                 // txHash inconsistent with the stored signature.
-                bcos::bytesRef tail(cursor.data(), header.payloadLength);
-                bcos::bytesRef last3[3]{};
+                auto tail = cursor;
+                bcos::bytesConstRef last3[3]{};
                 bcos::bytesConstRef whole3[3]{};  // item INCLUDING its header byte(s)
                 size_t n = 0;
                 while (!tail.empty())
@@ -241,18 +238,15 @@ bcos::bytes bcostars::protocol::reassembleWeb3RawTransaction(
                 {
                     throwDecode("typed yParity");
                 }
-                // Views, not copies (finding N4): the payload refs compare directly.
-                bcos::bytesConstRef const wireR(
-                    last3[(n - 2) % 3].data(), last3[(n - 2) % 3].size());
-                bcos::bytesConstRef const wireS(
-                    last3[(n - 1) % 3].data(), last3[(n - 1) % 3].size());
+                auto const wireR = last3[(n - 2) % 3];
+                auto const wireS = last3[(n - 1) % 3];
                 if (*wireYParity != yParity ||
                     !std::equal(wireR.begin(), wireR.end(), r.begin(), r.end()) ||
                     !std::equal(wireS.begin(), wireS.end(), s.begin(), s.end())) [[unlikely]]
                 {
                     throwDecode("typed signature mismatch");
                 }
-                return buffer;
+                return payload.toBytes();
             }
             if (itemCount != expected->second) [[unlikely]]
             {
@@ -293,7 +287,7 @@ bcos::bytes bcostars::protocol::reassembleWeb3RawTransaction(
             throwDecode("trailing garbage");
         }
         auto const* fieldsStart = cursor.data();
-        bcos::bytesRef walker(cursor.data(), header.payloadLength);
+        auto walker = cursor;
         for (int i = 0; i < 6; ++i)
         {
             auto const fieldHeader = readHeader(walker, "legacy field");
@@ -316,14 +310,11 @@ bcos::bytes bcostars::protocol::reassembleWeb3RawTransaction(
         {
             // Empty r/s => preimage (chainId, 0, 0); otherwise sealed (v, r, s).
             uint64_t item7 = 0;
-            bcos::bytes item8, item9;
+            bcos::bytesConstRef item8, item9;
             // Canonical v / chainId; non-minimal RLP would fork txHash.
-            try
-            {
-                bcos::rlp::protocol::decodeCanonicalRlpUint(walker, item7);
-                bcos::codec::rlp::decodeItems(walker, item8, item9);
-            }
-            catch (bcos::codec::rlp::RlpDecodeException const&)
+            if (!bcos::codec::rlp::tryDecode(walker, item7) ||
+                !bcos::codec::rlp::tryDecode(walker, item8) ||
+                !bcos::codec::rlp::tryDecode(walker, item9))
             {
                 throwDecode("legacy trailer");
             }
