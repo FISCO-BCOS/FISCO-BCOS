@@ -106,7 +106,7 @@ public:
     void setMaxWriteMsgSize(int32_t _maxWriteMsgSize);
 
     std::size_t writeQueueSize();
-    // Includes the write removed from the queue and still in progress.
+    /// Includes posted and active writes. A dropped session has nothing left to drain.
     bool hasPendingWrites() const;
 
     std::size_t callbackQueueSize();
@@ -146,6 +146,9 @@ public:
         bcos::bytes buffer;
     };
 
+private:
+    void handleMessage(WsMessage _message, CallBack::Ptr _callback);
+
 protected:
     IOServicePool::Ptr m_ioServicePool;
 
@@ -184,6 +187,7 @@ protected:
     // send message queue
     mutable bcos::Mutex x_writeQueue;
     std::priority_queue<std::shared_ptr<Message>> m_writeQueue;
+    std::atomic_size_t m_postedWrites{0};
     std::atomic_bool m_writing = {false};
 };
 
