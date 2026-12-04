@@ -39,6 +39,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <list>
 #include <mutex>
 #include <optional>
@@ -1239,6 +1240,50 @@ BOOST_AUTO_TEST_CASE(SessionRecvBufferTest)
         BOOST_CHECK_EQUAL(recvBuffer.asWriteBuffer().size(),
             recvBufferSize - (writeDataSize1 + writeDataSize3 - readDataSize1));
     }
+}
+
+BOOST_AUTO_TEST_CASE(pullReceiveDeliversMessageAndDropWakesConsumer)
+{
+    FakeMessagesBuilder messageBuilder(1);
+    auto fakeSocket = std::make_shared<FakeSocket>();
+    auto fakeAsio = std::make_shared<FakeASIO>();
+    auto fakeHost = std::make_shared<FakeHost>(std::make_shared<Keccak256>(), fakeAsio, nullptr);
+    auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 1024, true);
+    session->startWithPolicy<FakeASIO::ReadPolicy>();
+    while (auto packet = messageBuilder.nextPacket())
+    {
+        fakeAsio->asyncAppendRecvPacket(packet);
+    }
+
+    auto message = task::syncWait(session->recvMessage());
+    BOOST_CHECK_EQUAL(
+        message.lengthDirect(), Message::MESSAGE_HEADER_LENGTH + message.payload().size());
+    BOOST_CHECK(std::all_of(message.payload().begin(), message.payload().end(),
+        [](auto byte) { return byte == 0xff; }));
+
+    std::promise<int> closeError;
+    bcos::task::wait([](Session::Ptr _session, std::promise<int>& _error) -> task::Task<void> {
+        try
+        {
+            (void)co_await _session->recvMessage();
+            _error.set_value(0);
+        }
+        catch (NetworkException const& e)
+        {
+            _error.set_value(e.errorCode());
+        }
+    }(session, closeError));
+    session->drop(TCPError);
+    BOOST_CHECK_EQUAL(closeError.get_future().get(), P2PExceptionType::Disconnect);
+
+    fakeAsio->stopReads();
+    for (int i = 0; i < 200 && fakeAsio->readsInFlight() != 0; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    BOOST_REQUIRE_EQUAL(fakeAsio->readsInFlight(), 0);
+    session->setSocket(nullptr);
+    fakeSocket->close();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

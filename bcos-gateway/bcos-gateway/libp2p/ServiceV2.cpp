@@ -358,16 +358,15 @@ bool ServiceV2::eraseSeq(std::string const& _p2pNodeID)
     return true;
 }
 
-void ServiceV2::onMessage(NetworkException _error, SessionFace::Ptr _session, Message _message,
-    std::weak_ptr<P2PSession> _p2pSessionWeakPtr)
+bcos::task::Task<void> ServiceV2::onMessage(NetworkException _error, SessionFace::Ptr _session,
+    Message _message, std::weak_ptr<P2PSession> _p2pSessionWeakPtr)
 {
     if (_error.errorCode() != 0)
     {
         SERVICE2_LOG(WARNING) << LOG_BADGE("onMessage") << LOG_KV("code", _error.errorCode())
                               << LOG_KV("msg", _error.what());
-        // calls onMessage of Service to trigger disconnectHandler
-        Service::onMessage(_error, _session, std::move(_message), _p2pSessionWeakPtr);
-        return;
+        co_await Service::onMessage(_error, _session, std::move(_message), _p2pSessionWeakPtr);
+        co_return;
     }
     // v0 message or the dstP2PNodeID is the nodeSelf or empty
     auto dstNodeP2pID = getRawP2pID(_message.dstP2PNodeID());
@@ -384,11 +383,10 @@ void ServiceV2::onMessage(NetworkException _error, SessionFace::Ptr _session, Me
                                 << LOG_KV("ttl", _message.ttl())
                                 << LOG_KV("payLoadSize", _message.payload().size());
         }
-        // convert short-p2p-id to long-p2p-id when handle the message
         _message.setDstP2PNodeID(dstNodeP2pID);
         _message.setSrcP2PNodeID(getRawP2pID(_message.srcP2PNodeID()));
-        Service::onMessage(_error, _session, std::move(_message), _p2pSessionWeakPtr);
-        return;
+        co_await Service::onMessage(_error, _session, std::move(_message), _p2pSessionWeakPtr);
+        co_return;
     }
     // forward the message again
     auto ttl = (int16_t)_message.ttl();
@@ -402,7 +400,7 @@ void ServiceV2::onMessage(NetworkException _error, SessionFace::Ptr _session, Me
                               << LOG_KV("rsp", _message.isRespPacket())
                               << LOG_KV("payLoadSize", _message.payload().size())
                               << LOG_KV("ttl", ttl);
-        return;
+        co_return;
     }
     ttl -= 1;
     // recover to long p2p-node id for dispatcher through router

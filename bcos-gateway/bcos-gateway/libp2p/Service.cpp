@@ -63,45 +63,170 @@ Service::~Service()
 
 void Service::start()
 {
-    if (!m_run)
+    m_dispatchStopped.store(false);
+    if (m_run.exchange(true))
     {
-        m_run = true;
-
-        auto self = std::weak_ptr<Service>(shared_from_this());
-        m_host->setConnectionHandler([self](NetworkException e, P2PInfo const& p2pInfo,
-                                         std::shared_ptr<SessionFace> session) {
-            auto service = self.lock();
-            if (service)
-            {
-                service->onConnect(std::move(e), p2pInfo, std::move(session));
-            }
-        });
-        m_host->start();
-
-        heartBeat();
+        return;
     }
+    task::wait([](Service::Ptr _self) -> task::Task<void> { co_await _self->acceptPump(); }(
+                                          shared_from_this()));
+    m_host->start();
+    heartBeat();
 }
 
 void Service::stop()
 {
-    if (m_run)
+    m_dispatchStopped.store(true);
+    bool wasRunning = m_run.exchange(false);
+    closeInboundChannels();
+    if (!wasRunning)
     {
-        m_run = false;
-        if (m_timer)
-        {
-            m_timer->cancel();
-        }
+        return;
+    }
+    if (m_timer)
+    {
+        m_timer->cancel();
+    }
+    if (m_host)
+    {
         m_host->stop();
+    }
 
-        /// disconnect sessions
+    std::vector<P2PSession::Ptr> sessions;
+    {
         std::unique_lock lock(x_sessions);
-        for (auto& session : m_sessions)
+        sessions.reserve(m_sessions.size());
+        for (auto& [nodeID, session] : m_sessions)
         {
-            session.second->stop(ClientQuit);
+            session->stop(ClientQuit);
+            sessions.emplace_back(std::move(session));
+        }
+        m_sessions.clear();
+    }
+    for (auto const& session : sessions)
+    {
+        if (auto networkSession = session->session())
+        {
+            networkSession->cancelReceive(
+                NetworkException(P2PExceptionType::Disconnect, "ServiceStopped"));
+        }
+    }
+}
+
+bcos::task::Task<void> Service::acceptPump()
+{
+    while (m_run)
+    {
+        Host::AcceptedConnection accepted;
+        try
+        {
+            accepted = co_await m_host->acceptSession();
+        }
+        catch (NetworkException const& e)
+        {
+            if (m_run)
+            {
+                SERVICE_LOG(WARNING)
+                    << LOG_DESC("accept pump failed") << LOG_KV("code", e.errorCode())
+                    << LOG_KV("message", e.what());
+            }
+            co_return;
+        }
+        catch (std::exception const& e)
+        {
+            SERVICE_LOG(WARNING) << LOG_DESC("accept pump exception")
+                                 << LOG_KV("what", boost::diagnostic_information(e));
+            co_return;
         }
 
-        /// clear sessions
-        m_sessions.clear();
+        if (m_dispatchStopped)
+        {
+            if (accepted.session)
+            {
+                accepted.session->disconnect(ClientQuit);
+            }
+            co_return;
+        }
+        try
+        {
+            onConnect(NetworkException{}, accepted.p2pInfo, std::move(accepted.session));
+        }
+        catch (std::exception const& e)
+        {
+            SERVICE_LOG(WARNING) << LOG_DESC("accept connection handler exception")
+                                 << LOG_KV("what", boost::diagnostic_information(e));
+        }
+    }
+}
+
+bcos::task::Task<void> Service::receiveLoop(P2PSession::Ptr _p2pSession)
+{
+    NetworkException exitError(P2PExceptionType::Disconnect, "ServiceStopped");
+    try
+    {
+        auto session = _p2pSession->session();
+        while (m_run)
+        {
+            auto message = co_await session->recvMessage();
+            if (m_dispatchStopped)
+            {
+                break;
+            }
+            co_await onMessage(NetworkException{}, session, std::move(message), _p2pSession);
+        }
+    }
+    catch (NetworkException const& e)
+    {
+        exitError = e;
+    }
+    catch (std::exception const& e)
+    {
+        SERVICE_LOG(WARNING) << LOG_DESC("receive pump exception")
+                             << LOG_KV("p2pid", _p2pSession->printP2pID())
+                             << LOG_KV("what", boost::diagnostic_information(e));
+        exitError = NetworkException(P2PExceptionType::Disconnect, e.what());
+    }
+    teardownSession(std::move(exitError), std::move(_p2pSession));
+}
+
+void Service::teardownSession(NetworkException _error, P2PSession::Ptr _p2pSession)
+{
+    auto notify = [weakService = weak_from_this(), _error = std::move(_error),
+                      _p2pSession = std::move(_p2pSession)]() mutable {
+        if (auto service = weakService.lock())
+        {
+            _p2pSession->stop(UserReason);
+            service->onDisconnect(std::move(_error), std::move(_p2pSession));
+        }
+    };
+    auto host = m_host;
+    if (host && host->haveNetwork())
+    {
+        host->postTeardown(std::move(notify));
+    }
+    else
+    {
+        notify();
+    }
+}
+
+void Service::closeInboundChannels()
+{
+    std::vector<std::shared_ptr<InboundChannel>> channels;
+    {
+        std::lock_guard lock(x_channels);
+        for (auto& channel : m_channels)
+        {
+            if (channel)
+            {
+                channels.emplace_back(std::move(channel));
+            }
+        }
+    }
+    for (auto const& channel : channels)
+    {
+        channel->close(std::make_exception_ptr(
+            NetworkException(P2PExceptionType::Disconnect, "ServiceStopped")));
     }
 }
 
@@ -265,13 +390,6 @@ void Service::onConnect(
     p2pSession->setService(weak_from_this());
     p2pSession->setProtocolInfo(m_localProtocol);
 
-    auto p2pSessionWeakPtr = std::weak_ptr<P2PSession>(p2pSession);
-    p2pSession->session()->setMessageHandler([self = shared_from_this(), p2pSessionWeakPtr](
-                                                 auto&& exception, auto&& session, auto&& message) {
-        self->onMessage(std::forward<decltype(exception)>(exception),
-            std::forward<decltype(session)>(session), std::forward<decltype(message)>(message),
-            p2pSessionWeakPtr);
-    });
     p2pSession->session()->setBeforeMessageHandler(
         [this](SessionFace& session, const Message& message, uint32_t wireLength) {
             return onBeforeMessage(session, message, wireLength);
@@ -288,6 +406,9 @@ void Service::onConnect(
                            << LOG_KV("endpoint", peer);
         updateStaticNodes(session->socket(), p2pID);
         session->disconnect(DuplicatePeer);
+        lock.unlock();
+        teardownSession(NetworkException(P2PExceptionType::DuplicateSession, "DuplicateSession"),
+            std::move(p2pSession));
         return;
     }
     p2pSession->start();
@@ -311,6 +432,9 @@ void Service::onConnect(
                       << LOG_KV("endpoint", session->nodeIPEndpoint())
                       << LOG_KV("direction", inbound ? "in" : "out")
                       << LOG_KV("shortP2pid", printShortP2pID(p2pInfo.p2pID));
+    task::wait([](Service::Ptr _self, P2PSession::Ptr _session) -> task::Task<void> {
+        co_await _self->receiveLoop(std::move(_session));
+    }(shared_from_this(), std::move(p2pSession)));
 }
 
 void Service::onDisconnect(NetworkException e, P2PSession::Ptr p2pSession)
@@ -413,20 +537,24 @@ std::optional<bcos::Error> Service::onBeforeMessage(
     return std::nullopt;
 }
 
-void Service::onMessage(NetworkException e, SessionFace::Ptr session, Message message,
-    std::weak_ptr<P2PSession> p2pSessionWeakPtr)
+bcos::task::Task<void> Service::onMessage(NetworkException e, SessionFace::Ptr session,
+    Message message, std::weak_ptr<P2PSession> p2pSessionWeakPtr)
 {
+    if (m_dispatchStopped)
+    {
+        co_return;
+    }
     auto p2pSession = p2pSessionWeakPtr.lock();
     if (!p2pSession)
     {
-        return;
+        co_return;
     }
 
     try
     {
         P2pID p2pID = id();
         NodeIPEndpoint nodeIPEndpoint(boost::asio::ip::address(), 0);
-        if (session && p2pSession)
+        if (session)
         {
             p2pID = p2pSession->p2pID();
             nodeIPEndpoint = session->nodeIPEndpoint();
@@ -438,26 +566,20 @@ void Service::onMessage(NetworkException e, SessionFace::Ptr session, Message me
                                << LOG_KV("p2pid", printShortP2pID(p2pID))
                                << LOG_KV("endpoint", nodeIPEndpoint)
                                << LOG_KV("code", e.errorCode()) << LOG_KV("message", e.what());
-
-            if (p2pSession)
-            {
-                p2pSession->stop(UserReason);
-                onDisconnect(e, p2pSession);
-            }
-            return;
+            teardownSession(e, std::move(p2pSession));
+            co_return;
         }
 
         if (auto result =
                 (m_onMessageHandler ? m_onMessageHandler(session, message) : std::nullopt))
         {
             auto& error = result.value();
-            // TODO:  For p2p basic message type, direct discard request ???
             SERVICE_LOG(TRACE) << LOG_DESC("onMessage receive message")
                                << LOG_DESC(error.errorMessage())
                                << LOG_KV("endpoint", nodeIPEndpoint) << LOG_KV("seq", message.seq())
                                << LOG_KV("version", message.version())
                                << LOG_KV("packetType", message.packetType());
-            return;
+            co_return;
         }
 
         if (c_fileLogLevel <= TRACE) [[unlikely]]
@@ -472,22 +594,35 @@ void Service::onMessage(NetworkException e, SessionFace::Ptr session, Message me
         auto packetType = message.packetType();
         auto ext = message.ext();
         auto version = message.version();
+        if (auto channel = inboundChannel(packetType))
+        {
+            InboundMessage inbound{p2pSession, std::move(message)};
+            auto bytes = inboundMessageBytes(inbound);
+            while (!channel->push(inbound))
+            {
+                if (!co_await channel->waitWritable(bytes))
+                {
+                    co_return;
+                }
+            }
+            co_return;
+        }
+
         auto handler = getMessageHandlerByMsgType(packetType);
         if (handler)
         {
             handler(e, p2pSession, std::move(message));
-            return;
+            co_return;
         }
 
         if (packetType == gateway::AMOPMessageType)
         {
-            // AMOP May be disable by config.ini
             SERVICE_LOG(DEBUG) << LOG_DESC("Unrecognized message type")
                                << LOG_DESC(": AMOP is disabled!") << LOG_KV("seq", message.seq())
                                << LOG_KV("packetType", packetType) << LOG_KV("ext", ext)
                                << LOG_KV("version", version)
                                << LOG_KV("dst p2p", message.printDstP2PNodeID());
-            return;
+            co_return;
         }
         SERVICE_LOG(ERROR) << LOG_DESC("Unrecognized message type") << LOG_KV("seq", message.seq())
                            << LOG_KV("packetType", packetType) << LOG_KV("ext", ext)
@@ -876,6 +1011,81 @@ std::shared_ptr<P2PSession> bcos::gateway::Service::getP2PSessionByNodeIdWithout
 }
 
 
+std::shared_ptr<InboundChannel> Service::subscribe(
+    uint16_t _type, InboundChannel::Poster _poster, std::size_t _capacity)
+{
+    std::lock_guard lock(x_channels);
+    auto& slot = m_channels.at(_type);
+    if (!slot)
+    {
+        slot = std::make_shared<InboundChannel>(
+            std::move(_poster), _capacity, DEFAULT_INBOUND_QUEUE_BYTES, inboundMessageBytes);
+    }
+    return slot;
+}
+
+std::shared_ptr<InboundChannel> Service::inboundChannel(uint16_t _type) const
+{
+    std::lock_guard lock(x_channels);
+    return m_channels.at(_type);
+}
+
+void Service::subscribeHandler(uint16_t _type, CoroutineHandler _handler, std::size_t _capacity)
+{
+    auto channel = subscribe(
+        _type,
+        [weakService = weak_from_this()](std::function<void()> wake) {
+            auto service = weakService.lock();
+            if (service && service->m_host)
+            {
+                service->m_host->asioInterface()->post(std::move(wake));
+            }
+            else
+            {
+                wake();
+            }
+        },
+        _capacity);
+    task::wait(handlerPump(_type, std::move(channel), std::move(_handler)));
+}
+
+bcos::task::Task<void> Service::handlerPump(
+    uint16_t _type, std::shared_ptr<InboundChannel> _channel, CoroutineHandler _handler)
+{
+    while (true)
+    {
+        try
+        {
+            auto inbound = co_await _channel->recv();
+            if (m_dispatchStopped)
+            {
+                co_return;
+            }
+            if (!co_await _handler(std::move(inbound)))
+            {
+                _channel->close();
+                co_return;
+            }
+        }
+        catch (NetworkException const& e)
+        {
+            SERVICE_LOG(DEBUG) << LOG_DESC("handler pump exit") << LOG_KV("packetType", _type)
+                               << LOG_KV("code", e.errorCode());
+            co_return;
+        }
+        catch (std::exception const& e)
+        {
+            if (_channel->closed())
+            {
+                co_return;
+            }
+            SERVICE_LOG(WARNING) << LOG_DESC("handler pump message failed, continuing")
+                                 << LOG_KV("packetType", _type)
+                                 << LOG_KV("what", boost::diagnostic_information(e));
+        }
+    }
+}
+
 bool bcos::gateway::Service::registerHandlerByMsgType(
     uint16_t _type, MessageHandler const& _msgHandler)
 {
@@ -895,6 +1105,15 @@ bcos::gateway::P2PInterface::MessageHandler bcos::gateway::Service::getMessageHa
 void bcos::gateway::Service::eraseHandlerByMsgType(uint16_t _type)
 {
     m_msgHandlers.at(_type) = nullptr;
+    std::shared_ptr<InboundChannel> channel;
+    {
+        std::lock_guard lock(x_channels);
+        channel = std::exchange(m_channels.at(_type), nullptr);
+    }
+    if (channel)
+    {
+        channel->close();
+    }
 }
 void bcos::gateway::Service::setBeforeMessageHandler(
     std::function<std::optional<bcos::Error>(SessionFace&, const Message&, uint32_t)> _handler)
