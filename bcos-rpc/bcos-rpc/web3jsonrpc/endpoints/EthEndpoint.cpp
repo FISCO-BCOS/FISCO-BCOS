@@ -2932,6 +2932,21 @@ task::Task<void> EthEndpoint::feeHistory(const Json::Value& request, Json::Value
     {
         BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, "invalid blockCount"));
     }
+    // op-geth FeeHistory returns before percentile checks and resolveBlockRange when the
+    // count is below 1. A zero count is therefore an empty history even when the percentiles
+    // are invalid or the tag is pending / out of range. buildOpFeeHistory keeps the same
+    // branch for a caller that still arrives with a zero count.
+    if (*blockCount == 0)
+    {
+        Json::Value result(Json::objectValue);
+        result["oldestBlock"] = "0x0";
+        if (isOpStackLane(executorVersion))
+        {
+            result["gasUsedRatio"] = Json::arrayValue;
+        }
+        buildJsonContent(result, response);
+        co_return;
+    }
     auto const& percentileJson = request[2U];
     // geth maxQueryLimit: at most 100 percentiles (each row is computed for up to 1024 blocks).
     if ((!percentileJson.isNull() && !percentileJson.isArray()) || percentileJson.size() > 100)
