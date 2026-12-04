@@ -161,6 +161,8 @@ task::Task<Json::Value> bcos::rpc::buildOpFeeHistory(FeeHistoryBlockSource const
 {
     Json::Value result(Json::objectValue);
     result["oldestBlock"] = "0x0";
+    // Defensive fallback. EthEndpoint::feeHistory answers a zero count before it validates
+    // percentiles or resolves the block tag; this branch keeps that shape for any other caller.
     if (blockCount == 0)
     {
         if (isOpStackLane)

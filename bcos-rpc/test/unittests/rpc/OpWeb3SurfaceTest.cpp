@@ -486,6 +486,17 @@ BOOST_AUTO_TEST_CASE(FeeHistoryBounds)
         auto const zero = call("eth_feeHistory", query);
         BOOST_CHECK_EQUAL(printJson(zero["result"]), R"({"gasUsedRatio":[],"oldestBlock":"0x0"})");
     }
+    // Zero count is answered before percentile validation and block-tag resolution, matching
+    // op-geth / op-reth: eth_feeHistory(0, "latest", [101]), eth_feeHistory(0, "latest", ["a"]),
+    // eth_feeHistory(0, "pending"), and an out-of-range tag.
+    for (auto const& query :
+        {params({"0x0", "latest", params({101.0})}), params({"0x0", "latest", params({"a"})}),
+            params({"0x0", "pending"}), params({"0x0", "0x14"})})
+    {
+        auto const zero = call("eth_feeHistory", query);
+        BOOST_REQUIRE_MESSAGE(zero.isMember("result"), printJson(zero));
+        BOOST_CHECK_EQUAL(printJson(zero["result"]), R"({"gasUsedRatio":[],"oldestBlock":"0x0"})");
+    }
     // Clamped to the 20 blocks the chain has (and never above 1024).
     auto const clamped = call("eth_feeHistory", params({"0x7d0", "latest", Json::arrayValue}));
     BOOST_CHECK_EQUAL(clamped["result"]["oldestBlock"].asString(), "0x0");
