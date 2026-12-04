@@ -26,6 +26,8 @@
 #include <bcos-rpc/web3jsonrpc/Web3FilterSystem.h>
 #include <bcos-tool/NodeConfig.h>
 #include <json/json.h>
+#include <optional>
+#include <string_view>
 
 namespace bcos::rpc
 {
@@ -39,6 +41,9 @@ public:
     EthEndpoint(NodeService::Ptr nodeService, FilterSystem::Ptr filterSystem, bool syncTransaction,
         uint64_t gasCap = tool::NodeConfig::DEFAULT_WEB3_RPC_GAS_CAP);
     virtual ~EthEndpoint() = default;
+
+    // An empty result means the method needs no lane-specific availability check.
+    std::optional<task::Task<void>> laneAvailabilityCheck(std::string_view method) const;
 
     task::Task<void> protocolVersion(const Json::Value&, Json::Value&);
     task::Task<void> syncing(const Json::Value&, Json::Value&);
