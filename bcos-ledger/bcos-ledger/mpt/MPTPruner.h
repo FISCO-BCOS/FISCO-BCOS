@@ -29,6 +29,7 @@
 #include "NodeStorageCodec.h"
 #include <bcos-framework/ledger/Features.h>
 #include <bcos-framework/ledger/FeaturesStorage.h>
+#include <bcos-framework/ledger/LedgerTypeDef.h>
 #include <bcos-framework/storage/Entry.h>
 #include <bcos-framework/storage2/Storage.h>
 #include <bcos-framework/transaction-executor/StateKey.h>
@@ -140,8 +141,10 @@ struct SweepInlineCompletionCheck<Backend, true>
 /// block o > r, so its deletion is consumed at o + N >= r + N + 1 — every state root in
 /// [head − N, head] keeps its full node set on disk (N + 1 provable states).
 ///
-/// Explicit rebuild (forceRebuild, missing/mismatched metadata, or a garbage sweep), given head
-/// = currentBlock and the first MPT block firstMptBlock
+/// Explicit rebuild (forceRebuild, missing/mismatched metadata, or a garbage sweep) deletes
+/// existing rollback journals before its first persistent MPT mutation, since those startup
+/// changes have no journal preimages. Given head = currentBlock and the first MPT block
+/// firstMptBlock
 /// (scenario B/L2: genesis, block 0; scenario A: feature_mpt_state_root's activation block + 1 —
 /// the activation block itself still commits a legacy XOR root), window start
 /// S = max(firstMptBlock, head−N):
@@ -466,7 +469,9 @@ private:
                     }
                 }();
                 auto iterator = bcos::task::tbb::syncWait(
-                    bcos::storage2::range(*m_backend, bcos::storage2::RANGE_SEEK, startKey));
+                    bcos::storage2::kGloballyOrderedStorage<Backend> ?
+                        bcos::storage2::range(*m_backend, bcos::storage2::RANGE_SEEK, startKey) :
+                        bcos::storage2::range(*m_backend));
                 std::vector<bcos::executor_v1::StateKey> chunk;
                 while (auto item = bcos::task::tbb::syncWait(iterator.next()))
                 {
@@ -474,7 +479,11 @@ private:
                     bcos::executor_v1::StateKeyView const keyView{key};
                     if (keyView.m_table != bcos::storage2::kMPTTable)
                     {
-                        break;
+                        if constexpr (bcos::storage2::kGloballyOrderedStorage<Backend>)
+                        {
+                            break;
+                        }
+                        continue;
                     }
                     if constexpr (shardCount > 1)
                     {
@@ -1114,17 +1123,58 @@ private:
         co_return state;
     }
 
+    bcos::task::Task<void> invalidateRollbackJournals()
+    {
+        auto iterator = co_await (
+            bcos::storage2::kGloballyOrderedStorage<Backend> ?
+                bcos::storage2::range(*m_backend, bcos::storage2::RANGE_SEEK,
+                    bcos::executor_v1::StateKey{ledger::SYS_ROLLBACK_JOURNAL, std::string_view{}}) :
+                bcos::storage2::range(*m_backend));
+        std::vector<bcos::executor_v1::StateKey> chunk;
+        while (auto item = co_await iterator.next())
+        {
+            auto key = std::get<0>(*item);
+            bcos::executor_v1::StateKeyView const keyView{key};
+            if (keyView.m_table != ledger::SYS_ROLLBACK_JOURNAL)
+            {
+                if constexpr (bcos::storage2::kGloballyOrderedStorage<Backend>)
+                {
+                    break;
+                }
+                continue;
+            }
+            chunk.push_back(std::move(key));
+            if (chunk.size() >= SWEEP_DELETE_CHUNK)
+            {
+                co_await bcos::storage2::removeSome(*m_backend, std::move(chunk));
+                chunk.clear();
+            }
+        }
+        if (!chunk.empty())
+        {
+            co_await bcos::storage2::removeSome(*m_backend, std::move(chunk));
+        }
+    }
+
     bcos::task::Task<void> clearPersistentQueue()
     {
-        auto iterator = co_await bcos::storage2::range(*m_backend, bcos::storage2::RANGE_SEEK,
-            bcos::executor_v1::StateKey{bcos::storage2::kMPTPruneQueueTable, std::string_view{}});
+        auto iterator =
+            co_await (bcos::storage2::kGloballyOrderedStorage<Backend> ?
+                          bcos::storage2::range(*m_backend, bcos::storage2::RANGE_SEEK,
+                              bcos::executor_v1::StateKey{
+                                  bcos::storage2::kMPTPruneQueueTable, std::string_view{}}) :
+                          bcos::storage2::range(*m_backend));
         std::vector<bcos::executor_v1::StateKey> chunk;
         while (auto item = co_await iterator.next())
         {
             bcos::executor_v1::StateKeyView const key{std::get<0>(*item)};
             if (key.m_table != bcos::storage2::kMPTPruneQueueTable)
             {
-                break;
+                if constexpr (bcos::storage2::kGloballyOrderedStorage<Backend>)
+                {
+                    break;
+                }
+                continue;
             }
             chunk.push_back(std::get<0>(*item));
             if (chunk.size() >= SWEEP_DELETE_CHUNK)
@@ -1170,15 +1220,22 @@ private:
 
     bcos::task::Task<void> invalidateUntrackedNodes(RebuildContext& context)
     {
-        auto iterator = co_await bcos::storage2::range(*m_backend, bcos::storage2::RANGE_SEEK,
-            bcos::executor_v1::StateKey{bcos::storage2::kMPTTable, std::string_view{}});
+        auto iterator = co_await (
+            bcos::storage2::kGloballyOrderedStorage<Backend> ?
+                bcos::storage2::range(*m_backend, bcos::storage2::RANGE_SEEK,
+                    bcos::executor_v1::StateKey{bcos::storage2::kMPTTable, std::string_view{}}) :
+                bcos::storage2::range(*m_backend));
         std::vector<std::pair<bcos::executor_v1::StateKey, bcos::storage::Entry>> upserts;
         while (auto item = co_await iterator.next())
         {
             bcos::executor_v1::StateKeyView const key{std::get<0>(*item)};
             if (key.m_table != bcos::storage2::kMPTTable)
             {
-                break;
+                if constexpr (bcos::storage2::kGloballyOrderedStorage<Backend>)
+                {
+                    break;
+                }
+                continue;
             }
             if (key.m_key.size() != bcos::h256::SIZE)
             {
@@ -1225,6 +1282,10 @@ private:
 
     bcos::task::Task<void> persistRebuild(RebuildContext& context, bcos::h256 const& headRoot)
     {
+        // Startup mutations have no block journal. Delete stale rollback history before the
+        // first MPT write so preflight cannot apply journals invalidated by this rebuild/sweep.
+        co_await invalidateRollbackJournals();
+
         PruneRowBatch inProgress;
         inProgress.upserts.emplace_back(metadataKey(bcos::storage2::kMPTPruneRebuildInProgressKey),
             makeEntry(std::string_view{"1"}));

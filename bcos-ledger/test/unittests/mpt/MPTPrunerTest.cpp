@@ -2125,6 +2125,50 @@ BOOST_AUTO_TEST_CASE(InterruptedRebuildMarkerPreventsFastRestore)
     BOOST_CHECK_EQUAL(markerAfter->get(), "0");
 }
 
+BOOST_AUTO_TEST_CASE(StartupRebuildInvalidatesRollbackJournals)
+{
+    PruneBackend backend;
+    BackendNodeStorage nodes(backend);
+    writeMptActivation(backend, /*activation=*/0);
+    auto const root = seedTrieFlushed(nodes, emptyRootHash(),
+        {{accountKeyHash(makeAddress(1)), makePruneAccount(0, 100).encode()}})
+                          .root;
+    std::map<bcos::protocol::BlockNumber, bcos::h256> const roots{{1, root}};
+    for (auto const number : {3, 4})
+    {
+        bcos::storage::Entry journal;
+        journal.set("journal");
+        bcos::task::syncWait(bcos::storage2::writeOne(backend,
+            bcos::executor_v1::StateKey{bcos::ledger::SYS_ROLLBACK_JOURNAL, std::to_string(number)},
+            std::move(journal)));
+    }
+
+    Pruner pruner(backend, 2);
+    bcos::task::syncWait(
+        pruner.init(1, /*executorVersion=*/0, rootLookupOf(roots), /*sweepGarbage=*/false));
+    for (auto const number : {3, 4})
+    {
+        BOOST_CHECK(!bcos::task::syncWait(
+            bcos::storage2::readOne(
+                backend, bcos::executor_v1::StateKeyView{bcos::ledger::SYS_ROLLBACK_JOURNAL,
+                             std::to_string(number)}))
+                .has_value());
+    }
+
+    bcos::storage::Entry newJournal;
+    newJournal.set("new journal");
+    bcos::task::syncWait(bcos::storage2::writeOne(backend,
+        bcos::executor_v1::StateKey{bcos::ledger::SYS_ROLLBACK_JOURNAL, std::string{"5"}},
+        std::move(newJournal)));
+    Pruner restored(backend, 2);
+    bcos::task::syncWait(
+        restored.init(1, /*executorVersion=*/0, rootLookupOf(roots), /*sweepGarbage=*/false));
+    BOOST_CHECK(bcos::task::syncWait(
+        bcos::storage2::readOne(
+            backend, bcos::executor_v1::StateKeyView{bcos::ledger::SYS_ROLLBACK_JOURNAL, "5"}))
+            .has_value());
+}
+
 BOOST_AUTO_TEST_CASE(RebuildRequiresExplicitOptIn)
 {
     PruneBackend backend;

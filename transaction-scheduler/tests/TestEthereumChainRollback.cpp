@@ -697,6 +697,54 @@ BOOST_FIXTURE_TEST_CASE(rollbackRestoresPrunedMPTAndClearsCache, RBFixture)
     }());
 }
 
+BOOST_FIXTURE_TEST_CASE(archiveToPruningRestartInvalidatesJournals, RBFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testRBArchiveRestart");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        RBChain chain;
+        co_await RBSetupGenesis(*this, chain);
+
+        auto fakeLedger = std::make_shared<bcos::test::FakeLedger>();
+        using Verifier = EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor>;
+        Verifier archiveVerifier(scheduler, *executor, *blockFactory, nullptr, 2);
+        co_await RBDriveChain(*this, scheduler, archiveVerifier, *fakeLedger, chain, 4);
+
+        // Restart with a smaller pruning window and garbage collection. The startup sweep
+        // deletes target-era nodes that no block journal can restore, so old journals must
+        // be deleted before any rollback is allowed.
+        auto pruner = std::make_shared<RBPruner>(multiLayerStorage.latestBackend(), 1);
+        RBPruner::StateRootLookup stateRootAt =
+            [&chain](protocol::BlockNumber number) -> task::Task<std::optional<h256>> {
+            auto const it = chain.roots.find(number);
+            co_return it != chain.roots.end() ? std::optional<h256>{it->second} : std::nullopt;
+        };
+        auto const initResult = co_await pruner->init(4, ledger::ETHEREUM_EXECUTOR_VERSION,
+            stateRootAt, /*sweepGarbage=*/true, /*progress=*/{}, /*forceRebuild=*/false,
+            /*allowRebuild=*/true);
+        BOOST_CHECK_GT(initResult.lastSweepDeleted, 0U);
+        BOOST_CHECK(
+            !co_await storage2::existsOne(backendStorage, ledger::mptNodeStateKey(chain.roots[2])));
+        for (auto const number : {3, 4})
+        {
+            BOOST_CHECK(!rowInBackend(
+                backendStorage, ledger::SYS_ROLLBACK_JOURNAL, std::to_string(number)));
+        }
+
+        multiLayerStorage.clearCacheStorage();
+        auto const beforeRollback = co_await RBCapturePruneRows(backendStorage);
+        Verifier verifier(scheduler, *executor, *blockFactory, pruner, 2);
+        BOOST_CHECK_THROW(co_await verifier.rollbackChain(multiLayerStorage, 2), RollbackRefused);
+
+        // The refusal happens before any ledger/state write.
+        BOOST_CHECK(co_await RBCapturePruneRows(backendStorage) == beforeRollback);
+        BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(400));
+        auto committed = multiLayerStorage.fork(false, false);
+        auto const head = co_await ledger::getCurrentBlockNumber(committed, ledger::fromStorage);
+        BOOST_CHECK_EQUAL(head, 4);
+    }());
+}
+
 // (d) A stale block whose parent is NOT canonical gets no retry: StaleOrOutOfOrderBlock,
 // and the committed chain is untouched.
 BOOST_FIXTURE_TEST_CASE(staleNonCanonicalParentStillThrows, RBFixture)

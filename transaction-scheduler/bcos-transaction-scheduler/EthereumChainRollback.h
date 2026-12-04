@@ -30,6 +30,8 @@
  *  - Format: version 1 journals contain MPT preimages. Legacy unversioned journals remain
  *    decodable, but pruning-enabled rollback refuses them during read-only preflight;
  *    treating them as complete could restore flat state while retaining abandoned counts.
+ *    Startup rebuilds and garbage sweeps mutate MPT storage outside block journals, so they
+ *    delete all existing journals before the first MPT write. New blocks re-arm rollback.
  *  - Retention: the commit of block N deletes journal row N - reorgWindow. Rolling back
  *    to r needs journals r+1..head, so the deepest supported target is head - reorgWindow.
  *    Full MPT preimages make this independent of mpt_prune_window: nodes deleted after r
