@@ -62,11 +62,17 @@ public:
     Endpoints& endpoints() { return m_endpoints; }
 
 private:
-    task::Task<Json::Value> handleRequest(
-        Json::Value _request, std::shared_ptr<boostssl::ws::WsSession> _session = nullptr);
+    struct Response
+    {
+        Json::Value json;
+        std::string pendingHeadSubscription;
+    };
+
+    task::Task<Response> handleRequest(
+        Json::Value _request, std::shared_ptr<boostssl::ws::WsSession> _session);
     void handleBatchRequest(Json::Value _request, std::shared_ptr<boostssl::ws::WsSession> _session,
         const Sender& _sender);
-    Json::Value handleSubscribeRequest(Json::Value _request, std::string const& _method,
+    Response handleSubscribeRequest(Json::Value _request, std::string const& _method,
         std::shared_ptr<boostssl::ws::WsSession> _session);
 
     Endpoints m_endpoints;

@@ -22,8 +22,10 @@
 #include "bcos-boostssl/websocket/WsSession.h"
 #include "bcos-rpc/jsonrpc/Common.h"
 #include "bcos-rpc/web3jsonrpc/Web3JsonRpcImpl.h"
+#include "bcos-rpc/web3jsonrpc/model/BlockResponse.h"
 #include "bcos-rpc/web3jsonrpc/utils/util.h"
 #include "bcos-task/Wait.h"
+#include <boost/asio/post.hpp>
 
 using namespace bcos::rpc;
 
@@ -85,7 +87,7 @@ std::string Web3Subscribe::onSubscribeNewHeads(
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_newHeads2Session[subscriptionId] = std::move(session);
+        m_newHeads2Session[subscriptionId] = {std::move(session)};
         m_endpoint2SubscriptionIds[endpoint].insert(subscriptionId);
     }
 
@@ -93,6 +95,19 @@ std::string Web3Subscribe::onSubscribeNewHeads(
                    << LOG_KV("session", endpoint);
 
     return subscriptionId;
+}
+
+void Web3Subscribe::activateNewHeadSubscriptions(std::span<const std::string> subscriptionIds)
+{
+    std::lock_guard lock(m_mutex);
+    for (auto const& id : subscriptionIds)
+    {
+        auto it = m_newHeads2Session.find(id);
+        if (it != m_newHeads2Session.end() && it->second.sequence == 0)
+        {
+            it->second.sequence = ++m_subscriptionSequence;
+        }
+    }
 }
 
 
@@ -120,62 +135,93 @@ void Web3Subscribe::onRemoveSubscribeBySession(
         << LOG_KV("session", endpoint);
 }
 
-void Web3Subscribe::onNewBlock(int64_t blockNumber)
+Web3Subscribe::Sessions Web3Subscribe::headSessions(std::uint64_t through)
 {
-    if (c_fileLogLevel == LogLevel::TRACE) [[unlikely]]
+    std::lock_guard lock(m_mutex);
+    Sessions sessions;
+    sessions.reserve(m_newHeads2Session.size());
+    for (const auto& [id, subscription] : m_newHeads2Session)
     {
-        WEB3_LOG(TRACE) << LOG_BADGE("onNewBlock") << LOG_KV("blockNumber", blockNumber);
+        if (subscription.sequence != 0 && subscription.sequence <= through)
+        {
+            sessions.emplace_back(id, subscription.session);
+        }
     }
+    return sessions;
+}
 
-    auto web3JsonRpcImpl = m_web3JsonRpcImpl.lock();
-    if (!web3JsonRpcImpl)
+void Web3Subscribe::broadcastHead(const Sessions& sessions, Json::Value header)
+{
+    Json::Value response;
+    response["jsonrpc"] = "2.0";
+    response["method"] = "eth_subscription";
+    response["params"]["result"] = std::move(header);
+    for (const auto& [subscriptionId, session] : sessions)
+    {
+        response["params"]["subscription"] = subscriptionId;
+        bcos::boostssl::ws::WsMessage message(session->rawMessage());
+        message.setPayload(toBytesResponse(response));
+        session->asyncSendMessage(message);
+    }
+}
+
+void Web3Subscribe::enqueueNewHead(
+    bcos::protocol::BlockHeader::ConstPtr header, const boost::asio::any_io_executor& executor)
+{
+    if (!header)
     {
         return;
     }
-
-    using Sessions =
-        std::vector<std::pair<std::string, std::shared_ptr<bcos::boostssl::ws::WsSession>>>;
-
-    Sessions sessions;
+    // Record the latest subscriber at publication without enumerating sessions in forkchoice.
+    // The queued delivery sees only subscriptions that existed then and are still active.
+    std::uint64_t subscriptionCutoff;
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        for (auto& [subscriptionId, session] : m_newHeads2Session)
+        std::lock_guard lock(m_mutex);
+        if (m_newHeads2Session.empty())
         {
-            sessions.emplace_back(subscriptionId, session);
+            return;
         }
+        subscriptionCutoff = m_subscriptionSequence;
     }
+    boost::asio::post(executor, [weak = weak_from_this(), header = std::move(header),
+                                    subscriptionCutoff] {
+        try
+        {
+            auto subscriber = weak.lock();
+            if (!subscriber)
+            {
+                return;
+            }
+            auto sessions = subscriber->headSessions(subscriptionCutoff);
+            if (!sessions.empty())
+            {
+                Json::Value result;
+                combineBlockHeaderResponse(result, *header);
+                broadcastHead(sessions, std::move(result));
+            }
+        }
+        catch (...)
+        {
+            WEB3_LOG(WARNING) << LOG_BADGE("enqueueNewHead")
+                              << LOG_DESC("cannot send OP newHeads notification")
+                              << LOG_KV("error", boost::current_exception_diagnostic_information());
+        }
+    });
+}
 
+void Web3Subscribe::onNewBlock(int64_t blockNumber)
+{
+    auto sessions = headSessions();
     if (sessions.empty())
     {
         return;
     }
 
-    auto callback = [](Sessions sessions, Json::Value resp) {
-        for (const auto& [subscriptionId, session] : sessions)
-        {
-            // modify subscriptionId
-            resp["params"]["subscription"] = subscriptionId;
-
-            bcos::boostssl::ws::WsMessage message(session->rawMessage());
-            auto respBytes = toBytesResponse(resp);
-            message.setPayload(std::move(respBytes));
-            session->asyncSendMessage(message);
-
-            if (c_fileLogLevel == LogLevel::TRACE) [[unlikely]]
-            {
-                WEB3_LOG(TRACE) << LOG_BADGE("onNewBlock") << LOG_DESC("send block header response")
-                                << LOG_KV("subscriptionId", subscriptionId)
-                                << LOG_KV("resp", printJson(resp));
-            }
-        }
-    };
-
-    task::wait([](int64_t blockNumber, std::weak_ptr<Web3JsonRpcImpl> weakPtrWeb3JsonRpc,
-                   Sessions sessions, std::function<void(Sessions sessions, Json::Value)> callback)
-                   -> task::Task<void> {
+    task::wait([](int64_t blockNumber, std::weak_ptr<Web3JsonRpcImpl> weakWeb3JsonRpc,
+                   Sessions sessions) -> task::Task<void> {
         try
         {
-            auto web3JsonRpc = weakPtrWeb3JsonRpc.lock();
+            auto web3JsonRpc = weakWeb3JsonRpc.lock();
             if (!web3JsonRpc)
             {
                 co_return;
@@ -196,19 +242,7 @@ void Web3Subscribe::onNewBlock(int64_t blockNumber)
                 result["result"].removeMember("transactions");
             }
 
-            Json::Value resp;
-            resp["jsonrpc"] = "2.0";
-            resp["method"] = "eth_subscription";
-            resp["params"]["result"] = result["result"];
-
-            if (c_fileLogLevel == LogLevel::TRACE) [[unlikely]]
-            {
-                WEB3_LOG(TRACE) << LOG_BADGE("onNewBlock") << LOG_DESC("getBlockByNumber success")
-                                << LOG_KV("blockNumber", blockNumber)
-                                << LOG_KV("response", printJson(resp));
-            }
-
-            callback(sessions, std::move(resp));
+            broadcastHead(sessions, std::move(result["result"]));
         }
         catch (...)
         {
@@ -216,7 +250,7 @@ void Web3Subscribe::onNewBlock(int64_t blockNumber)
                             << LOG_KV("blockNumber", blockNumber)
                             << LOG_KV("error", boost::current_exception_diagnostic_information());
         }
-    }(blockNumber, web3JsonRpcImpl, std::move(sessions), std::move(callback)));
+    }(blockNumber, m_web3JsonRpcImpl, std::move(sessions)));
 }
 
 std::string Web3Subscribe::generateSubscriptionId()

@@ -21,8 +21,15 @@
 #pragma once
 #include "bcos-boostssl/websocket/WsSession.h"
 #include "bcos-rpc/jsonrpc/Common.h"
+#include <bcos-framework/protocol/BlockHeader.h>
+#include <boost/asio/any_io_executor.hpp>
+#include <cstdint>
+#include <limits>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace bcos::rpc
 {
@@ -75,6 +82,9 @@ public:
     bool onUnsubscribeRequest(
         Json::Value request, std::shared_ptr<bcos::boostssl::ws::WsSession> session);
 
+    // Activate pending subscriptions after their response has been queued for the socket.
+    void activateNewHeadSubscriptions(std::span<const std::string> subscriptionIds);
+
     /**
      * @brief onRemoveSubscribeBySession
      */
@@ -96,6 +106,8 @@ public:
      * @brief onNewBlock
      */
     void onNewBlock(int64_t blockNumber);
+    void enqueueNewHead(
+        bcos::protocol::BlockHeader::ConstPtr header, const boost::asio::any_io_executor& executor);
 
 public:
     //
@@ -109,14 +121,25 @@ public:
     const auto& newHeads2Session() const { return m_newHeads2Session; }
 
 private:
+    using Sessions =
+        std::vector<std::pair<std::string, std::shared_ptr<bcos::boostssl::ws::WsSession>>>;
+    Sessions headSessions(std::uint64_t through = std::numeric_limits<std::uint64_t>::max());
+    static void broadcastHead(const Sessions& sessions, Json::Value header);
+
+    struct HeadSubscription
+    {
+        std::shared_ptr<bcos::boostssl::ws::WsSession> session;
+        std::uint64_t sequence = 0;  // Pending until its subscribe response is queued.
+    };
+
     std::mutex m_mutex;
 
     // WsSession endpoint -> subscription id
     std::unordered_map<std::string, std::unordered_set<std::string>> m_endpoint2SubscriptionIds;
 
     // newHeads -> WsSession
-    std::unordered_map<std::string, std::shared_ptr<bcos::boostssl::ws::WsSession>>
-        m_newHeads2Session;
+    std::unordered_map<std::string, HeadSubscription> m_newHeads2Session;
+    std::uint64_t m_subscriptionSequence = 0;
 
     std::weak_ptr<Web3JsonRpcImpl> m_web3JsonRpcImpl;
 };
