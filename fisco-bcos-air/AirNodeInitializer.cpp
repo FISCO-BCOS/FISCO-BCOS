@@ -38,6 +38,7 @@
 #include <bcos-utilities/IOServicePool.h>
 #include <boost/atomic.hpp>
 #include <boost/property_tree/ini_parser.hpp>
+#include <algorithm>
 
 using namespace bcos::node;
 using namespace bcos::initializer;
@@ -142,6 +143,20 @@ void AirNodeInitializer::init(std::string const& _configFilePath, std::string co
     // keys on the executor version below instead.
     nodeService->setEthereumELMode(
         nodeConfig->executorVersion() == bcos::ledger::ETHEREUM_EXECUTOR_VERSION);
+    if (nodeConfig->ethereumELModeEnabled() && nodeConfig->ethereumReorgWindow() > 0)
+    {
+        auto const reorgWindow = nodeConfig->ethereumReorgWindow();
+        auto const logReorgDepth = std::min<bcos::protocol::BlockNumber>(
+            reorgWindow, rpc::NodeService::c_maxEthLogReorgDepth);
+        if (logReorgDepth < reorgWindow)
+        {
+            INITIALIZER_LOG(WARNING)
+                << LOG_DESC("Clamping Eth log reorg tracking depth to c_maxEthLogReorgDepth")
+                << LOG_KV("reorgWindow", reorgWindow) << LOG_KV("logReorgDepth", logReorgDepth);
+        }
+        nodeService->setEthLogReorgPolicy(
+            logReorgDepth, m_nodeInitializer->stateStorageProvider(true));
+    }
 
     // The chain's executor_version, resolved from the ledger at boot: the RPC blob admission
     // gate keys on it (RpcChainPolicy admits blob transactions only on executor_version == 2).
