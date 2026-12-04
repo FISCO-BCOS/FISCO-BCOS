@@ -19,6 +19,7 @@
  *        path's manual counting (spec §4.8)
  */
 #include "TestHelpers.h"
+#include "transaction-scheduler/tests/TrivialCheckpointStorage.h"
 #include <bcos-framework/ledger/Features.h>
 #include <bcos-framework/ledger/FeaturesStorage.h>
 #include <bcos-ledger/GenesisStateRoot.h>
@@ -31,6 +32,7 @@
 #include <bcos-storage/StateKVResolver.h>
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
+#include <transaction-scheduler/bcos-transaction-scheduler/EthereumChainRollback.h>
 #include <boost/test/unit_test.hpp>
 #include <atomic>
 #include <cstdint>
@@ -281,6 +283,91 @@ using RocksPruneBackend = bcos::storage2::rocksdb::RocksDBStorage2<bcos::executo
     bcos::executor_v1::StateValue, bcos::storage2::rocksdb::StateKeyResolver,
     bcos::storage2::rocksdb::StateValueResolver>;
 using RocksPruner = MPTPruner<RocksPruneBackend>;
+
+struct FaultyRocksPruneBackend
+{
+    RocksPruneBackend& storage;
+    int journalDeleteCalls = 0;
+    int markerWriteCalls = 0;
+    int mptWriteCalls = 0;
+    int failOnJournalDelete = -1;
+    int failOnMarkerWrite = -1;
+    int failOnMptWrite = -1;
+
+    auto readOne(auto key, auto&&... args)
+    {
+        return storage.readOne(std::move(key), std::forward<decltype(args)>(args)...);
+    }
+    auto readSome(std::ranges::input_range auto keys, auto&&... args)
+    {
+        return storage.readSome(std::move(keys), std::forward<decltype(args)>(args)...);
+    }
+    auto range(auto&&... args) { return storage.range(std::forward<decltype(args)>(args)...); }
+    auto removeOne(auto key, auto&&... args)
+    {
+        return storage.removeOne(std::move(key), std::forward<decltype(args)>(args)...);
+    }
+
+    bcos::task::Task<void> removeSome(std::ranges::input_range auto keys)
+    {
+        auto materialized = keys | std::ranges::to<std::vector>();
+        if (std::ranges::any_of(materialized, [](auto const& key) {
+                return bcos::executor_v1::StateKeyView{key}.m_table ==
+                       bcos::ledger::SYS_ROLLBACK_JOURNAL;
+            }))
+        {
+            ++journalDeleteCalls;
+            if (journalDeleteCalls == failOnJournalDelete)
+            {
+                throw std::runtime_error("injected rollback journal deletion failure");
+            }
+        }
+        co_await storage.removeSome(std::move(materialized));
+    }
+
+    bcos::task::Task<void> writeSome(std::ranges::forward_range auto keyValues)
+    {
+        bool const marker = std::ranges::any_of(keyValues, [](auto const& keyValue) {
+            auto const& [key, value] = keyValue;
+            return bcos::executor_v1::StateKeyView{key}.m_table ==
+                       bcos::storage2::kMPTPruneMetaTable &&
+                   bcos::executor_v1::StateKeyView{key}.m_key ==
+                       bcos::storage2::kMPTPruneRebuildInProgressKey;
+        });
+        if (marker)
+        {
+            ++markerWriteCalls;
+            if (markerWriteCalls == failOnMarkerWrite)
+            {
+                throw std::runtime_error("injected rebuild marker write failure");
+            }
+        }
+        else
+        {
+            bool const mptMutation = std::ranges::any_of(keyValues, [](auto const& keyValue) {
+                auto const& [key, value] = keyValue;
+                auto const table = bcos::executor_v1::StateKeyView{key}.m_table;
+                return table == bcos::storage2::kMPTTable ||
+                       table == bcos::storage2::kMPTPruneQueueTable ||
+                       table == bcos::storage2::kMPTPruneMetaTable;
+            });
+            if (mptMutation)
+            {
+                ++mptWriteCalls;
+                if (mptWriteCalls == failOnMptWrite)
+                {
+                    throw std::runtime_error("injected MPT metadata write failure");
+                }
+            }
+        }
+        co_await storage.writeSome(std::move(keyValues));
+    }
+
+    auto writeOne(auto key, auto value)
+    {
+        return storage.writeOne(std::move(key), std::move(value));
+    }
+};
 
 /// A temp-dir RocksDB opened create-if-missing, wiped on teardown.
 struct RocksDBSweepFixture
@@ -2167,6 +2254,236 @@ BOOST_AUTO_TEST_CASE(StartupRebuildInvalidatesRollbackJournals)
         bcos::storage2::readOne(
             backend, bcos::executor_v1::StateKeyView{bcos::ledger::SYS_ROLLBACK_JOURNAL, "5"}))
             .has_value());
+}
+
+BOOST_FIXTURE_TEST_CASE(StartupJournalDeletionFailureIsRecoverable, RocksDBSweepFixture)
+{
+    RocksPruneBackend backend(*rocksDB, bcos::storage2::rocksdb::StateKeyResolver{},
+        bcos::storage2::rocksdb::StateValueResolver{});
+    BackendNodeStorage nodes(backend);
+    writeMptActivation(backend, /*activation=*/0);
+    auto const root = seedTrieFlushed(nodes, emptyRootHash(),
+        {{accountKeyHash(makeAddress(1)), makePruneAccount(0, 100).encode()}})
+                          .root;
+    std::map<bcos::protocol::BlockNumber, bcos::h256> const roots{{1, root}};
+    FaultyRocksPruneBackend faults{backend};
+    for (auto const number : {3, 4})
+    {
+        bcos::task::syncWait(bcos::storage2::writeOne(faults,
+            bcos::executor_v1::StateKey{bcos::ledger::SYS_ROLLBACK_JOURNAL, std::to_string(number)},
+            bcos::storage::Entry("journal")));
+    }
+
+    MPTPruner<FaultyRocksPruneBackend> pruner(faults, 2);
+    faults.failOnJournalDelete = 1;
+    BOOST_CHECK_THROW(
+        bcos::task::syncWait(pruner.init(1, 0, rootLookupOf(roots), /*sweepGarbage=*/false)),
+        std::runtime_error);
+    BOOST_CHECK_EQUAL(faults.journalDeleteCalls, 1);
+    BOOST_CHECK_EQUAL(faults.markerWriteCalls, 0);
+    BOOST_CHECK_EQUAL(faults.mptWriteCalls, 0);
+    for (auto const number : {3, 4})
+    {
+        BOOST_CHECK(bcos::task::syncWait(
+            bcos::storage2::readOne(
+                faults, bcos::executor_v1::StateKeyView{bcos::ledger::SYS_ROLLBACK_JOURNAL,
+                            std::to_string(number)}))
+                .has_value());
+    }
+
+    faults.failOnJournalDelete = -1;
+    bcos::task::syncWait(pruner.init(1, 0, rootLookupOf(roots), /*sweepGarbage=*/false));
+    for (auto const number : {3, 4})
+    {
+        BOOST_CHECK(!bcos::task::syncWait(
+            bcos::storage2::readOne(
+                faults, bcos::executor_v1::StateKeyView{bcos::ledger::SYS_ROLLBACK_JOURNAL,
+                            std::to_string(number)}))
+                .has_value());
+    }
+    bcos::task::syncWait(bcos::storage2::writeOne(faults,
+        bcos::executor_v1::StateKey{bcos::ledger::SYS_ROLLBACK_JOURNAL, std::string{"5"}},
+        bcos::storage::Entry("new journal")));
+    bcos::task::syncWait(pruner.init(1, 0, rootLookupOf(roots), /*sweepGarbage=*/false));
+    BOOST_CHECK(bcos::task::syncWait(
+        bcos::storage2::readOne(
+            faults, bcos::executor_v1::StateKeyView{bcos::ledger::SYS_ROLLBACK_JOURNAL, "5"}))
+            .has_value());
+}
+
+BOOST_FIXTURE_TEST_CASE(StartupMarkerFailureIsRecoverable, RocksDBSweepFixture)
+{
+    RocksPruneBackend backend(*rocksDB, bcos::storage2::rocksdb::StateKeyResolver{},
+        bcos::storage2::rocksdb::StateValueResolver{});
+    BackendNodeStorage nodes(backend);
+    writeMptActivation(backend, /*activation=*/0);
+    auto const root = seedTrieFlushed(nodes, emptyRootHash(),
+        {{accountKeyHash(makeAddress(1)), makePruneAccount(0, 100).encode()}})
+                          .root;
+    std::map<bcos::protocol::BlockNumber, bcos::h256> const roots{{1, root}};
+    bcos::task::syncWait(bcos::storage2::writeOne(backend,
+        bcos::executor_v1::StateKey{bcos::ledger::SYS_ROLLBACK_JOURNAL, std::string{"3"}},
+        bcos::storage::Entry("journal")));
+    FaultyRocksPruneBackend faults{backend};
+
+    MPTPruner<FaultyRocksPruneBackend> pruner(faults, 2);
+    faults.failOnMarkerWrite = 1;
+    BOOST_CHECK_THROW(
+        bcos::task::syncWait(pruner.init(1, 0, rootLookupOf(roots), /*sweepGarbage=*/false)),
+        std::runtime_error);
+    BOOST_CHECK_EQUAL(faults.markerWriteCalls, 1);
+    BOOST_CHECK_EQUAL(faults.mptWriteCalls, 0);
+    BOOST_CHECK(!bcos::task::syncWait(
+        bcos::storage2::readOne(
+            faults, bcos::executor_v1::StateKeyView{bcos::ledger::SYS_ROLLBACK_JOURNAL, "3"}))
+            .has_value());
+
+    faults.failOnMarkerWrite = -1;
+    bcos::task::syncWait(pruner.init(1, 0, rootLookupOf(roots), /*sweepGarbage=*/false));
+    bcos::task::syncWait(bcos::storage2::writeOne(faults,
+        bcos::executor_v1::StateKey{bcos::ledger::SYS_ROLLBACK_JOURNAL, std::string{"4"}},
+        bcos::storage::Entry("new journal")));
+    bcos::task::syncWait(pruner.init(1, 0, rootLookupOf(roots), /*sweepGarbage=*/false));
+    BOOST_CHECK(bcos::task::syncWait(
+        bcos::storage2::readOne(
+            faults, bcos::executor_v1::StateKeyView{bcos::ledger::SYS_ROLLBACK_JOURNAL, "4"}))
+            .has_value());
+}
+
+BOOST_FIXTURE_TEST_CASE(InterruptedCountPersistenceRequiresRebuild, RocksDBSweepFixture)
+{
+    RocksPruneBackend backend(*rocksDB, bcos::storage2::rocksdb::StateKeyResolver{},
+        bcos::storage2::rocksdb::StateValueResolver{});
+    BackendNodeStorage nodes(backend);
+    writeMptActivation(backend, /*activation=*/0);
+    auto const root = seedTrieFlushed(nodes, emptyRootHash(),
+        {{accountKeyHash(makeAddress(1)), makePruneAccount(0, 100).encode()}})
+                          .root;
+    std::map<bcos::protocol::BlockNumber, bcos::h256> const roots{{1, root}};
+    RocksPruner initial(backend, 2);
+    bcos::task::syncWait(initial.init(1, 0, rootLookupOf(roots), /*sweepGarbage=*/false));
+    bcos::task::syncWait(nodes.writeOne(garbageHash(0xF0), bcos::bytes{0xBB}));
+    bcos::task::syncWait(bcos::storage2::writeOne(backend,
+        bcos::executor_v1::StateKey{bcos::ledger::SYS_ROLLBACK_JOURNAL, std::string{"3"}},
+        bcos::storage::Entry("journal")));
+
+    FaultyRocksPruneBackend faults{backend};
+    MPTPruner<FaultyRocksPruneBackend> interrupted(faults, 2);
+    faults.failOnMptWrite = 1;
+    BOOST_CHECK_THROW(bcos::task::syncWait(interrupted.init(1, 0, rootLookupOf(roots),
+                          /*sweepGarbage=*/false, /*progress=*/{}, /*forceRebuild=*/true)),
+        std::runtime_error);
+    auto marker = bcos::task::syncWait(bcos::storage2::readOne(
+        faults, bcos::executor_v1::StateKeyView{bcos::storage2::kMPTPruneMetaTable,
+                    bcos::storage2::kMPTPruneRebuildInProgressKey}));
+    BOOST_REQUIRE(marker.has_value());
+    BOOST_CHECK_EQUAL(marker->get(), "1");
+    BOOST_CHECK(!bcos::task::syncWait(
+        bcos::storage2::readOne(
+            faults, bcos::executor_v1::StateKeyView{bcos::ledger::SYS_ROLLBACK_JOURNAL, "3"}))
+            .has_value());
+
+    MPTPruner<FaultyRocksPruneBackend> rejected(faults, 2);
+    BOOST_CHECK_THROW(bcos::task::syncWait(rejected.init(1, 0, rootLookupOf(roots),
+                          /*sweepGarbage=*/false, /*progress=*/{}, /*forceRebuild=*/false,
+                          /*allowRebuild=*/false)),
+        MPTInvariantViolation);
+
+    faults.failOnMptWrite = -1;
+    MPTPruner<FaultyRocksPruneBackend> recovered(faults, 2);
+    bcos::task::syncWait(recovered.init(1, 0, rootLookupOf(roots), /*sweepGarbage=*/false));
+    marker = bcos::task::syncWait(bcos::storage2::readOne(
+        faults, bcos::executor_v1::StateKeyView{bcos::storage2::kMPTPruneMetaTable,
+                    bcos::storage2::kMPTPruneRebuildInProgressKey}));
+    BOOST_REQUIRE(marker.has_value());
+    BOOST_CHECK_EQUAL(marker->get(), "0");
+    BOOST_CHECK(recovered.countOf(garbageHash(0xF0)) == std::optional<uint64_t>{0});
+}
+
+BOOST_FIXTURE_TEST_CASE(PostRebuildJournalRestoresMPTAndFlatState, RocksDBSweepFixture)
+{
+    bcos::task::syncWait([this]() -> bcos::task::Task<void> {
+        using Cache = bcos::storage2::memory_storage::MemoryStorage<bcos::executor_v1::StateKey,
+            bcos::executor_v1::StateValue,
+            bcos::storage2::memory_storage::Attribute(
+                bcos::storage2::memory_storage::CONCURRENT | bcos::storage2::memory_storage::LRU)>;
+        using Checkpoint = bcos::storage2::TrivialCheckpointStorage<bcos::executor_v1::StateKey,
+            bcos::executor_v1::StateValue, RocksPruneBackend>;
+        using Storage = bcos::storage2::MultiLayerStorage<FlatMutableStorage, Cache, Checkpoint>;
+
+        RocksPruneBackend backend(*rocksDB, bcos::storage2::rocksdb::StateKeyResolver{},
+            bcos::storage2::rocksdb::StateValueResolver{});
+        BackendNodeStorage nodes(backend);
+        writeMptActivation(backend, /*activation=*/0);
+        auto const root = seedTrieFlushed(nodes, emptyRootHash(),
+            {{accountKeyHash(makeAddress(1)), makePruneAccount(0, 100).encode()}})
+                              .root;
+        std::map<bcos::protocol::BlockNumber, bcos::h256> const roots{{1, root}};
+        RocksPruner pruner(backend, 2);
+        bcos::task::syncWait(pruner.init(1, 0, rootLookupOf(roots), /*sweepGarbage=*/false));
+
+        bcos::task::syncWait(bcos::storage2::writeOne(backend,
+            bcos::executor_v1::StateKey{
+                bcos::ledger::SYS_CURRENT_STATE, bcos::ledger::SYS_KEY_CURRENT_NUMBER},
+            bcos::storage::Entry("2")));
+        bcos::task::syncWait(bcos::storage2::writeOne(backend,
+            bcos::executor_v1::StateKey{bcos::ledger::SYS_NUMBER_2_HASH, std::string{"2"}},
+            bcos::storage::Entry("target")));
+        bcos::task::syncWait(bcos::storage2::writeOne(
+            backend, bcos::executor_v1::StateKey{"state", "balance"}, bcos::storage::Entry("200")));
+
+        Checkpoint checkpoint{backend};
+        Cache cache(1);
+        cache.setMaxCapacity(1024 * 1024);
+        Storage storage(checkpoint, cache);
+        auto view = storage.fork(false, false);
+        view.newMutable();
+        co_await bcos::storage2::writeOne(
+            view, bcos::executor_v1::StateKey{"state", "balance"}, bcos::storage::Entry("300"));
+        auto rootEntry =
+            co_await bcos::storage2::readOne(view, bcos::ledger::mptNodeStateKey(root));
+        BOOST_REQUIRE(rootEntry.has_value());
+        auto const stored = decodeStoredNode(rootEntry->get());
+        BOOST_REQUIRE_EQUAL(stored.refCount, 1U);
+        co_await bcos::storage2::writeOne(view, bcos::ledger::mptNodeStateKey(root),
+            bcos::storage::Entry(encodeStoredNode(bcos::ref(stored.rlp), 2)));
+
+        auto committed = storage.fork(false, false);
+        auto journal = co_await bcos::scheduler_v1::captureRollbackJournal(view, committed);
+        BOOST_CHECK(journal.includesMPT);
+        FlatMutableStorage prewrite;
+        co_await bcos::scheduler_v1::writeRollbackJournalRows(prewrite, 3, journal, 2);
+        co_await bcos::storage2::writeOne(prewrite,
+            bcos::executor_v1::StateKey{
+                bcos::ledger::SYS_CURRENT_STATE, bcos::ledger::SYS_KEY_CURRENT_NUMBER},
+            bcos::storage::Entry("3"));
+        auto const blockHash = makeHash(0x33);
+        co_await bcos::storage2::writeOne(prewrite,
+            bcos::executor_v1::StateKey{bcos::ledger::SYS_NUMBER_2_HASH, std::string{"3"}},
+            bcos::storage::Entry(blockHash.asBytes()));
+        co_await bcos::storage2::writeOne(prewrite,
+            bcos::executor_v1::StateKey{bcos::ledger::SYS_HASH_2_NUMBER,
+                std::string_view(
+                    reinterpret_cast<char const*>(blockHash.data()), blockHash.size())},
+            bcos::storage::Entry("3"));
+        storage.pushView(std::move(view));
+        co_await storage.mergeBackStorage(prewrite);
+
+        auto result = co_await bcos::scheduler_v1::rollbackCommittedChain(storage, 2, 2, true);
+        storage.clearCacheStorage();
+        BOOST_CHECK_EQUAL(result.oldHead, 3);
+        BOOST_CHECK_EQUAL(result.newHead, 2);
+        auto restored = storage.fork(false, false);
+        auto balance = co_await bcos::storage2::readOne(
+            restored, bcos::executor_v1::StateKeyView{"state", "balance"});
+        BOOST_REQUIRE(balance.has_value());
+        BOOST_CHECK_EQUAL(balance->get(), "200");
+        rootEntry = co_await bcos::storage2::readOne(restored, bcos::ledger::mptNodeStateKey(root));
+        BOOST_REQUIRE(rootEntry.has_value());
+        BOOST_CHECK_EQUAL(decodeStoredNode(rootEntry->get()).refCount, 1U);
+        BOOST_CHECK(!co_await bcos::storage2::existsOne(
+            restored, bcos::executor_v1::StateKeyView{bcos::ledger::SYS_NUMBER_2_HASH, "3"}));
+    }());
 }
 
 BOOST_AUTO_TEST_CASE(RebuildRequiresExplicitOptIn)
