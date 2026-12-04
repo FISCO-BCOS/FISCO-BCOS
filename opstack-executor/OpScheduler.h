@@ -219,6 +219,14 @@ public:
             .header = it->second.executedHeader};
     }
 
+    protocol::BlockHeader::ConstPtr unfinalizedAnnouncedHeader(
+        bcos::crypto::HashType const& blockHash) const override
+    {
+        std::lock_guard lock(m_windowMutex);
+        auto it = m_window.find(blockHash);
+        return it == m_window.end() ? nullptr : it->second.block->blockHeader();
+    }
+
     // ---- Read plane for the RPC side (D1 §10.2) ----
     // Rule 1: views come from here. viewAt(hash) is the chain view of one window block (or the
     // finalized tip); hashAtHeightOnChain maps a height on one chain to its block. Rule 2:

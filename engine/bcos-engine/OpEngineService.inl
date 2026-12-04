@@ -219,6 +219,26 @@ OpEngineService<MemPoolType, GlobalStateStorageType, SchedulerType>::updateForkc
         // touching disk or the tracker.
         EngineTracker::validateForkchoice(resolved);
 
+        bcos::protocol::BlockHeader::ConstPtr announcedHead;
+        if (m_headNotifier && !head->inWindow)
+        {
+            // A rewind can select the finalized tip. Read its immutable header
+            // before taking the FCU lock.
+            try
+            {
+                head->header = co_await loadHeaderOf(*head);
+                announcedHead = head->header;
+            }
+            catch (...)
+            {
+                BCOS_LOG(WARNING) << LOG_BADGE("OpEngineService")
+                                  << LOG_DESC("cannot read announced header for newHeads")
+                                  << LOG_KV("head", head->hash.abridged())
+                                  << LOG_KV("error",
+                                         boost::current_exception_diagnostic_information());
+            }
+        }
+
         // Serialize the synchronous finalize + tracker commit step (never held across co_await).
         // Pure-append admissions cannot invalidate immutable window ancestry; only finalization
         // or eviction of head/safe/finalized requires re-resolving.
@@ -238,6 +258,28 @@ OpEngineService<MemPoolType, GlobalStateStorageType, SchedulerType>::updateForkc
                     continue;
                 }
                 co_return syncingFcu();
+            }
+            // Before the first FCU, Web3 already exposes the finalized tip as latest.
+            auto const previousHead = m_headNotifier ? m_tracker.trackedHead() : std::nullopt;
+            auto const headChanged =
+                m_headNotifier &&
+                (previousHead ? previousHead->hash != head->hash : head->inWindow);
+            if (headChanged && head->inWindow)
+            {
+                // Capture the header read by Web3 before finalization can remove its entry.
+                // The execution-stamped header used for payload building can differ from it.
+                try
+                {
+                    announcedHead = m_delegate->unfinalizedAnnouncedHeader(head->hash);
+                }
+                catch (...)
+                {
+                    BCOS_LOG(WARNING)
+                        << LOG_BADGE("OpEngineService")
+                        << LOG_DESC("cannot read announced header for newHeads")
+                        << LOG_KV("head", head->hash.abridged())
+                        << LOG_KV("error", boost::current_exception_diagnostic_information());
+                }
             }
             // Finalized advancing into the window: merge tip..F and prune side branches BEFORE
             // updating the tracker. Older canonical safe/finalized markers only update it.
@@ -261,6 +303,22 @@ OpEngineService<MemPoolType, GlobalStateStorageType, SchedulerType>::updateForkc
                 didFinalize = true;
             }
             outcome = m_tracker.applyForkchoice(resolved);
+            if (headChanged && announcedHead)
+            {
+                // Enqueue while serialized with tracker publication. The socket send is
+                // asynchronous, but another FCU cannot enqueue its event ahead of this one.
+                try
+                {
+                    m_headNotifier(std::move(announcedHead));
+                }
+                catch (...)
+                {
+                    BCOS_LOG(WARNING)
+                        << LOG_BADGE("OpEngineService") << LOG_DESC("cannot enqueue newHeads")
+                        << LOG_KV("head", head->hash.abridged())
+                        << LOG_KV("error", boost::current_exception_diagnostic_information());
+                }
+            }
         }
         if (outcome == ForkchoiceApplyResult::Rewind)
         {
