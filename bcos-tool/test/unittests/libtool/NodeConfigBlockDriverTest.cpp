@@ -114,6 +114,9 @@ constexpr auto c_followOffLane = "[debug] follow_devp2p requires executor.versio
 constexpr auto c_selfProduce = "[debug]\nenable=true\n";
 constexpr auto c_selfProduceOnV3 =
     "[debug] enable: executor.version >= 3 (the OP lane) does not support self-production";
+constexpr auto c_storageSecurity =
+    "[storage_security]\nenable=true\n"
+    "key_center_url=127.0.0.1:8080\ncipher_data_key=test-key\n";
 }  // namespace
 
 // v3 with no driver key at all: op-node drives it over the Engine API, which listens on the
@@ -152,6 +155,28 @@ BOOST_AUTO_TEST_CASE(v2V3WithOnlyEngineRpcServeItsListener)
             BOOST_CHECK_EQUAL(listener.batchRequestSizeLimit, 16);
         }
     }
+}
+
+BOOST_AUTO_TEST_CASE(storageSecurityIsRejectedForExecutorVersionAtLeastOne)
+{
+    constexpr auto reason = "storage_security.enable=true is unsupported for executor.version >= 1";
+    refuses(1, c_storageSecurity, reason);
+    refuses(1, std::string(c_storageSecurity) + c_selfProduce, reason);
+    refuses(2, c_storageSecurity, reason);
+    refuses(2, std::string(c_storageSecurity) + c_selfProduce, reason);
+    refuses(3, c_storageSecurity, reason);
+    refuses(3, std::string(c_storageSecurity) + c_followDevp2p, reason);
+
+    for (auto version : {1, 2, 3})
+    {
+        auto cfg = starts(version, "[storage_security]\nenable=false\n");
+        BOOST_CHECK(!cfg->storageSecurityEnable());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(storageSecurityIsAcceptedOnExecutorVersionZero)
+{
+    BOOST_CHECK(starts(0, c_storageSecurity)->storageSecurityEnable());
 }
 
 // v2 with no mode declaration in either file is the L1 EL: the Engine driver, the Engine

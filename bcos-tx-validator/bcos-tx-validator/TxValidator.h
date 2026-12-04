@@ -174,9 +174,9 @@ public:
 protected:
     /// Balance, nonce and code for @p sender. Balance comes from the scheduler's PENDING plane
     /// when a scheduler is bound and no PendingCostFn is, and from the committed ledger otherwise
-    /// (the budget charges the pool, which the pending plane may already have paid); nonce always
-    /// comes from the COMMITTED plane through Web3NonceChecker's cache. That split is what AIR
-    /// already does, and unifying it is a separate change.
+    /// (the budget charges the pool, which the pending plane may already have paid). Nonce comes
+    /// from the COMMITTED plane through Web3NonceChecker (the PBFT cache or the injected
+    /// committed-state reader on Engine/mempool lanes).
     ///
     /// `code` is left EMPTY on every path, so the EIP-3607 sender-is-an-EOA check cannot
     /// currently fire; the implementation states what filling it correctly would require.

@@ -894,7 +894,7 @@ task::Task<std::optional<AccountState>> TxValidator::readAccountState(std::strin
 {
     AccountState state;
 
-    // Committed plane, through the FIB-59 cache. A miss leaves nonce unset rather than 0: the
+    // Committed plane. A miss leaves the nonce unset rather than 0: the
     // nonce window declines to judge an unknown account, and collapsing the two would start
     // rejecting first-time senders whose nonce sits beyond the window measured from zero.
     // Balance is read regardless -- without a budget bound, an account absent from the committed
