@@ -175,8 +175,7 @@ int runAmopSub(AmopTransport& _transport, Args const& _args, std::ostream& _out,
             std::lock_guard<std::mutex> lock(state->mutex);
             state->closed = true;  // no reply starts after this (the callback replies under it)
         }
-        // the process exits right after this returns: a reply still queued behind another
-        // write on the session would die with the connection and the publisher time out
+        // Let queued and in-flight replies finish before the process exits.
         _transport.drainReplies(c_amopReplyDrainLimit);
         return _code;
     };

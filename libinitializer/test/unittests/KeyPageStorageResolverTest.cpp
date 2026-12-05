@@ -4,9 +4,17 @@
  */
 
 #include "libinitializer/KeyPageStorageResolver.h"
+#include <bcos-framework/ledger/OpForkScheduleMetadata.h>
 #include <bcos-framework/storage/Serialize.h>
+#include <bcos-framework/testutils/faker/FakeBlock.h>
+#include <bcos-ledger/Ledger.h>
+#include <bcos-ledger/LedgerMethods.h>
 #include <bcos-storage/RocksDBStorage.h>
+#include <bcos-storage/RocksDBStorage2.h>
+#include <bcos-storage/StateKVResolver.h>
 #include <bcos-table/src/KeyPageStorage.h>
+#include <bcos-table/src/StateStorageFactory.h>
+#include <bcos-task/Wait.h>
 #include <bcos-tool/Exceptions.h>
 #include <rocksdb/db.h>
 #include <boost/property_tree/ini_parser.hpp>
@@ -28,6 +36,9 @@ namespace
 {
 std::atomic_uint64_t fixtureCounter{0};
 
+using FlatStorage = storage2::rocksdb::RocksDBStorage2<executor_v1::StateKey, storage::Entry,
+    storage2::rocksdb::StateKeyResolver, storage2::rocksdb::StateValueResolver>;
+
 struct ConfigProbe : tool::NodeConfig
 {
     using tool::NodeConfig::loadStorageConfig;
@@ -47,8 +58,13 @@ struct ResolverFixture
     {
         std::filesystem::remove_all(dir);
         std::filesystem::create_directories(dir);
+        openDatabase(true);
+    }
+
+    void openDatabase(bool createIfMissing)
+    {
         rocksdb::Options options;
-        options.create_if_missing = true;
+        options.create_if_missing = createIfMissing;
         rocksdb::DB* raw = nullptr;
         auto status = rocksdb::DB::Open(options, dir.string(), &raw);
         BOOST_REQUIRE(status.ok());
@@ -63,6 +79,13 @@ struct ResolverFixture
         storage.reset();
         db.reset();
         std::filesystem::remove_all(dir);
+    }
+
+    void reopenDatabase()
+    {
+        storage.reset();
+        db.reset();
+        openDatabase(false);
     }
 
     void put(std::string const& key, std::string const& value)
@@ -88,6 +111,28 @@ struct ResolverFixture
     KeyPageSizeResolution resolve(ConfigProbe& config)
     {
         return resolveKeyPageSize(config, *storage, *db);
+    }
+
+    void buildEngineGenesis(ledger::Ledger& chain, int executorVersion)
+    {
+        ledger::GenesisConfig genesis;
+        genesis.m_executorVersion = executorVersion;
+        genesis.m_compatibilityVersion = ledger::ETHEREUM_LANE_COMPATIBILITY_VERSION;
+        genesis.m_chainID = "901";
+        genesis.m_web3ChainID = "901";
+        genesis.m_groupID = "group0";
+        genesis.m_consensusType = std::string(ledger::PBFT_CONSENSUS_TYPE);
+        genesis.m_txGasLimit = 3000000000;
+        genesis.m_isAuthCheck = false;
+        if (executorVersion == ledger::OPSTACK_EXECUTOR_VERSION)
+        {
+            genesis.m_opForkSchedule = ledger::OpForkSchedule{
+                .m_jovianTime = 1764691201, .m_karstTime = ledger::c_opForkTimeUnset};
+        }
+        ledger::LedgerConfig config;
+        config.setBlockNumber(0);
+        config.setBlockTxCountLimit(0);
+        BOOST_REQUIRE(task::syncWait(ledger::buildGenesisBlock(chain, genesis, config)));
     }
 
     std::filesystem::path dir =
@@ -125,12 +170,21 @@ BOOST_FIXTURE_TEST_CASE(legacyPageUsesConfiguredOrHistoricalDefaultSize, Resolve
     BOOST_CHECK_EQUAL(configured.source, "config-verified");
     BOOST_CHECK_EQUAL(configured.tablesExamined, 1);
 
+    reopenDatabase();
     ConfigProbe restarted;
     loadStorage(restarted, "");
     auto detected = resolve(restarted);
     BOOST_CHECK_EQUAL(detected.value, 10240);
     BOOST_CHECK_EQUAL(detected.source, "detection");
     BOOST_CHECK_EQUAL(detected.tablesExamined, 1);
+
+    storage::StateStorageFactory factory(restarted.keyPageSize());
+    auto view = factory.createStateStorage(
+        storage, static_cast<uint32_t>(protocol::BlockVersion::V3_0_VERSION), true, false);
+    auto [error, entry] = view->getRow("t_page", "name");
+    BOOST_REQUIRE(!error);
+    BOOST_REQUIRE(entry.has_value());
+    BOOST_CHECK_EQUAL(entry->get(), "payload");
 
     ConfigProbe restartedAgain;
     loadStorage(restartedAgain, "");
@@ -171,6 +225,103 @@ BOOST_FIXTURE_TEST_CASE(missingConfigOnPlainDataUsesZero, ResolverFixture)
     auto skipped = resolve(explicitZero);
     BOOST_CHECK_EQUAL(skipped.source, "config-skipped");
     BOOST_CHECK_EQUAL(skipped.tablesExamined, 0);
+}
+
+BOOST_FIXTURE_TEST_CASE(ethSidecarsReadThroughDefaultStorageViewAfterReopen, ResolverFixture)
+{
+    auto factory = createBlockFactory(createNormalCryptoSuite());
+    const std::string withdrawals{"\xc3\x01\x02\x03", 4};
+    const std::string blobs{"\xc3\x04\x05\x06", 4};
+    {
+        ConfigProbe config;
+        loadStorage(config, "");
+        BOOST_REQUIRE_EQUAL(resolve(config).value, 0);
+        ledger::Ledger chain(factory, storage, 1);
+        buildEngineGenesis(chain, ledger::ETHEREUM_EXECUTOR_VERSION);
+
+        FlatStorage flat(*db);
+        storage::Entry withdrawalsRow;
+        withdrawalsRow.set(withdrawals);
+        task::syncWait(
+            storage2::writeOne(flat, executor_v1::StateKey{ledger::SYS_NUMBER_2_WITHDRAWALS, "5"},
+                std::move(withdrawalsRow)));
+        storage::Entry blobRow;
+        blobRow.set(blobs);
+        task::syncWait(storage2::writeOne(
+            flat, executor_v1::StateKey{ledger::SYS_NUMBER_2_BLOBS, "5"}, std::move(blobRow)));
+    }
+
+    reopenDatabase();
+    ConfigProbe config;
+    loadStorage(config, "");
+    BOOST_REQUIRE_EQUAL(resolve(config).value, 0);
+    ledger::Ledger chain(factory, storage, 1);
+    chain.setKeyPageSize(config.keyPageSize());
+    auto view = chain.getStateStorage();
+    const auto storedWithdrawals = task::syncWait(
+        storage2::readOne(*view, executor_v1::StateKeyView{ledger::SYS_NUMBER_2_WITHDRAWALS, "5"}));
+    const auto storedBlobs = task::syncWait(
+        storage2::readOne(*view, executor_v1::StateKeyView{ledger::SYS_NUMBER_2_BLOBS, "5"}));
+    BOOST_REQUIRE(storedWithdrawals.has_value());
+    BOOST_REQUIRE(storedBlobs.has_value());
+    BOOST_CHECK_EQUAL(storedWithdrawals->get(), withdrawals);
+    BOOST_CHECK_EQUAL(storedBlobs->get(), blobs);
+}
+
+BOOST_FIXTURE_TEST_CASE(opBootValidatesDefaultStorageViewAfterReopen, ResolverFixture)
+{
+    auto factory = createBlockFactory(createNormalCryptoSuite());
+    {
+        ConfigProbe config;
+        loadStorage(config, "");
+        BOOST_REQUIRE_EQUAL(resolve(config).value, 0);
+        ledger::Ledger chain(factory, storage, 1);
+        buildEngineGenesis(chain, ledger::OPSTACK_EXECUTOR_VERSION);
+    }
+
+    reopenDatabase();
+    ConfigProbe config;
+    loadStorage(config, "");
+    BOOST_REQUIRE_EQUAL(resolve(config).value, 0);
+    ledger::Ledger chain(factory, storage, 1);
+    chain.setKeyPageSize(config.keyPageSize());
+    const auto genesis = task::syncWait(ledger::getBlockData(chain, 0, ledger::HEADER));
+    BOOST_REQUIRE(genesis);
+    const auto genesisHash = genesis->blockHeader()->hash();
+    auto bootRead = [&](const crypto::HashType& declaredGenesisHash) {
+        return task::syncWait(ledger::readValidatedOpForkScheduleMetadataForBoot(
+            *chain.getStateStorage(), *factory, declaredGenesisHash));
+    };
+    const auto metadata = bootRead(genesisHash);
+    BOOST_REQUIRE(metadata.has_value());
+    BOOST_CHECK_EQUAL(metadata->schedule, "0:isthmus,1764691201:jovian");
+    BOOST_CHECK_EQUAL(metadata->genesisHash, genesisHash);
+
+    const crypto::HashType wrongGenesisHash{std::string(64, 'b'), crypto::HashType::FromHex};
+    BOOST_CHECK_EXCEPTION(
+        (void)bootRead(wrongGenesisHash), ledger::InvalidOpForkSchedule, [](const auto& error) {
+            return std::string_view(error.what())
+                .contains("op fork schedule genesis binding mismatch");
+        });
+
+    FlatStorage flat(*db);
+    storage::Entry incorrectHash;
+    incorrectHash.set(std::string(64, 'a'));
+    task::syncWait(storage2::writeOne(flat,
+        executor_v1::StateKey{ledger::SYS_OP_CHAIN_METADATA, ledger::OP_FORK_SCHEDULE_HASH_KEY},
+        std::move(incorrectHash)));
+    BOOST_CHECK_EXCEPTION(
+        (void)bootRead(genesisHash), ledger::InvalidOpForkSchedule, [](const auto& error) {
+            return std::string_view(error.what()).contains("op fork schedule hash mismatch");
+        });
+
+    for (auto key : {ledger::OP_FORK_SCHEDULE_KEY, ledger::OP_FORK_SCHEDULE_HASH_KEY,
+             ledger::OP_FORK_SCHEDULE_GENESIS_KEY})
+    {
+        task::syncWait(
+            storage2::removeOne(flat, executor_v1::StateKey{ledger::SYS_OP_CHAIN_METADATA, key}));
+    }
+    BOOST_CHECK(!bootRead(genesisHash).has_value());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

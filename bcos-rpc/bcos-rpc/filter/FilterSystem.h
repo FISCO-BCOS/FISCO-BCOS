@@ -93,7 +93,10 @@ public:
 
     // web3jsonrpc
     task::Task<std::string> newBlockFilter() { co_return co_await newBlockFilter(m_group); }
-    task::Task<std::string> newPendingTxFilter() { co_return co_await newPendingTxFilter(m_group); }
+    task::Task<std::string> newPendingTxFilter()
+    {
+        return newPendingTxFilter(m_group, /*web3=*/true);
+    }
     task::Task<std::string> newFilter(FilterRequest::Ptr params)
     {
         co_return co_await newFilter(m_group, params);
@@ -129,6 +132,8 @@ public:
     void cleanUpExpiredFilters();
 
 protected:
+    task::Task<std::string> newPendingTxFilter(std::string_view groupId, bool web3);
+
     bool uninstallFilterImpl(std::string_view groupId, u256 filterID)
     {
         if (decltype(m_filters)::WriteAccessor accessor;
@@ -185,8 +190,7 @@ protected:
     using FilterMap = BucketMap<filter::KeyType, Filter::Ptr, std::hash<filter::KeyType>>;
 
     uint64_t m_filterTimeout = FILTER_DEFAULT_EXPIRATION_TIME;
-    // Paging step for the streaming filter paths (getBlockChangeImpl / getPendingTxChangeImpl /
-    // getLogChangeImpl). Each poll advances the cursor by this many blocks.
+    // Paging step for filters that scan blocks. Each poll advances by up to this many blocks.
     int64_t m_maxBlockProcessPerReq = 10;
     // Range cap for the one-shot paths (eth_getLogs / eth_getFilterLogs / legacy getLogs), which
     // have no cursor and therefore reject a wider request instead of paging it. Kept modest on

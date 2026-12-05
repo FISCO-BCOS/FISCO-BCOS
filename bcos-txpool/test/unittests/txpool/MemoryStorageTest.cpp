@@ -613,6 +613,15 @@ BOOST_AUTO_TEST_CASE(VerifyAndSubmitTransactionValidationChain)
                       protocol::BlockNumber) -> task::Task<std::optional<ledger::StorageState>> {
             co_return std::nullopt;
         });
+    // The committed-balance read goes through the balance row alone (TxValidator reads
+    // ACCOUNT_TABLE_FIELDS::BALANCE with getStorageAt, not getStorageState); an unstubbed
+    // FakeIt call throws a std::string (FakeIt-boost) or crashed outright on the x64 CI leg,
+    // neither of which is an admission verdict, so answer "no row" here as well.
+    fakeit::When(Method(mockLedger, getStorageAt))
+        .AlwaysDo([](std::string_view, std::string_view,
+                      protocol::BlockNumber) -> task::Task<std::optional<storage::Entry>> {
+            co_return std::nullopt;
+        });
 
     auto configWithSig = makeConfig(true);
     MemoryStorage storageWithSig(configWithSig, *ioServicePool->getIOService());
@@ -1300,6 +1309,7 @@ BOOST_AUTO_TEST_CASE(proposalVerificationReadsNothingFromTheLedger)
     auto systemConfigReads = std::make_shared<std::atomic<int>>(0);
     auto storageStateReads = std::make_shared<std::atomic<int>>(0);
     auto blockNumberReads = std::make_shared<std::atomic<int>>(0);
+    auto storageAtReads = std::make_shared<std::atomic<int>>(0);
     fakeit::When(Method(mockLedger, getSystemConfigByKey))
         .AlwaysDo([systemConfigReads](std::string_view) -> task::Task<ledger::SystemConfigEntry> {
             ++(*systemConfigReads);
@@ -1322,6 +1332,14 @@ BOOST_AUTO_TEST_CASE(proposalVerificationReadsNothingFromTheLedger)
                 co_return -1;
             }();
         });
+    // The validator's own account read is the balance row (getStorageAt); it must throw too,
+    // or "every ledger read throws" above stops being true of the read that is actually made.
+    fakeit::When(Method(mockLedger, getStorageAt))
+        .AlwaysDo([storageAtReads](std::string_view, std::string_view,
+                      protocol::BlockNumber) -> task::Task<std::optional<storage::Entry>> {
+            ++(*storageAtReads);
+            throw std::runtime_error("storage unavailable");
+        });
 
     auto cryptoSuite = std::make_shared<bcos::crypto::CryptoSuite>(
         std::make_shared<Keccak256>(), std::make_shared<Secp256k1Crypto>(), nullptr);
@@ -1335,6 +1353,7 @@ BOOST_AUTO_TEST_CASE(proposalVerificationReadsNothingFromTheLedger)
     BOOST_CHECK_EQUAL(systemConfigReads->load(), 0);
     BOOST_CHECK_EQUAL(storageStateReads->load(), 0);
     BOOST_CHECK_EQUAL(blockNumberReads->load(), 0);
+    BOOST_CHECK_EQUAL(storageAtReads->load(), 0);
 }
 
 // The pool path's counterpart. Unlike proposal verification, pool admission of a Web3 transaction

@@ -884,6 +884,18 @@ void NodeConfig::validateL2Invariants()
     }
 }
 
+void NodeConfig::validateStorageSecurityForExecutorVersion(
+    int executorVersion, std::string_view source) const
+{
+    if (executorVersion >= 1 && m_storageSecurityEnable)
+    {
+        BOOST_THROW_EXCEPTION(
+            InvalidConfig() << errinfo_comment("storage_security.enable=true is unsupported for " +
+                                               std::string(source) +
+                                               " >= 1: block commits write unencrypted rows"));
+    }
+}
+
 // Cross-file invariants: config.ini settings whose legality depends on the lane
 // (config.genesis executor.version) or on genesis sections. This hook reads BOTH files'
 // members, so it must run after both are loaded: the node initializers call it explicitly.
@@ -894,6 +906,7 @@ void NodeConfig::validateELModeInvariants() const
 {
     auto const driver = blockDriver();
     auto const lane = laneForExecutorVersion(m_genesisConfig.m_executorVersion);
+    validateStorageSecurityForExecutorVersion(m_genesisConfig.m_executorVersion);
     // Both v2 drivers (Engine and DebugSelfProduce) build and verify every block through
     // EthereumBlockVerifier (Initializer injects it into the EngineService), which derives the
     // EVM revision and the header rules from the block timestamp against [fork_timestamps];
@@ -1272,6 +1285,9 @@ void NodeConfig::loadWeb3RpcConfig(boost::property_tree::ptree const& _pt)
         batch_request_size_limit=8
         ;request body size limit for web3 rpc, default is 10MB
         request_body_size_limit=10240000
+        ; node-local gas budget for eth_call and eth_estimateGas simulated transactions
+        ; Eth and Op executors enforce this cap during execution
+        ; gas_cap=50000000
         ; cors config for web3 rpc
         enable_cors=true
         cors_allow_credentials=true
@@ -1313,6 +1329,20 @@ void NodeConfig::loadWeb3RpcConfig(boost::property_tree::ptree const& _pt)
     const bool enableWeb3Rpc = _pt.get<bool>("web3_rpc.enable", false);
     const int batchRequestSizeLimit = _pt.get<int>("web3_rpc.batch_request_size_limit", 8);
     const int requestBodySizeLimit = _pt.get<int>("web3_rpc.request_body_size_limit", 10240000);
+    auto gasCap = DEFAULT_WEB3_RPC_GAS_CAP;
+    if (auto configuredGasCap = _pt.get_optional<std::string>("web3_rpc.gas_cap"))
+    {
+        // RPC dry-run gas enters the executor and EVMC as a signed 64-bit value.
+        auto const parsed = ledger::parseConfigUint64(*configuredGasCap,
+            {.maxValue = static_cast<uint64_t>(std::numeric_limits<int64_t>::max())});
+        if (!parsed.value || *parsed.value == 0)
+        {
+            BOOST_THROW_EXCEPTION(InvalidConfig() << errinfo_comment(
+                                      "web3_rpc.gas_cap must be a positive decimal gas amount "
+                                      "no greater than 9223372036854775807"));
+        }
+        gasCap = *parsed.value;
+    }
     const bool enableCors = _pt.get<bool>("web3_rpc.enable_cors", true);
     const bool corsAllowCredentials = _pt.get<bool>("web3_rpc.cors_allow_credentials", true);
     const std::string corsAllowedOrigins =
@@ -1339,6 +1369,7 @@ void NodeConfig::loadWeb3RpcConfig(boost::property_tree::ptree const& _pt)
     m_web3MaxBlockRange = maxBlockRange;
     m_web3BatchRequestSizeLimit = batchRequestSizeLimit;
     m_web3HttpBodySizeLimit = requestBodySizeLimit;
+    m_web3GasCap = gasCap;
     m_web3EnableCors = enableCors;
     m_web3CorsAllowedOrigins = corsAllowedOrigins;
     m_web3CorsAllowedMethods = corsAllowedMethods;
@@ -1362,7 +1393,7 @@ void NodeConfig::loadWeb3RpcConfig(boost::property_tree::ptree const& _pt)
                          << LOG_KV("maxProcessBlock", maxProcessBlock)
                          << LOG_KV("maxBlockRange", maxBlockRange)
                          << LOG_KV("batchRequestSizeLimit", batchRequestSizeLimit)
-                         << LOG_KV("enableCors", enableCors)
+                         << LOG_KV("gasCap", m_web3GasCap) << LOG_KV("enableCors", enableCors)
                          << LOG_KV("corsAllowedOrigins", corsAllowedOrigins)
                          << LOG_KV("corsAllowedMethods", corsAllowedMethods)
                          << LOG_KV("corsAllowedHeaders", corsAllowedHeaders)
@@ -1658,7 +1689,7 @@ void NodeConfig::loadEthereumConfig(boost::property_tree::ptree const& _pt)
                                                std::to_string(m_ethereumReorgWindow)));
     }
 
-    // Engine mempool sizing (EL mode only): capacity in transactions and per-transaction
+    // Engine mempool sizing (the L1 and OP lanes): capacity in transactions and per-transaction
     // lifetime in minutes. Validated on the signed parse like the neighbours — a negative
     // or zero value is a config error at load time, not a pool that silently never holds
     // (or never expires) a transaction.
@@ -2776,6 +2807,11 @@ void NodeConfig::loadLedgerConfig(boost::property_tree::ptree const& _genesisCon
             InvalidConfig() << errinfo_comment("Please set consensus.leader_period to positive!"));
     }
     m_ledgerConfig->setLeaderSwitchPeriod(consensusLeaderPeriod);
+    // An older genesis must reproduce block 0 even on a new node joining the chain.
+    auto const usesConfiguredLeaderPeriod =
+        !isEthereumLaneGenesis(_genesisConfig) &&
+        m_genesisConfig.m_compatibilityVersion >= protocol::BlockVersion::V3_18_0_VERSION;
+    m_genesisConfig.m_leaderSwitchPeriod = usesConfiguredLeaderPeriod ? consensusLeaderPeriod : 1;
     NodeConfig_LOG(INFO)
         << LOG_DESC("loadLedgerConfig") << LOG_KV("consensus_type", m_genesisConfig.m_consensusType)
         << LOG_KV("block_tx_count_limit", m_ledgerConfig->blockTxCountLimit())

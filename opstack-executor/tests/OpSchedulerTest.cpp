@@ -2310,12 +2310,8 @@ BOOST_AUTO_TEST_CASE(PendingStorageAtReadsTheCanonicalHeadChain)
     BOOST_CHECK_EQUAL(pendingNonce(), "0");
 }
 
-/// Admission's balance read (TxValidator::readAccountState -> getPendingStorageAt(BALANCE)) on
-/// the OP lane. Balances DO live in the flat plane here -- the genesis alloc import writes flat
-/// /apps/ rows (GenesisStateLoader.h) and the executor reads and writes them on the block's own
-/// view (EthereumState.h) -- so the committed row answers, and the unfinalized window's row wins
-/// over it just as for the nonce. Pinned because the "MPT only" comments on coCallLatest read as if
-/// this plane were empty; the L1Cost admission row depends on this value being the executed one.
+/// OP balances live in flat /apps/ rows. getPendingStorageAt reads the selected head's
+/// balance from the unfinalized window or the finalized balance when no head is selected.
 BOOST_AUTO_TEST_CASE(PendingStorageAtServesTheOpLaneBalanceFromTheFlatPlane)
 {
     Fixture f;

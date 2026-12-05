@@ -29,9 +29,9 @@ using namespace bcos::rpc;
 bcos::rpc::Web3JsonRpcImpl::Web3JsonRpcImpl(std::string const& _groupId,
     uint32_t _batchRequestSizeLimit, bcos::rpc::GroupManager::Ptr const& _groupManager,
     FilterSystem::Ptr filterSystem, bool syncTransaction, bool _enableOPEngine,
-    bool _enableMinerApi, bool _enableDebugApi, bool _enableTraceApi)
-  : m_endpoints(
-        _groupManager->getNodeService(_groupId, ""), std::move(filterSystem), syncTransaction),
+    bool _enableMinerApi, bool _enableDebugApi, bool _enableTraceApi, uint64_t gasCap)
+  : m_endpoints(_groupManager->getNodeService(_groupId, ""), std::move(filterSystem),
+        syncTransaction, gasCap),
     m_endpointsMapping(_enableOPEngine, _enableMinerApi, _enableDebugApi, _enableTraceApi),
     m_batchRequestSizeLimit(_batchRequestSizeLimit)
 {

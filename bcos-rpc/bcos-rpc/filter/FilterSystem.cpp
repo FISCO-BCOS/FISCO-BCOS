@@ -1,6 +1,7 @@
 #include "bcos-rpc/filter/FilterSystem.h"
 #include "bcos-rpc/jsonrpc/Common.h"
 #include <bcos-framework/protocol/ReceiptBlockPosition.h>
+#include <bcos-mempool/MemPoolImpl.h>
 #include <bcos-rlp-protocol/BlockHeaderHash.h>
 #include <optional>
 #include <utility>
@@ -119,7 +120,20 @@ task::Task<std::string> FilterSystem::newBlockFilter(std::string_view groupId)
 
 task::Task<std::string> FilterSystem::newPendingTxFilter(std::string_view groupId)
 {
+    return newPendingTxFilter(groupId, /*web3=*/false);
+}
+
+task::Task<std::string> FilterSystem::newPendingTxFilter(std::string_view groupId, bool web3)
+{
     auto nodeService = getNodeService(groupId, "newPendingTxFilter");
+    if (web3 && nodeService->executorVersion() >= ledger::ETHEREUM_EXECUTOR_VERSION)
+    {
+        auto filter = std::make_shared<Filter>(
+            PendingTransactionsSubscription, 0, nullptr, false, 0, groupId);
+        auto* pool = nodeService->memPool();
+        filter->setPendingAdmissionCursor(pool ? pool->pendingAdmissionCursor() : 0);
+        co_return toQuantity(insertFilter(filter));
+    }
     auto latestBlockNumber = co_await pollingTip(*nodeService);
     auto filter = std::make_shared<Filter>(
         PendingTransactionsSubscription, 0, nullptr, false, latestBlockNumber + 1, groupId);
@@ -219,6 +233,36 @@ task::Task<Json::Value> FilterSystem::getPendingTxChangeImpl(
     std::string_view groupId, Filter::Ptr filter)
 {
     auto nodeService = getNodeService(groupId, "getPendingTxChangeImpl");
+    if (auto const cursor = filter->pendingAdmissionCursor())
+    {
+        auto* pool = nodeService->memPool();
+        Json::Value changes(Json::arrayValue);
+        if (!pool)
+        {
+            co_return changes;
+        }
+        auto const hashes = pool->pendingAdmissions(*cursor);
+        if (!hashes)
+        {
+            if (filter->pendingAdmissionCursor() != cursor)
+            {
+                co_return changes;
+            }
+            BOOST_THROW_EXCEPTION(JsonRpcException(
+                InvalidParamsCode(), "pending transaction filter history expired"));
+        }
+        for (auto const& hash : *hashes)
+        {
+            changes.append(hash.hexPrefixed());
+        }
+        // Concurrent polls of one filter may read the same page. Only the poll that advances
+        // this cursor publishes the hashes, independently of other filters' cursors.
+        if (!filter->advancePendingAdmissionCursor(*cursor, *cursor + hashes->size()))
+        {
+            co_return Json::Value(Json::arrayValue);
+        }
+        co_return changes;
+    }
     auto latestBlockNumber = co_await pollingTip(*nodeService);
     auto startBlockNumber = filter->startBlockNumber();
     if (latestBlockNumber < startBlockNumber)

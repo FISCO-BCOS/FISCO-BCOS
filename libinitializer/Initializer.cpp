@@ -27,6 +27,7 @@
 #include "Initializer.h"
 #include "AuthInitializer.h"
 #include "BfsInitializer.h"
+#include "CommittedNonceReader.h"
 #include "EngineServiceInitializer.h"
 #include "EthereumBlockHashLookup.h"
 #include "EthereumSyncInitializer.h"
@@ -362,9 +363,9 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
     // evaluated at the chain head's timestamp — LedgerConfigState is republished with every
     // committed block (MultiVersionScheduler's commitBlock wrapper, the engine services' commit
     // lanes, and the devp2p sync loop in EthereumSyncInitializer) and carries the head header's
-    // millisecond timestamp. OP (executor_version>=3) keeps ChainKind::L2 (no fee market, blobs
-    // refused) while applying the same capacity/lifetime/per-sender bounds; older versions keep
-    // the unbounded L2 pool defaults.
+    // millisecond timestamp. The OP lane (executor_version >= 3) runs the same fee market
+    // without blob transactions and sizes the pool from the same keys; the FISCO lanes keep
+    // the default pool (no fee market, blobs refused, first come first served).
     bcos::txpool::MemPoolConfig memPoolConfig;
     if (m_executorVersion == bcos::ledger::ETHEREUM_EXECUTOR_VERSION)
     {
@@ -387,10 +388,10 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
             };
         }
     }
-    else if (m_executorVersion >= bcos::ledger::OPSTACK_EXECUTOR_VERSION)
+    else if (bcos::ledger::isOpLaneVersion(m_executorVersion))
     {
-        // OP keeps pooled txs through L1 finality for rewind; bound the pool so finality stalls
-        // cannot grow it without limit while keeping ChainKind::L2 (no blobs / no L1 replacement).
+        // OP keeps pooled txs through finality for rewinds. Bound their retention.
+        memPoolConfig.chainKind = bcos::txpool::ChainKind::Op;
         memPoolConfig.capacity = m_nodeConfig->ethereumMempoolCapacity();
         memPoolConfig.txLifetimeMs = m_nodeConfig->ethereumMempoolTxLifetimeMinutes() * 60 * 1000;
         memPoolConfig.maxTxsPerSender = m_nodeConfig->ethereumMempoolMaxTxsPerSender();
@@ -1104,17 +1105,19 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
     // the RPC entry judges a transaction against this validator and then reserves its
     // (sender, nonce) with MemPoolImpl::tryAdd.
     //
-    // No pool nonce checker: those two checks are the BCOS transaction's replay protection,
-    // and these modes carry Web3 transactions only. The Web3 nonce checker supplies the
-    // non-OP committed nonce cache. Nothing here calls updateNonceCache,
-    // which is the txpool's commit-time hook, so that cache is only ever raised by its own
-    // storage misses. The effect is a lower bound that can lag behind the chain: a
-    // transaction reusing an already-executed nonce is admitted here and refused at
-    // execution. That is where it was refused before this validator was wired, when the
-    // path checked no nonce at all. OP admission reads the nonce from its selected head view.
+    // These modes carry only Web3 transactions, so they omit the BCOS replay-protection
+    // checker. Non-OP mempool lanes (Eth EL and v1 DebugSelfProduce) have no txpool
+    // commit-time updateNonceCache hook, so they read the committed NONCE from GlobalStateStorage's
+    // LRU-backed committed view (following both advances and rollbacks).
+    // OP admission reads the nonce from its selected canonical head view.
     if (blockDriver == bcos::tool::BlockDriver::DebugSelfProduce || m_nodeConfig->servesEngineApi())
     {
-        auto web3NonceChecker = std::make_shared<bcos::txvalidator::Web3NonceChecker>(m_ledger);
+        auto nonceReader =
+            m_executorVersion < bcos::ledger::OPSTACK_EXECUTOR_VERSION ?
+                makeCommittedNonceReader(m_globalStateStorageInitializer, m_executorVersion) :
+                bcos::txvalidator::Web3NonceChecker::CommittedNonceReader{};
+        auto web3NonceChecker =
+            std::make_shared<bcos::txvalidator::Web3NonceChecker>(m_ledger, std::move(nonceReader));
         // executor_version==2 (the pure-Ethereum executor): admission must match the pool —
         // blob transactions are let through instead of refused. A v2 genesis additionally
         // bounds them by the same schedule the mempool enforces; executor_version 2 under
