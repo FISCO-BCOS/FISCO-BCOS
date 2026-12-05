@@ -182,6 +182,9 @@ public:
     // finds (init Phase 3). Default false: the scan is skipped entirely (only a hint is
     // logged — counting the garbage would itself cost the full-table scan).
     bool mptPruneSweepGarbage() const;
+    // Whether a full reachability rebuild is explicitly allowed. Default false: refuse it with
+    // an actionable error instead of allocating a large temporary map at startup.
+    bool mptPruneAllowRebuild() const;
     // One-shot offline hex→binary account-table migration at boot
     // ([storage] migrate_account_tables_to_binary, default false). Safe to leave on: once the
     // layout flag in the state DB says "bin" the boot skips the scan entirely.
@@ -365,10 +368,8 @@ public:
     // EthereumBlockVerifier. Defaults to the Ethereum mainnet deposit contract.
     bcos::Address const& ethereumDepositContractAddress() const;
     // EL shallow-reorg window ([ethereum] reorg_window in config.ini): how many committed
-    // blocks a reorg may rewind. Every commit journals its pre-block flat-state values
-    // (EthereumChainRollback.h) so the chain can roll back up to this depth. Requires
-    // storage.mpt_prune_window to be -1 or >= this value (validated in
-    // validateELModeInvariants). Default 256.
+    // blocks a reorg may rewind. Every commit journals absolute pre-block values, including
+    // complete MPT rows, so rollback restores both flat and pruning state. Default 256.
     std::int64_t ethereumReorgWindow() const;
     // Ethereum-lane (L1 and OP) engine mempool sizing ([ethereum] mempool_capacity /
     // mempool_tx_lifetime_minutes in config.ini): how many transactions the in-process
@@ -614,6 +615,8 @@ private:
     // booting. Default off — the boot skips the scan entirely and only logs a hint (counting
     // the garbage would itself cost the full-table scan).
     bool m_mptPruneSweepGarbage = false;
+    // Permit full reachability rebuilds during startup recovery.
+    bool m_mptPruneAllowRebuild = false;
     // One-shot boot-time migration of the account tables to the binary encoding
     // (libinitializer/AccountTableMigration). Hex-only executor lanes refuse it at boot.
     bool m_migrateAccountTablesToBinary = false;

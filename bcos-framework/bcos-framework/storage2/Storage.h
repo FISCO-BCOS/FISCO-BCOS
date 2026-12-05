@@ -53,6 +53,28 @@ constexpr inline struct DELETED_TYPE
 template <class Value>
 using StorageValueType = std::variant<NOT_EXISTS_TYPE, DELETED_TYPE, Value>;
 
+/// Whether range() yields one globally ordered key sequence. Sharded concurrent memory
+/// backends are ordered inside each bucket but not across the whole keyspace.
+template <class Storage>
+inline constexpr bool kGloballyOrderedStorage = [] {
+    if constexpr (requires {
+                      Storage::withOrdered;
+                      Storage::withConcurrent;
+                  })
+    {
+        return Storage::withOrdered && !Storage::withConcurrent;
+    }
+    else if constexpr (requires { Storage::withOrdered; })
+    {
+        return Storage::withOrdered;
+    }
+    else if constexpr (requires { Storage::withConcurrent; })
+    {
+        return !Storage::withConcurrent;
+    }
+    return true;
+}();
+
 template <class Invoke>
 using ReturnType = typename task::AwaitableReturnType<Invoke>;
 

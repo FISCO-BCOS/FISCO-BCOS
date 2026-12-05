@@ -25,7 +25,7 @@
 #include <bcos-framework/protocol/BlockFactory.h>
 #include <bcos-framework/storage2/Storage.h>
 #include <bcos-ledger/LedgerMethods.h>
-#include <bcos-storage/MPTNodeReadStorage.h>
+#include <bcos-ledger/mpt/MPTNodeReadStorage.h>
 #include <bcos-utilities/Common.h>
 #include <array>
 #include <memory>

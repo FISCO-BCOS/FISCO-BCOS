@@ -138,12 +138,8 @@ private:
         protocol::Block::Ptr m_block;
         bool m_sysBlock{};
         /// Engaged when the block was executed with an MPT state root (shouldBuildMPT).
-        /// CommitObserver payload ONLY: coCommitBlock hands the whole delta to the observer
-        /// after the merge lands. Nothing else reads it — node PERSISTENCE goes through the
-        /// block's mutable layer into mergeBackStorage as ordinary state rows
-        /// (MPTNodeStorage.h), and the NEXT block reads its parent root from the published
-        /// header row, not from here (buildMPTStateRoot), so this field is not a channel any
-        /// consensus-path data flows through.
+        /// Execution finalizes pruning rows into the block's mutable layer; commit merges layers
+        /// in FIFO order and uses the delta only for post-commit notification.
         std::optional<ledger::mpt::MPTDeltaLayer> m_mptDelta;
         /// elapsed ms of this block's execution; the commit-time BlockStat prints it
         int64_t m_executeMs{-1};
@@ -151,23 +147,12 @@ private:
     std::deque<std::shared_ptr<ExecuteResult>> m_results;
     std::mutex m_resultsMutex;
 
-    /// Post-commit hook over each MPT block's node delta — the pathdb pruning seam
-    /// (CommitObserver.h). Defaults to the no-op observer; replaced via setMPTCommitObserver.
-    /// Written at wiring time (setMPTCommitObserver) and reset to the no-op observer at stop()
-    /// time (resetMPTCommitObserver, under a BLOCKING m_commitMutex lock); read only on the
-    /// commit path, which runs under m_commitMutex from beginning to end. The execute path
-    /// never dereferences the pointer: buildMPTStateRoot's needsRefCountDeltas query reads the
-    /// m_trackRefCounts snapshot below instead (needsRefCountDeltas() is a constant per
-    /// observer, so caching it loses nothing). std::atomic<std::shared_ptr> would be the
-    /// direct answer but libc++ (Apple Clang) still lacks the C++20 specialization.
+    /// Pruning observer used at execution finalization and post-commit notification. Written at
+    /// wiring time and reset only after stop() excludes both execute and commit paths.
     std::shared_ptr<ledger::mpt::CommitObserver> m_mptCommitObserver =
         std::make_shared<ledger::mpt::NoopCommitObserver>();
 
-    /// Copy of m_mptCommitObserver->needsRefCountDeltas(), maintained by set/reset alongside
-    /// the pointer. Read on the execute path (under m_executeMutex); written at wiring time
-    /// (before block flow starts) and under m_commitMutex at stop() time, so the atomic makes
-    /// the stop()-time store safe against an in-flight execute. A stale read only flips the
-    /// tally off one block early or late — the delta's consumers never read it either way.
+    /// Cached needsRefCountDeltas() flag for the MPT build itself.
     std::atomic<bool> m_trackRefCounts{false};
 
     /// executor_version=2 only (setEvmcRevisionSchedule): the dry-run calls stamp the revision
@@ -347,12 +332,8 @@ public:
         std::function<void(Error::Ptr, std::shared_ptr<scheduler::CallTrace>)> callback) override;
 
 
-    /// Restore the no-op observer. stop() calls this under a BLOCKING m_commitMutex lock, so it
-    /// returns only after any in-flight commit — the commit path is the only code that ever
-    /// dereferences the observer, and it does so while holding the same mutex — has finished.
-    /// The execute path's tally gate reads the atomic m_trackRefCounts flag instead of the
-    /// pointer, so it stays safe against this store. Afterwards every commit goes through the
-    /// no-op observer, so the pruning backend behind a previous observer can be torn down safely.
+    /// Restore the no-op observer after both execution and commit have stopped, so the pruning
+    /// backend behind the previous observer can be torn down safely.
     void resetMPTCommitObserver();
 
 

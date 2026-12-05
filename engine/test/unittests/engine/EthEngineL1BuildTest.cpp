@@ -27,15 +27,22 @@
 
 #include "libinitializer/EthereumBlockHashLookup.h"
 #include "libinitializer/ExternalPayloadVerifier.h"
+#include "libinitializer/GlobalStateStorageInitializer.h"
 
 #include <bcos-crypto/hash/Keccak256.h>
 #include <bcos-crypto/kzg/Kzg4844.h>
 #include <bcos-crypto/signature/secp256k1/Secp256k1Crypto.h>
 #include <bcos-framework/ledger/EVMAccount.h>
 #include <bcos-framework/testutils/faker/FakeLedger.h>
+#include <bcos-ledger/Ledger.h>
+#include <bcos-ledger/LedgerMethods.h>
 #include <bcos-ledger/mpt/Constants.h>
+#include <bcos-ledger/mpt/MPTPruner.h>
 #include <bcos-mempool/MemPoolImpl.h>
 #include <bcos-rlp-protocol/Web3Transaction.h>
+#include <bcos-storage/CheckpointRocksDBStorage.h>
+#include <bcos-storage/RocksDBStorage.h>
+#include <bcos-storage/StateKVResolver.h>
 #include <bcos-tars-protocol/protocol/TransactionReceiptFactoryImpl.h>
 #include <bcos-transaction-scheduler/EthereumBlockVerifier.h>
 #include <bcos-transaction-scheduler/SchedulerSerialImpl.h>
@@ -48,7 +55,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <memory>
+#include <random>
 #include <ranges>
 #include <string>
 #include <thread>
@@ -96,11 +105,11 @@ bcos::bytes el1bSign(bcos::rpc::Web3Transaction& w3, crypto::KeyPairInterface co
     return w3.encode();
 }
 
-task::Task<void> el1bFund(
-    RealGlobalStateBackendStorage& storage, evmc_address const& addr, u256 balance)
+task::Task<void> el1bFund(auto& storage, evmc_address const& addr, u256 balance)
 {
     using namespace bcos::ledger::account;
-    EVMAccount<RealGlobalStateBackendStorage> acc(storage, addr, nodeAddressTableMode());
+    EVMAccount<std::remove_reference_t<decltype(storage)>> acc(
+        storage, addr, nodeAddressTableMode());
     if (!co_await acc.exists())
     {
         co_await acc.create();
@@ -117,7 +126,7 @@ task::Task<u256> el1bBalance(Storage& storage, evmc_address const& addr)
     co_return co_await acc.balance();
 }
 
-void el1bWriteCurrentNumber(RealGlobalStateBackendStorage& backend, int64_t number)
+void el1bWriteCurrentNumber(auto& backend, int64_t number)
 {
     storage::Entry entry;
     entry.set(std::to_string(number));
@@ -128,8 +137,8 @@ void el1bWriteCurrentNumber(RealGlobalStateBackendStorage& backend, int64_t numb
 
 /// The number-keyed header row the EL build lane reads the parent Ethereum header from
 /// (updateForkchoice -> getBlockData(HEADER) -> EthBlockHeader(...).data()).
-void el1bSeedParentHeaderRow(RealGlobalStateBackendStorage& backend,
-    bcos::protocol::BlockFactory& blockFactory, protocol::EthBlockHeaderData const& parent)
+void el1bSeedParentHeaderRow(auto& backend, bcos::protocol::BlockFactory& blockFactory,
+    protocol::EthBlockHeaderData const& parent)
 {
     auto header = blockFactory.blockHeaderFactory()->createBlockHeader();
     header->setNumber(parent.number);
@@ -491,8 +500,7 @@ struct EL1BFaultNode
             /*commitObserver=*/nullptr, reorgWindow);
     }
 
-    /// Same seeding as EL1BNode::seedGenesis; the helpers take the base backend type,
-    /// which FaultyBackendStorage inherits.
+    /// Same seeding as EL1BNode::seedGenesis; the helpers accept any state backend.
     void seedGenesis(protocol::EthBlockHeaderData const& parent,
         std::vector<std::pair<evmc_address, u256>> const& funded)
     {
@@ -577,7 +585,7 @@ public:
 /// lane journals rollback rows and the fail-closed duplicate guard has a ledger row to
 /// answer from. Node B is the independent verifier. ledgerA is the failing-prewrite
 /// variant with its counter at 0 — a pure pass-through to El1bPersistingLedger until a
-/// test arms it (prewriteFaultRetryCommitsWithJournal), so every other test on this
+/// test arms it (prewriteFaultRetryWithJournal), so every other test on this
 /// fixture behaves identically to a plain persisting ledger.
 struct EL1BFaultFixture
 {
@@ -631,6 +639,149 @@ NewPayloadRequest el1bBuildWithdrawalPayload(auto& fixture, bcos::Address const&
     request.parentBeaconBlockRoot = data->parentBeaconBlockRoot;
     return request;
 }
+
+using EL1BRecoveryBackend = initializer::GlobalStateCheckpointStorage::Storage;
+using EL1BRecoveryPruner = ledger::mpt::MPTPruner<EL1BRecoveryBackend>;
+
+EL1BRecoveryPruner::StateRootLookup el1bRecoveryRootLookup(
+    std::shared_ptr<ledger::Ledger> const& ledger)
+{
+    return [ledger](protocol::BlockNumber number) -> task::Task<std::optional<h256>> {
+        auto block = co_await ledger::getBlockData(*ledger, number, ledger::HEADER);
+        co_return block ? std::optional<h256>{block->blockHeader()->stateRoot()} : std::nullopt;
+    };
+}
+
+struct EL1BRecoveryStorage : initializer::GlobalStateStorage
+{
+    using Base = initializer::GlobalStateStorage;
+    using Base::Base;
+
+    bool failNextPrewriteMerge = false;
+    unsigned landedMerges = 0;
+
+    task::Task<std::shared_ptr<MutableStorage>> mergeBackStorage(auto&... extraStorages)
+    {
+        if (failNextPrewriteMerge)
+        {
+            failNextPrewriteMerge = false;
+            BOOST_THROW_EXCEPTION(std::runtime_error{"injected prewrite merge failure"});
+        }
+        auto merged = co_await Base::mergeBackStorage(extraStorages...);
+        ++landedMerges;
+        co_return merged;
+    }
+
+    task::Task<std::shared_ptr<MutableStorage>> mergeBackStorage()
+    {
+        auto merged = co_await Base::mergeBackStorage();
+        ++landedMerges;
+        co_return merged;
+    }
+
+    size_t queuedDepth()
+    {
+        std::unique_lock lock(m_listMutex);
+        return m_storages.size();
+    }
+};
+
+struct EL1BPersistentNode
+{
+    explicit EL1BPersistentNode(std::string const& path)
+      : checkpointStorage(path),
+        cacheStorage(1),
+        storage(checkpointStorage, cacheStorage),
+        legacyStorage(std::make_shared<storage::RocksDBStorage>(
+            std::unique_ptr<::rocksdb::DB, std::function<void(::rocksdb::DB*)>>(
+                &storage.latestBackend().rocksDB(), [](::rocksdb::DB*) {}),
+            nullptr)),
+        cryptoSuite(bcos::test::createNormalCryptoSuite()),
+        blockFactory(bcos::test::createBlockFactory(cryptoSuite)),
+        ledger(std::make_shared<ledger::Ledger>(blockFactory, legacyStorage, 1)),
+        ioServicePool(std::make_shared<bcos::IOServicePool>(1, "el1bPersistent")),
+        scheduler(ioServicePool),
+        receiptFactory(cryptoSuite)
+    {
+        cacheStorage.setMaxCapacity(16 * 1024 * 1024);
+        auto* backend = &storage.latestBackend();
+        executor_v1::eth::BlockHashLookup lookup = [backend](
+                                                       int64_t blockNumber, int64_t currentHeight) {
+            return initializer::ethBlockHashLookupFromStorage(*backend, blockNumber, currentHeight);
+        };
+        executor =
+            std::make_shared<executor_v1::eth::EthereumExecutor>(receiptFactory, std::move(lookup));
+        pruner = std::make_shared<EL1BRecoveryPruner>(*backend, 2);
+        verifier = std::make_shared<EL1BVerifier>(
+            scheduler, *executor, *blockFactory, pruner, /*reorgWindow=*/2);
+    }
+
+    void seedGenesis(protocol::EthBlockHeaderData const& parent,
+        std::vector<std::pair<evmc_address, u256>> const& funded)
+    {
+        writeEthExecutorConfig(storage.latestBackend(), EVMC_CANCUN);
+        for (auto const& [address, balance] : funded)
+        {
+            task::syncWait(el1bFund(storage.latestBackend(), address, balance));
+        }
+        el1bWriteCurrentNumber(storage.latestBackend(), 0);
+        writeHashToNumber(storage.latestBackend(), c_genesisHash, 0);
+        writeNumberToHash(storage.latestBackend(), 0, c_genesisHash);
+        el1bSeedParentHeaderRow(storage.latestBackend(), *blockFactory, parent);
+        task::syncWait(pruner->init(0, ledger::ETHEREUM_EXECUTOR_VERSION,
+            el1bRecoveryRootLookup(ledger), /*sweepGarbage=*/false));
+    }
+
+    initializer::GlobalStateCheckpointStorage checkpointStorage;
+    initializer::GlobalStateCacheStorage cacheStorage;
+    EL1BRecoveryStorage storage;
+    std::shared_ptr<storage::RocksDBStorage> legacyStorage;
+    crypto::CryptoSuite::Ptr cryptoSuite;
+    bcos::protocol::BlockFactory::Ptr blockFactory;
+    std::shared_ptr<ledger::Ledger> ledger;
+    std::shared_ptr<bcos::IOServicePool> ioServicePool;
+    scheduler_v1::SchedulerSerialImpl scheduler;
+    bcostars::protocol::TransactionReceiptFactoryImpl receiptFactory;
+    std::shared_ptr<executor_v1::eth::EthereumExecutor> executor;
+    std::shared_ptr<EL1BRecoveryPruner> pruner;
+    std::shared_ptr<EL1BVerifier> verifier;
+};
+
+using EL1BRecoveryPruneRows = std::map<executor_v1::StateKey, bcos::bytes>;
+
+task::Task<EL1BRecoveryPruneRows> el1bRecoveryPruneRows(EL1BRecoveryBackend& backend)
+{
+    EL1BRecoveryPruneRows rows;
+    auto iterator = co_await storage2::range(backend);
+    while (auto item = co_await iterator.next())
+    {
+        auto key = std::get<0>(*item);
+        auto const table = executor_v1::StateKeyView{key}.m_table;
+        if (table != storage2::kMPTTable && table != storage2::kMPTPruneMetaTable &&
+            table != storage2::kMPTPruneQueueTable)
+        {
+            continue;
+        }
+        if (auto const* entry = std::get_if<storage::Entry>(std::addressof(std::get<1>(*item))))
+        {
+            auto const raw = entry->get();
+            rows.emplace(std::move(key), bcos::bytes(raw.begin(), raw.end()));
+        }
+    }
+    co_return rows;
+}
+
+struct EL1BTempDirectory
+{
+    explicit EL1BTempDirectory(std::string suffix)
+      : path(std::filesystem::temp_directory_path() /
+             (std::move(suffix) + "-" + std::to_string(std::random_device{}())))
+    {
+        std::filesystem::create_directories(path);
+    }
+    ~EL1BTempDirectory() { std::filesystem::remove_all(path); }
+    std::filesystem::path path;
+};
 }  // namespace
 
 BOOST_AUTO_TEST_SUITE(EthEngineL1BuildTest)
@@ -1186,8 +1337,8 @@ BOOST_FIXTURE_TEST_CASE(selfBuiltCommitJournalsForShallowReorg, EL1BReorgFixture
         auto const value = journalEntry->get();
         auto journal = scheduler_v1::decodeRollbackJournal(
             bcos::bytesConstRef(reinterpret_cast<const bcos::byte*>(value.data()), value.size()));
-        // The block dirtied the recipient's account rows (plus the two ledger counters
-        // the capture appends unconditionally).
+        // The self-built lane also persists a versioned journal with MPT preimages.
+        BOOST_CHECK(journal.includesMPT);
         BOOST_CHECK_GE(journal.entries.size(), 3);
     }
 
@@ -1315,29 +1466,20 @@ BOOST_FIXTURE_TEST_CASE(reorgRollbackRefusedAnswersSyncing, EL1BReorgFixture)
     BOOST_CHECK_EQUAL(*canonical, requestA.executionPayload.blockHash);
 }
 
-// R1 regression (commit lane, reorgWindow > 0): a storage fault INSIDE the self-built
-// commit's rollback-journal capture must not leave a header-only artifact behind — the
-// catch hands the executed view back to the artifact before the exception escapes, so
-// the CL's retry re-runs take-out + capture from the intact artifact and commits the
-// FULL block: state layer, ledger rows, and the journal itself.
-BOOST_FIXTURE_TEST_CASE(captureFaultRetryCommitsWithStateAndJournal, EL1BFaultFixture)
+// A journal-capture fault retains the payload for the normal whole-commit retry, which
+// persists the state, ledger rows, and the captured journal.
+BOOST_FIXTURE_TEST_CASE(captureFaultRetryWithStateAndJournal, EL1BFaultFixture)
 {
     auto const recipient = el1bEvmcAddress(0x60);
     auto const recipientAddress =
         bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
     auto request = el1bBuildWithdrawalPayload(*this, recipientAddress);
 
-    // The capture reads the pre-block account rows from the committed plane; arm every
-    // account read to fail. The exception must escape newPayload (the RPC layer maps it
-    // to -32603), with the artifact restored for the retry.
     nodeA.backendStorage.accountReadThrowRemaining->store(100);
     BOOST_CHECK_THROW(task::syncWait(serviceA.newPayload(request, 3)), std::runtime_error);
     nodeA.backendStorage.accountReadThrowRemaining->store(0);
-    // Nothing landed: no state, no ledger row (the prewrite never ran).
     BOOST_CHECK_EQUAL(task::syncWait(el1bBalance(nodeA.backendStorage, recipient)), u256(0));
     BOOST_CHECK_EQUAL(ledgerA->prewriteCount.load(), 0);
-
-    // The CL's retry commits the full block from the restored artifact.
     auto committed = task::syncWait(serviceA.newPayload(request, 3));
     BOOST_CHECK(committed.status == PayloadValidationStatus::Valid);
     BOOST_CHECK_EQUAL(ledgerA->prewriteCount.load(), 1);
@@ -1348,23 +1490,15 @@ BOOST_FIXTURE_TEST_CASE(captureFaultRetryCommitsWithStateAndJournal, EL1BFaultFi
     BOOST_CHECK(journalEntry.has_value());
 }
 
-// Round-4 F1 regression (commit lane, reorgWindow > 0): a fault AFTER pushView — here
-// the ledger prewrite — consumes the executed view, so the CL's retry cannot recapture
-// the rollback journal (captureRollbackJournal iterates the view's dirty rows). The
-// journal is stashed in the artifact before pushView, and the retry must commit the
-// block WITH its SYS_ROLLBACK_JOURNAL row: a journal-less committed block would refuse
-// every later reorg reaching it (rollbackCommittedChain) and force a full resync.
-BOOST_FIXTURE_TEST_CASE(prewriteFaultRetryCommitsWithJournal, EL1BFaultFixture)
+// A prewrite fault after pushView retains the layer and journal for the normal whole-commit
+// retry; no MPT-specific cleanup or recalculation is needed.
+BOOST_FIXTURE_TEST_CASE(prewriteFaultRetryWithJournal, EL1BFaultFixture)
 {
     auto const recipient = el1bEvmcAddress(0x65);
     auto const recipientAddress =
         bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
     auto request = el1bBuildWithdrawalPayload(*this, recipientAddress);
 
-    // First attempt: the capture runs (reorgWindow > 0) and the journal is stashed in
-    // the artifact; the injected prewrite failure then throws out of the commit
-    // section, AFTER pushView consumed the view. Nothing is durable yet: no state, no
-    // prewrite, no journal row.
     ledgerA->prewriteFailRemaining->store(1);
     BOOST_CHECK_THROW(task::syncWait(serviceA.newPayload(request, 3)), bcos::Error);
     BOOST_CHECK_EQUAL(task::syncWait(el1bBalance(nodeA.backendStorage, recipient)), u256(0));
@@ -1372,10 +1506,6 @@ BOOST_FIXTURE_TEST_CASE(prewriteFaultRetryCommitsWithJournal, EL1BFaultFixture)
     auto journalBefore = task::syncWait(storage2::readOne(nodeA.backendStorage,
         executor_v1::StateKey{ledger::SYS_ROLLBACK_JOURNAL, std::string("1")}));
     BOOST_CHECK(!journalBefore.has_value());
-
-    // The CL's retry: the view is gone (its layer is queued from the first attempt's
-    // pushView), so the journal comes from the artifact — the block must land WITH its
-    // state and its journal row.
     auto committed = task::syncWait(serviceA.newPayload(request, 3));
     BOOST_CHECK(committed.status == PayloadValidationStatus::Valid);
     BOOST_CHECK_EQUAL(ledgerA->prewriteCount.load(), 1);
@@ -1386,24 +1516,18 @@ BOOST_FIXTURE_TEST_CASE(prewriteFaultRetryCommitsWithJournal, EL1BFaultFixture)
     BOOST_CHECK(journalEntry.has_value());
 }
 
-// R1 regression (commit lane, reorgWindow > 0): a duplicate newPayload racing an
-// in-flight commit must NEVER see a header-only artifact. T1 commits but parks inside
-// the journal capture (holding m_commitMutex, the artifact's view already taken out);
-// T2's duplicate must BLOCK on m_commitMutex — not grab the header-only artifact and
-// commit the block without its state layer. T1's capture then fails once, the catch
-// restores the view, and T2 commits the full block exactly once.
-BOOST_FIXTURE_TEST_CASE(concurrentDuplicateNewPayloadCommitsStateOnce, EL1BFaultFixture)
+// A duplicate blocked behind a failed commit must not inherit the failed artifact. It returns
+// SYNCING; only a newly built payload may commit, exactly once and with a fresh journal.
+BOOST_FIXTURE_TEST_CASE(concurrentDuplicateAfterFailureRetry, EL1BFaultFixture)
 {
     auto const recipient = el1bEvmcAddress(0x61);
     auto const recipientAddress =
         bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
     auto request = el1bBuildWithdrawalPayload(*this, recipientAddress);
 
-    // Park the first account read of T1's journal capture until the gate opens.
     nodeA.backendStorage.accountReadGate->store(true);
     nodeA.backendStorage.accountReadGateOpen->store(false);
     nodeA.backendStorage.accountReadParked->store(false);
-
     std::atomic<bool> t1Threw{false};
     std::thread t1([&] {
         try
@@ -1421,9 +1545,6 @@ BOOST_FIXTURE_TEST_CASE(concurrentDuplicateNewPayloadCommitsStateOnce, EL1BFault
         std::this_thread::yield();
     }
 
-    // T2: the CL's duplicate submission. It must block on m_commitMutex for as long as
-    // T1 is parked inside the capture — pre-fix it would have taken the header-only
-    // artifact and committed without the state layer.
     std::atomic<bool> t2Done{false};
     auto t2Status = PayloadValidationStatus::Invalid;
     std::thread t2([&] {
@@ -1434,9 +1555,6 @@ BOOST_FIXTURE_TEST_CASE(concurrentDuplicateNewPayloadCommitsStateOnce, EL1BFault
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     BOOST_CHECK(!t2Done.load(std::memory_order_acquire));
 
-    // Fail T1's capture exactly once (the R1 catch restores the view into the
-    // artifact), then let everything through: T2 re-runs take-out + capture on the
-    // intact artifact and commits.
     nodeA.backendStorage.accountReadThrowRemaining->store(1);
     nodeA.backendStorage.accountReadGateOpen->store(true);
     nodeA.backendStorage.accountReadGate->store(false);
@@ -1444,8 +1562,6 @@ BOOST_FIXTURE_TEST_CASE(concurrentDuplicateNewPayloadCommitsStateOnce, EL1BFault
     BOOST_CHECK(t1Threw.load(std::memory_order_acquire));
     t2.join();
     BOOST_CHECK(t2Status == PayloadValidationStatus::Valid);
-
-    // Exactly one commit happened, with the state layer and the journal.
     BOOST_CHECK_EQUAL(ledgerA->prewriteCount.load(), 1);
     BOOST_CHECK_EQUAL(
         task::syncWait(el1bBalance(nodeA.backendStorage, recipient)), u256(2000000000));
@@ -2214,6 +2330,127 @@ BOOST_FIXTURE_TEST_CASE(forcedEnvelopeGasComesOutOfTheSealBudget, EL1BFixture)
     auto const retained = memPool.get(std::vector{crypto::keccak256Hash(bcos::ref(rawPooled[1]))});
     BOOST_REQUIRE_EQUAL(retained.size(), 1);
     BOOST_CHECK(retained[0]);
+}
+
+BOOST_AUTO_TEST_CASE(replacementCommitDiscardsAbandonedLayerAndReopens)
+{
+    EL1BTempDirectory tempDirectory{"el1b-replacement-recovery"};
+    auto node = std::make_unique<EL1BPersistentNode>(tempDirectory.path.string());
+    crypto::Secp256k1Crypto secp;
+    auto senderKey = secp.generateKeyPair();
+    auto const sender = el1bEvmcAddress(senderKey->address(node->cryptoSuite->hashImpl()));
+    auto const recipient = el1bEvmcAddress(0x63);
+    bcos::rpc::Web3Transaction transfer;
+    transfer.type = bcos::rpc::TransactionType::EIP1559;
+    transfer.chainId = 1;
+    transfer.nonce = 0;
+    transfer.maxPriorityFeePerGas = u256(100000000);
+    transfer.maxFeePerGas = u256(2000000000);
+    transfer.gasLimit = 21000;
+    transfer.to = bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
+    transfer.value = u256(100);
+    auto const rawTransfer = el1bSign(transfer, *senderKey);
+    node->seedGenesis(
+        el1bParentHeader(u256(0), u256(0), u256(0)), {{sender, u256(1000000000000000000ULL)}});
+    bcos::txpool::MemPoolImpl memPool{
+        bcos::txpool::MemPoolConfig{.chainKind = bcos::txpool::ChainKind::L1}};
+    el1bPoolAdd(memPool, *node->cryptoSuite->hashImpl(), rawTransfer);
+    StubExecutor stubExecutor;
+    StubScheduler stubScheduler;
+    auto externalVerifier =
+        std::make_shared<initializer::ExternalPayloadVerifierImpl<EL1BRecoveryStorage>>(
+            node->verifier, node->ledger, node->blockFactory, el1bCancunForks(),
+            /*chainId=*/1, /*mergeBlock=*/0);
+    using Service = EthEngineService<bcos::txpool::MemPoolImpl, EL1BRecoveryStorage, StubExecutor,
+        StubScheduler>;
+    auto service = std::make_unique<Service>(memPool, node->storage, stubExecutor, stubScheduler,
+        node->blockFactory, node->ledger, static_cast<std::uint32_t>(ApiVersion::V3), node->pruner,
+        /*ledgerConfigState=*/nullptr, externalVerifier,
+        /*clSync=*/std::make_shared<engine_common::ClSyncCoordination>());
+
+    auto attributes = makePayloadAttributesV3(c_blockTimestampMs);
+    ForkchoiceState forkchoice{c_genesisHash, h256{}, h256{}};
+    auto build = task::syncWait(service->updateForkchoice(forkchoice, &attributes, 3));
+    BOOST_REQUIRE(build.payloadId.has_value());
+    auto payload = task::syncWait(service->getPayload(*build.payloadId, 3));
+    BOOST_REQUIRE(payload);
+    NewPayloadRequest request;
+    request.executionPayload = payload->executionPayload;
+    request.parentBeaconBlockRoot = payload->parentBeaconBlockRoot;
+    auto const abandonedRoot = request.executionPayload.stateRoot;
+
+    node->storage.failNextPrewriteMerge = true;
+    BOOST_CHECK_THROW(task::syncWait(service->newPayload(request, 3)), std::runtime_error);
+    BOOST_REQUIRE_EQUAL(node->storage.queuedDepth(), 1U);
+    BOOST_REQUIRE_EQUAL(node->storage.landedMerges, 0U);
+    BOOST_CHECK_EQUAL(task::syncWait(node->ledger->getBlockNumber()), 0);
+    BOOST_CHECK_EQUAL(
+        task::syncWait(el1bBalance(node->storage.latestBackend(), recipient)), u256(0));
+
+    auto replacementAttributes = makePayloadAttributesV3(c_blockTimestampMs + 1000);
+    replacementAttributes.noTxPool = true;
+    auto replacementBuild =
+        task::syncWait(service->updateForkchoice(forkchoice, &replacementAttributes, 3));
+    BOOST_REQUIRE(replacementBuild.payloadId.has_value());
+    auto replacementPayload = task::syncWait(service->getPayload(*replacementBuild.payloadId, 3));
+    BOOST_REQUIRE(replacementPayload);
+    NewPayloadRequest replacementRequest;
+    replacementRequest.executionPayload = replacementPayload->executionPayload;
+    replacementRequest.parentBeaconBlockRoot = replacementPayload->parentBeaconBlockRoot;
+    auto const replacementRoot = replacementRequest.executionPayload.stateRoot;
+    auto const replacementHash = replacementRequest.executionPayload.blockHash;
+    BOOST_REQUIRE_NE(replacementRoot, abandonedRoot);
+
+    auto replacementStatus = task::syncWait(service->newPayload(replacementRequest, 3));
+    BOOST_CHECK_EQUAL(static_cast<int>(replacementStatus.status),
+        static_cast<int>(PayloadValidationStatus::Valid));
+    BOOST_CHECK_EQUAL(node->storage.queuedDepth(), 0U);
+    BOOST_CHECK_EQUAL(node->storage.landedMerges, 1U);
+    BOOST_CHECK_EQUAL(task::syncWait(node->ledger->getBlockNumber()), 1);
+    BOOST_CHECK_EQUAL(
+        task::syncWait(el1bBalance(node->storage.latestBackend(), recipient)), u256(0));
+    BOOST_CHECK(!task::syncWait(storage2::readOne(
+        node->storage.latestBackend(), storage2::mptNodeStateKey(abandonedRoot))));
+    BOOST_CHECK(task::syncWait(storage2::existsOne(node->storage.latestBackend(),
+        executor_v1::StateKey{ledger::SYS_ROLLBACK_JOURNAL, std::string{"1"}})));
+    auto const expectedPruneRows =
+        task::syncWait(el1bRecoveryPruneRows(node->storage.latestBackend()));
+    auto const blockFactory = node->blockFactory;
+    service.reset();
+    externalVerifier.reset();
+    auto const flushStatus =
+        node->storage.latestBackend().rocksDB().Flush(::rocksdb::FlushOptions{});
+    BOOST_REQUIRE_MESSAGE(flushStatus.ok(), flushStatus.ToString());
+    node.reset();
+
+    initializer::GlobalStateCheckpointStorage checkpointStorage(tempDirectory.path.string());
+    initializer::GlobalStateCacheStorage cacheStorage(1);
+    cacheStorage.setMaxCapacity(16 * 1024 * 1024);
+    EL1BRecoveryStorage storage(checkpointStorage, cacheStorage);
+    auto legacyStorage = std::make_shared<storage::RocksDBStorage>(
+        std::unique_ptr<::rocksdb::DB, std::function<void(::rocksdb::DB*)>>(
+            &storage.latestBackend().rocksDB(), [](::rocksdb::DB*) {}),
+        nullptr);
+    auto reopenedLedger = std::make_shared<ledger::Ledger>(blockFactory, legacyStorage, 1);
+    EL1BRecoveryPruner restored(storage.latestBackend(), 2);
+    BOOST_CHECK_NO_THROW(task::syncWait(restored.init(1, ledger::ETHEREUM_EXECUTOR_VERSION,
+        el1bRecoveryRootLookup(reopenedLedger), /*sweepGarbage=*/false, /*progress=*/{},
+        /*forceRebuild=*/false, /*allowRebuild=*/false)));
+    BOOST_CHECK_EQUAL(task::syncWait(reopenedLedger->getBlockNumber()), 1);
+    BOOST_CHECK_EQUAL(task::syncWait(el1bBalance(storage.latestBackend(), recipient)), u256(0));
+    BOOST_CHECK(
+        task::syncWait(el1bRecoveryPruneRows(storage.latestBackend())) == expectedPruneRows);
+    auto reopenedHeader = task::syncWait(ledger::getBlockData(*reopenedLedger, 1, ledger::HEADER));
+    BOOST_REQUIRE(reopenedHeader);
+    BOOST_CHECK_EQUAL(reopenedHeader->blockHeader()->stateRoot(), replacementRoot);
+    BOOST_CHECK_EQUAL(reopenedHeader->blockHeader()->hash(), replacementHash);
+    BOOST_CHECK_EQUAL(reopenedHeader->blockHeader()->gasUsed(), u256(0));
+    BOOST_CHECK(!task::syncWait(
+        storage2::readOne(storage.latestBackend(), storage2::mptNodeStateKey(abandonedRoot))));
+    BOOST_CHECK(task::syncWait(storage2::existsOne(storage.latestBackend(),
+        executor_v1::StateKey{ledger::SYS_ROLLBACK_JOURNAL, std::string{"1"}})));
+    BOOST_CHECK(!task::syncWait(storage2::existsOne(storage.latestBackend(),
+        executor_v1::StateKey{ledger::SYS_NUMBER_2_BLOCK_HEADER, std::string{"2"}})));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

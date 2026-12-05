@@ -20,6 +20,7 @@
 
 #include "MPTDeltaLayer.h"
 #include <bcos-framework/protocol/ProtocolTypeDef.h>
+#include <bcos-framework/storage2/AnyStorage.h>
 #include <bcos-framework/transaction-executor/StateKey.h>
 #include <bcos-task/Task.h>
 #include <bcos-utilities/FixedBytes.h>
@@ -30,18 +31,20 @@
 namespace bcos::ledger::mpt
 {
 
-/// One block's pruning rows, exchanged between the observer and the commit flow: `deletions`
-/// are the keys to remove (expired "/mpt/" node rows). Keyed by executor_v1::StateKey (not an
-/// h256/bytes node-storage pair) because the node rows live in the ordinary "/mpt/" state
-/// table and must merge into the block's prewriteStorage alongside the flat state, so the
-/// commit flow applies them with one storage2::removeSome and no MPT-specific code of its own,
-/// and the deletions land in the SAME WriteBatch as the block data (no "node row deleted,
-/// block data lost" — or the reverse — crash window). Pruning keeps no metadata on disk — all
-/// of its state is in memory (MPTPruner) — so there are no upsert rows to carry.
+/// One block's pruning rows, exchanged between the observer and the execution flow. Node upserts
+/// carry the original node RLP with its inline count/deadline; deletions remove expired rows;
+/// queue upserts/deletions update the persistent deadline index. They are applied to the block's
+/// private mutable layer before publication and merge with the block data in one WriteBatch.
 struct PruneRowBatch
 {
+    std::vector<std::pair<bcos::executor_v1::StateKey, bcos::storage::Entry>> upserts;
     std::vector<bcos::executor_v1::StateKey> deletions;
+    std::vector<std::pair<bcos::executor_v1::StateKey, bcos::storage::Entry>> queueUpserts;
+    std::vector<bcos::executor_v1::StateKey> queueDeletions;
 };
+
+using PruneStateView =
+    bcos::storage2::AnyStorage<bcos::executor_v1::StateKey, bcos::executor_v1::StateValue>;
 
 /// The seam for the pathdb pruning spec (§4.8): pruning subscribes to every block's node delta
 /// without the commit flow knowing pruning exists. MPTPruner is the live implementation.
@@ -51,8 +54,7 @@ public:
     CommitObserver() = default;
     virtual ~CommitObserver() = default;
 
-    /// The stateRoot of block @p n (nullopt when that block's header is unavailable),
-    /// shared by the rollback hook below and MPTPruner's startup rebuild.
+    /// The stateRoot of block @p n (nullopt when unavailable), used by startup recovery.
     using StateRootLookup =
         std::function<bcos::task::Task<std::optional<bcos::h256>>(bcos::protocol::BlockNumber)>;
 
@@ -60,17 +62,15 @@ public:
     /// has landed on disk and BEFORE lastCommittedBlockNumber advances, so the delta the
     /// observer sees is exactly the persisted state. Runs on the commit path — implementations
     /// must not throw and must not block on slow work.
-    virtual void onCommit(bcos::protocol::BlockNumber blockNumber, MPTDeltaLayer const& delta) = 0;
+    virtual void onCommit(
+        bcos::protocol::BlockNumber /*blockNumber*/, MPTDeltaLayer const& /*delta*/)
+    {}
 
-    /// Pre-commit counterpart of onCommit: called inside the commit coroutine BEFORE the block's
-    /// storage layers merge, and returns the deletions of expired node rows, landing in the
-    /// SAME WriteBatch as the block data — data and deletions can never diverge across a crash,
-    /// and the deletion decision (made under the commit mutex, against the committed backend
-    /// plus this block's own overlay) can never race a concurrent commit reviving the node.
-    /// Pure computation plus batched reads against the committed backend — the caller owns
-    /// applying the returned keys. The default returns an empty batch: observers without
-    /// pruning (e.g. NoopCommitObserver) ignore the hook.
-    virtual bcos::task::Task<PruneRowBatch> coPreparePruneRows(
+    /// Execution-time counterpart of onCommit. parentView is the exact parent chain, excluding
+    /// the current block's provisional rows. The implementation only reads it and returns
+    /// absolute final rows; the caller applies them to the still-private block layer before
+    /// publication. No commit-time recalculation or observer-owned staged overlay is required.
+    virtual bcos::task::Task<PruneRowBatch> coPreparePruneRows(PruneStateView& /*parentView*/,
         bcos::protocol::BlockNumber /*blockNumber*/, MPTDeltaLayer const& /*delta*/)
     {
         co_return {};
@@ -84,20 +84,6 @@ public:
     /// NoopCommitObserver keeps the default; MPTPruner overrides it to true.
     virtual bool needsRefCountDeltas() const noexcept { return false; }
 
-    /// EL-mode shallow-reorg hook (EthereumChainRollback.h): called on the commit path AFTER a
-    /// rollback to @p newHead has landed (its WriteBatch merged), so the observer can re-sync
-    /// whatever in-memory state it derives from the committed chain. @p stateRootAt resolves
-    /// post-rollback state roots (every queried block is <= newHead, whose rows the rollback
-    /// keeps). The default is a no-op — an observer that keeps no per-chain state (Noop) has
-    /// nothing to rebuild. MAY throw: a failed rebuild leaves the observer's state undefined,
-    /// which must surface to the rollback caller rather than run on with a stale view of the
-    /// chain.
-    virtual bcos::task::Task<void> coOnRollback(
-        bcos::protocol::BlockNumber /*newHead*/, StateRootLookup /*stateRootAt*/)
-    {
-        co_return;
-    }
-
 protected:
     // Protected, not public: derived observers keep their own defaults, but outside code cannot
     // slice a CommitObserver through a base reference (Core Guidelines C.67).
@@ -110,10 +96,6 @@ protected:
 /// The default observer until the pruning spec lands: receives and ignores every delta.
 class NoopCommitObserver : public CommitObserver
 {
-public:
-    void onCommit(
-        bcos::protocol::BlockNumber /*blockNumber*/, MPTDeltaLayer const& /*delta*/) override
-    {}
 };
 
 }  // namespace bcos::ledger::mpt

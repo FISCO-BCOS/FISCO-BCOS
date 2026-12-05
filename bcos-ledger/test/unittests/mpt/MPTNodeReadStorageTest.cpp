@@ -26,8 +26,8 @@
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-task/Wait.h"
 #include <bcos-framework/storage/Entry.h>
+#include <bcos-ledger/mpt/MPTNodeReadStorage.h>
 #include <bcos-storage/KeyPrefixes.h>
-#include <bcos-storage/MPTNodeReadStorage.h>
 #include <bcos-storage/RocksDBStorage2.h>
 #include <bcos-storage/StateKVResolver.h>
 #include <boost/filesystem.hpp>
@@ -60,7 +60,7 @@ bytes nodeRlpB()
 task::Task<void> writeNodeRow(auto& storage, h256 const& hash, bytes rlp)
 {
     storage::Entry entry;
-    entry.set(std::move(rlp));
+    entry.set(bcos::storage2::encodeStoredNode(bcos::ref(rlp), 1));
     co_await storage2::writeOne(storage, storage2::mptNodeStateKey(hash), std::move(entry));
 }
 }  // namespace
@@ -189,6 +189,30 @@ BOOST_AUTO_TEST_CASE(mutationsThrowReadsSurvive)
     BOOST_REQUIRE(valueA.has_value());
     BOOST_CHECK(*valueA == nodeRlpA());
     BOOST_CHECK(!task::syncWait(reader->readOne(hashB)).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(startupFormatProbeAcceptsEmptyAndRefcountedRows)
+{
+    StateRocksDB storage(*rocksDB, StateKeyResolver{}, StateValueResolver{});
+    BOOST_CHECK_NO_THROW(task::syncWait(storage2::validateMPTNodeStorageFormat(storage)));
+    task::syncWait(writeNodeRow(storage, hashA, nodeRlpA()));
+    BOOST_CHECK_NO_THROW(task::syncWait(storage2::validateMPTNodeStorageFormat(storage)));
+}
+
+BOOST_AUTO_TEST_CASE(startupFormatProbeRejectsLegacyRowsWithRecoveryAction)
+{
+    StateRocksDB storage(*rocksDB, StateKeyResolver{}, StateValueResolver{});
+    storage::Entry legacy;
+    auto const raw = nodeRlpA();
+    legacy.set(bcos::bytesConstRef(raw.data(), raw.size()));
+    task::syncWait(
+        storage2::writeOne(storage, storage2::mptNodeStateKey(hashA), std::move(legacy)));
+    BOOST_CHECK_EXCEPTION(task::syncWait(storage2::validateMPTNodeStorageFormat(storage)),
+        bcos::storage2::MPTNodeStorageError, [](auto const& e) {
+            auto const diagnostic = boost::diagnostic_information(e);
+            return diagnostic.find("resynchronize") != std::string::npos &&
+                   diagnostic.find("older binaries") != std::string::npos;
+        });
 }
 
 BOOST_AUTO_TEST_SUITE_END()

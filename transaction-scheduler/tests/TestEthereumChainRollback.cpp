@@ -52,6 +52,7 @@
 #include "bcos-ledger/GenesisStateRoot.h"
 #include "bcos-ledger/LedgerMethods.h"
 #include "bcos-ledger/mpt/EthTrieRoots.h"
+#include "bcos-ledger/mpt/MPTPruner.h"
 #include "bcos-rlp-protocol/EthBlockHeader.h"
 #include "bcos-tars-protocol/protocol/TransactionImpl.h"
 #include "bcos-tars-protocol/protocol/Web3RawTransaction.h"
@@ -63,6 +64,7 @@
 #include "ethereum-executor/EthereumExecutor.h"
 #include <bcos-devp2p/sync/HeaderValidator.h>
 #include <boost/test/unit_test.hpp>
+#include <algorithm>
 #include <limits>
 #include <magic_enum/magic_enum.hpp>
 #include <map>
@@ -86,7 +88,11 @@ using RBBackendStorage = memory_storage::MemoryStorage<StateKey, StateValue,
     memory_storage::Attribute(memory_storage::ORDERED | memory_storage::CONCURRENT),
     std::hash<StateKey>>;
 using RBCheckpointBackend = TrivialCheckpointStorage<StateKey, StateValue, RBBackendStorage>;
-using RBMultiLayerStorage = MultiLayerStorage<RBMutableStorage, void, RBCheckpointBackend>;
+using RBCacheStorage = memory_storage::MemoryStorage<StateKey, StateValue,
+    memory_storage::Attribute(memory_storage::CONCURRENT | memory_storage::LRU)>;
+using RBMultiLayerStorage =
+    MultiLayerStorage<RBMutableStorage, RBCacheStorage, RBCheckpointBackend>;
+using RBPruner = ledger::mpt::MPTPruner<RBBackendStorage>;
 
 static const u256 RBFunding = u256(1000000000000000000ULL);  // 1 ETH
 static const u256 RBBaseFee = u256(1000000000);              // 1 gwei
@@ -256,6 +262,30 @@ bool rowInBackend(RBBackendStorage& backend, std::string_view table, std::string
     return task::syncWait(storage2::existsOne(backend, StateKeyView{table, key}));
 }
 
+using RBPruneSnapshot = std::map<StateKey, bcos::bytes>;
+
+task::Task<RBPruneSnapshot> RBCapturePruneRows(RBBackendStorage& backend)
+{
+    RBPruneSnapshot snapshot;
+    auto iterator = co_await storage2::range(backend);
+    while (auto item = co_await iterator.next())
+    {
+        auto key = std::get<0>(*item);
+        StateKeyView const view{key};
+        if (view.m_table != kMPTTable && view.m_table != kMPTPruneMetaTable &&
+            view.m_table != kMPTPruneQueueTable)
+        {
+            continue;
+        }
+        if (auto const* entry = std::get_if<storage::Entry>(std::addressof(std::get<1>(*item))))
+        {
+            auto const value = entry->get();
+            snapshot.emplace(std::move(key), bcos::bytes(value.begin(), value.end()));
+        }
+    }
+    co_return snapshot;
+}
+
 class RBFixture
 {
 public:
@@ -263,8 +293,9 @@ public:
         std::make_shared<bcos::crypto::Keccak256>(), nullptr, nullptr);
     bcostars::protocol::TransactionReceiptFactoryImpl receiptFactory{cryptoSuite};
     RBBackendStorage backendStorage;
+    RBCacheStorage cacheStorage;
     RBCheckpointBackend checkpointBackend{backendStorage};
-    RBMultiLayerStorage multiLayerStorage{checkpointBackend};
+    RBMultiLayerStorage multiLayerStorage{checkpointBackend, cacheStorage};
     eth::BlockHashLookup blockHashLookup;
     std::shared_ptr<EthereumExecutor> executor;
     bcos::protocol::BlockFactory::Ptr blockFactory;
@@ -293,6 +324,7 @@ struct RBChain
     std::vector<bcos::protocol::EthBlockHeaderData> headers;  // headers[i-1] = block i
     std::map<protocol::BlockNumber, bcos::h256> hashes;
     std::map<protocol::BlockNumber, bcos::h256> roots;
+    std::map<protocol::BlockNumber, RBPruneSnapshot> pruneSnapshots;
     std::map<bcos::bytes, protocol::Transaction::Ptr> rawToTx;
     u256 gasCost = 0;
 };
@@ -339,7 +371,8 @@ task::Task<void> RBDriveChain(RBFixture& fixture, SchedulerSerialImpl& scheduler
     };
 
     RBCheckpointBackend prodCheckpoint{fixture.backendStorage};
-    RBMultiLayerStorage prodStorage{prodCheckpoint};
+    RBCacheStorage prodCache;
+    RBMultiLayerStorage prodStorage{prodCheckpoint, prodCache};
 
     auto prevEthHeader = chain.genesisHeader;
     for (protocol::BlockNumber number = 1; number <= count; ++number)
@@ -398,10 +431,18 @@ task::Task<void> RBDriveChain(RBFixture& fixture, SchedulerSerialImpl& scheduler
         co_await RBWriteCurrentNumber(fixture.backendStorage, number);
         co_await RBWriteBlockHash(
             fixture.backendStorage, number, bcos::protocol::ethHeaderHash(ethHeader));
+        bcos::bytes encodedHeader;
+        result.header->encode(encodedHeader);
+        storage::Entry headerEntry;
+        headerEntry.set(std::move(encodedHeader));
+        co_await storage2::writeOne(fixture.backendStorage,
+            StateKey{ledger::SYS_NUMBER_2_BLOCK_HEADER, std::to_string(number)},
+            std::move(headerEntry));
 
         chain.headers.push_back(ethHeader);
         chain.hashes[number] = bcos::protocol::ethHeaderHash(ethHeader);
         chain.roots[number] = stateRoot;
+        chain.pruneSnapshots[number] = co_await RBCapturePruneRows(fixture.backendStorage);
         prevEthHeader = ethHeader;
     }
 }
@@ -489,7 +530,7 @@ BOOST_FIXTURE_TEST_CASE(staleReorgRetryRollsBackAndCommits, RBFixture)
         // must see head 3 only after the test writes the row the real ledger would. Here
         // the rollback's own write is what's stored:
         {
-            auto view = multiLayerStorage.forkCommitted();
+            auto view = multiLayerStorage.fork(false, false);
             auto head = co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
             BOOST_CHECK_EQUAL(head, 2);
         }
@@ -531,7 +572,7 @@ BOOST_FIXTURE_TEST_CASE(rollbackChainRestoresAndRefuses, RBFixture)
         BOOST_CHECK_EQUAL(result.newHead, 2);
         BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(200));
         {
-            auto view = multiLayerStorage.forkCommitted();
+            auto view = multiLayerStorage.fork(false, false);
             auto head = co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
             BOOST_CHECK_EQUAL(head, 2);
         }
@@ -545,10 +586,162 @@ BOOST_FIXTURE_TEST_CASE(rollbackChainRestoresAndRefuses, RBFixture)
         BOOST_CHECK_THROW(co_await verifier.rollbackChain(multiLayerStorage, 1), RollbackRefused);
         BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(200));
         {
-            auto view = multiLayerStorage.forkCommitted();
+            auto view = multiLayerStorage.fork(false, false);
             auto head = co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
             BOOST_CHECK_EQUAL(head, 2);
         }
+    }());
+}
+
+BOOST_FIXTURE_TEST_CASE(rollbackRestoresPrunedMPTAndClearsCache, RBFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testRBPrunedMPT");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        RBChain chain;
+        co_await RBSetupGenesis(*this, chain);
+
+        auto pruner = std::make_shared<RBPruner>(multiLayerStorage.latestBackend(), 1);
+        RBPruner::StateRootLookup stateRootAt =
+            [&chain](protocol::BlockNumber number) -> task::Task<std::optional<h256>> {
+            auto const it = chain.roots.find(number);
+            co_return it != chain.roots.end() ? std::optional<h256>{it->second} : std::nullopt;
+        };
+        co_await pruner->init(
+            0, ledger::ETHEREUM_EXECUTOR_VERSION, stateRootAt, /*sweepGarbage=*/false);
+
+        auto fakeLedger = std::make_shared<bcos::test::FakeLedger>();
+        using Verifier = EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor>;
+        Verifier verifier(scheduler, *executor, *blockFactory, pruner, 2);
+        co_await RBDriveChain(*this, scheduler, verifier, *fakeLedger, chain, 4);
+
+        // N=1: both target-era roots were physically deleted by head 4. Their complete
+        // preimages must be in the journals; a reachability walk cannot recover them.
+        for (protocol::BlockNumber number = 1; number <= 2; ++number)
+        {
+            BOOST_REQUIRE(!co_await storage2::existsOne(
+                backendStorage, ledger::mptNodeStateKey(chain.roots[number])));
+        }
+        auto journalEntry = co_await storage2::readOne(
+            backendStorage, StateKey{ledger::SYS_ROLLBACK_JOURNAL, std::string("4")});
+        BOOST_REQUIRE(journalEntry);
+        auto const journalBytes = journalEntry->get();
+        bcos::bytes const originalJournal(journalBytes.begin(), journalBytes.end());
+        auto journal = decodeRollbackJournal(
+            bcos::bytesConstRef(originalJournal.data(), originalJournal.size()));
+        BOOST_CHECK(journal.includesMPT);
+        BOOST_CHECK(std::ranges::any_of(journal.entries, [](auto const& entry) {
+            return entry.table == kMPTTable && entry.oldValue.has_value();
+        }));
+
+        auto overwriteJournal = [this](bcos::bytes value) -> task::Task<void> {
+            RBMutableStorage batch;
+            storage::Entry entry;
+            entry.set(std::move(value));
+            co_await storage2::writeOne(
+                batch, StateKey{ledger::SYS_ROLLBACK_JOURNAL, std::string("4")}, std::move(entry));
+            co_await multiLayerStorage.mergeToBackends(batch);
+        };
+        bcos::bytes legacyJournal;
+        bcos::codec::rlp::encode(legacyJournal, journal.entries);
+        BOOST_CHECK(
+            !decodeRollbackJournal(bcos::bytesConstRef(legacyJournal.data(), legacyJournal.size()))
+                .includesMPT);
+        co_await overwriteJournal(std::move(legacyJournal));
+
+        // An upgrade must not mistake a flat-state-only journal for a complete MPT undo.
+        BOOST_CHECK_THROW(co_await verifier.rollbackChain(multiLayerStorage, 2), RollbackRefused);
+        BOOST_CHECK(co_await RBCapturePruneRows(backendStorage) == chain.pruneSnapshots.at(4));
+        co_await overwriteJournal(originalJournal);
+
+        StateKey const cacheOnlyKey{"cache-only", "stale"};
+        co_await storage2::writeOne(cacheStorage, cacheOnlyKey, storage::Entry("stale"));
+        auto result = co_await verifier.rollbackChain(multiLayerStorage, 2);
+        BOOST_CHECK_EQUAL(result.oldHead, 4);
+        BOOST_CHECK_EQUAL(result.newHead, 2);
+
+        auto const restored = co_await RBCapturePruneRows(backendStorage);
+        BOOST_CHECK(restored == chain.pruneSnapshots.at(2));
+        for (protocol::BlockNumber number = 1; number <= 2; ++number)
+        {
+            BOOST_CHECK(co_await storage2::existsOne(
+                backendStorage, ledger::mptNodeStateKey(chain.roots[number])));
+        }
+        for (protocol::BlockNumber number = 3; number <= 4; ++number)
+        {
+            BOOST_CHECK(!co_await storage2::existsOne(
+                backendStorage, ledger::mptNodeStateKey(chain.roots[number])));
+        }
+        BOOST_CHECK(pruner->countOf(chain.roots[1]) == std::optional<uint64_t>{0});
+        BOOST_CHECK(pruner->deadlineOf(chain.roots[1]) == std::optional<uint64_t>{3});
+        BOOST_CHECK(pruner->countOf(chain.roots[2]) == std::optional<uint64_t>{1});
+
+        // The durable batch is sufficient on its own: a fresh pruner can restart from the
+        // restored metadata with full reachability rebuilds explicitly disallowed.
+        RBPruner restarted(multiLayerStorage.latestBackend(), 1);
+        co_await restarted.init(2, ledger::ETHEREUM_EXECUTOR_VERSION, stateRootAt,
+            /*sweepGarbage=*/false, /*progress=*/{}, /*forceRebuild=*/false,
+            /*allowRebuild=*/false);
+        BOOST_CHECK_EQUAL(restarted.trackedCount(), pruner->trackedCount());
+
+        // This key is unrelated to the rollback batch: only a full cache clear removes it.
+        BOOST_CHECK(!(co_await multiLayerStorage.readCacheLayer(cacheOnlyKey)).has_value());
+        auto committed = multiLayerStorage.fork(false, false);
+        for (auto const& [key, value] : chain.pruneSnapshots.at(2))
+        {
+            auto entry = co_await storage2::readOne(committed, key);
+            BOOST_REQUIRE(entry);
+            auto const actual = entry->get();
+            BOOST_CHECK(bcos::bytes(actual.begin(), actual.end()) == value);
+        }
+    }());
+}
+
+BOOST_FIXTURE_TEST_CASE(archiveToPruningRestartInvalidatesJournals, RBFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testRBArchiveRestart");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        RBChain chain;
+        co_await RBSetupGenesis(*this, chain);
+
+        auto fakeLedger = std::make_shared<bcos::test::FakeLedger>();
+        using Verifier = EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor>;
+        Verifier archiveVerifier(scheduler, *executor, *blockFactory, nullptr, 2);
+        co_await RBDriveChain(*this, scheduler, archiveVerifier, *fakeLedger, chain, 4);
+
+        // Restart with a smaller pruning window and garbage collection. The startup sweep
+        // deletes target-era nodes that no block journal can restore, so old journals must
+        // be deleted before any rollback is allowed.
+        auto pruner = std::make_shared<RBPruner>(multiLayerStorage.latestBackend(), 1);
+        RBPruner::StateRootLookup stateRootAt =
+            [&chain](protocol::BlockNumber number) -> task::Task<std::optional<h256>> {
+            auto const it = chain.roots.find(number);
+            co_return it != chain.roots.end() ? std::optional<h256>{it->second} : std::nullopt;
+        };
+        auto const initResult = co_await pruner->init(4, ledger::ETHEREUM_EXECUTOR_VERSION,
+            stateRootAt, /*sweepGarbage=*/true, /*progress=*/{}, /*forceRebuild=*/false,
+            /*allowRebuild=*/true);
+        BOOST_CHECK_GT(initResult.lastSweepDeleted, 0U);
+        BOOST_CHECK(
+            !co_await storage2::existsOne(backendStorage, ledger::mptNodeStateKey(chain.roots[2])));
+        for (auto const number : {3, 4})
+        {
+            BOOST_CHECK(!rowInBackend(
+                backendStorage, ledger::SYS_ROLLBACK_JOURNAL, std::to_string(number)));
+        }
+
+        multiLayerStorage.clearCacheStorage();
+        auto const beforeRollback = co_await RBCapturePruneRows(backendStorage);
+        Verifier verifier(scheduler, *executor, *blockFactory, pruner, 2);
+        BOOST_CHECK_THROW(co_await verifier.rollbackChain(multiLayerStorage, 2), RollbackRefused);
+
+        // The refusal happens before any ledger/state write.
+        BOOST_CHECK(co_await RBCapturePruneRows(backendStorage) == beforeRollback);
+        BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(400));
+        auto committed = multiLayerStorage.fork(false, false);
+        auto const head = co_await ledger::getCurrentBlockNumber(committed, ledger::fromStorage);
+        BOOST_CHECK_EQUAL(head, 4);
     }());
 }
 
@@ -596,7 +789,7 @@ BOOST_FIXTURE_TEST_CASE(staleNonCanonicalParentStillThrows, RBFixture)
             StaleOrOutOfOrderBlock);
         BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(400));
         {
-            auto view = multiLayerStorage.forkCommitted();
+            auto view = multiLayerStorage.fork(false, false);
             auto head = co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
             BOOST_CHECK_EQUAL(head, 4);
         }

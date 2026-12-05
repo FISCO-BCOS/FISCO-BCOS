@@ -111,6 +111,20 @@ class View
 {
 public:
     constexpr static bool withCacheStorage = !std::is_void_v<CachedStorage>;
+    constexpr static bool withOrdered = MutableStorageType::withOrdered && [] {
+        if constexpr (requires { BackendStorageType::withOrdered; })
+        {
+            return BackendStorageType::withOrdered;
+        }
+        return true;
+    }();
+    constexpr static bool withConcurrent = MutableStorageType::withConcurrent || [] {
+        if constexpr (requires { BackendStorageType::withConcurrent; })
+        {
+            return BackendStorageType::withConcurrent;
+        }
+        return false;
+    }();
     using Key = std::remove_cvref_t<typename MutableStorageType::Key>;
     using Value = std::remove_cvref_t<typename MutableStorageType::Value>;
     using MutableStorage = MutableStorageType;
@@ -125,10 +139,7 @@ public:
 
     // Owned backend snapshots bypass the mutable, unversioned cache.
     View(BackendStorage backendStorage) : m_backendStorage(std::move(backendStorage)) {}
-    View(BackendStorage* backendStorage)
-        requires(!withCacheStorage)
-      : m_backendStorage(backendStorage)
-    {}
+    View(BackendStorage* backendStorage) : m_backendStorage(backendStorage) {}
     View(BackendStorage backendStorage,
         std::conditional_t<withCacheStorage, std::add_lvalue_reference_t<CachedStorage>,
             std::monostate>
@@ -480,6 +491,32 @@ public:
         };
     };
 
+    /// Borrow this view with the requested layers. includeMutable preserves the current private
+    /// delta; includeImmutable preserves all parent pending layers. The returned view must not
+    /// outlive this view when the backend is an owned snapshot.
+    View fork(bool includeMutable, bool includeImmutable)
+    {
+        auto parent = [&]() {
+            if constexpr (withCacheStorage)
+            {
+                if (m_cacheStorage)
+                {
+                    return View(&backendStorageRef(), *m_cacheStorage);
+                }
+            }
+            return View(&backendStorageRef());
+        }();
+        if (includeMutable)
+        {
+            parent.m_mutableStorage = m_mutableStorage;
+        }
+        if (includeImmutable)
+        {
+            parent.m_immutableStorages = m_immutableStorages;
+        }
+        return parent;
+    }
+
     void newMutable(auto&&... args)
     {
         if (m_mutableStorage)
@@ -553,37 +590,31 @@ public:
     MultiLayerStorage& operator=(MultiLayerStorage&&) noexcept = default;
     ~MultiLayerStorage() noexcept = default;
 
-    ViewType fork()
+    /// Create a view over the current backend. includeImmutable includes all currently queued
+    /// pending layers; includeMutable creates a fresh mutable layer for block execution.
+    /// The defaults preserve the historical read-only, all-pending-layers fork behavior.
+    ViewType fork(bool includeMutable = false, bool includeImmutable = true)
     {
         std::unique_lock lock(m_listMutex);
-        if constexpr (withCacheStorage)
+        auto view = [&]() {
+            if constexpr (withCacheStorage)
+            {
+                return ViewType(&m_latestBackend, m_cacheStorage);
+            }
+            else
+            {
+                return ViewType(&m_latestBackend);
+            }
+        }();
+        if (includeImmutable)
         {
-            ViewType view(&m_latestBackend, m_cacheStorage);
             view.m_immutableStorages = m_storages;
-            return view;
         }
-        else
+        if (includeMutable)
         {
-            ViewType view(&m_latestBackend);
-            view.m_immutableStorages = m_storages;
-            return view;
+            view.newMutable();
         }
-    }
-
-    /// A fresh COMMITTED view (cache -> committed backend, NO in-flight pending layers).
-    /// Unlike fork(), the uncommitted layers of in-flight blocks stay invisible — the
-    /// "latest = last committed block" plane Ethereum state-read semantics require.
-    ViewType forkCommitted()
-    {
-        std::unique_lock lock(m_listMutex);
-        if constexpr (withCacheStorage)
-        {
-            return ViewType(&m_latestBackend, m_cacheStorage);
-        }
-        else
-        {
-            return ViewType(&m_latestBackend);
-        }
+        return view;
     }
 
     /// Borrow the same pinned backend as @p pinned, or capture the currently committed version.
@@ -596,7 +627,7 @@ public:
         }
         else
         {
-            return forkCommitted();
+            return fork(false, false);
         }
     }
 
@@ -614,7 +645,7 @@ public:
     /// are invisible to each other because only the requested ancestor chain is stacked.
     ViewType forkChain(std::vector<std::shared_ptr<MutableStorageType>> layers)
     {
-        return withLayers(forkCommitted(), std::move(layers));
+        return withLayers(fork(false, false), std::move(layers));
     }
 
 private:
@@ -665,13 +696,15 @@ public:
         co_await mergeBackStorage();
     }
 
-    void popFrontStorage()
+    bool popFrontStorage()
     {
         std::unique_lock lock(m_listMutex);
-        if (!m_storages.empty())
+        if (m_storages.empty())
         {
-            m_storages.pop_front();
+            return false;
         }
+        m_storages.pop_front();
+        return true;
     }
 
 private:
@@ -685,17 +718,27 @@ private:
     {
         if constexpr (withCacheStorage)
         {
-            tbb::parallel_invoke(
-                [&]() {
-                    ittapi::Report report(ittapi::ITT_DOMAINS::instance().STORAGE2,
-                        ittapi::ITT_DOMAINS::instance().MERGE_BACKEND);
-                    task::tbb::syncWait(storage2::merge(m_latestBackend, storages...));
-                },
-                [&]() {
-                    ittapi::Report report(ittapi::ITT_DOMAINS::instance().STORAGE2,
-                        ittapi::ITT_DOMAINS::instance().MERGE_CACHE);
-                    task::tbb::syncWait(storage2::merge(m_cacheStorage.get(), storages...));
-                });
+            try
+            {
+                tbb::parallel_invoke(
+                    [&]() {
+                        ittapi::Report report(ittapi::ITT_DOMAINS::instance().STORAGE2,
+                            ittapi::ITT_DOMAINS::instance().MERGE_BACKEND);
+                        task::tbb::syncWait(storage2::merge(m_latestBackend, storages...));
+                    },
+                    [&]() {
+                        ittapi::Report report(ittapi::ITT_DOMAINS::instance().STORAGE2,
+                            ittapi::ITT_DOMAINS::instance().MERGE_CACHE);
+                        task::tbb::syncWait(storage2::merge(m_cacheStorage.get(), storages...));
+                    });
+            }
+            catch (...)
+            {
+                // The two merges are not atomic. Never let a failed backend merge leave
+                // uncommitted values readable from the cache-only side of the composition.
+                m_cacheStorage.get().clear();
+                throw;
+            }
         }
         else
         {
@@ -738,6 +781,15 @@ public:
         co_await mergeIntoBackends(fromStorage...);
     }
 
+    void clearCacheStorage()
+    {
+        std::unique_lock mergeLock(m_mergeMutex);
+        if constexpr (withCacheStorage)
+        {
+            m_cacheStorage.get().clear();
+        }
+    }
+
     /// Publish the durable block before touching the cache. If cache refresh fails, drop it
     /// so future non-snapshot reads fall through to disk.
     task::Task<void> mergeFinalized(auto&... fromStorage)
@@ -757,12 +809,8 @@ public:
         }
     }
 
-    /// Cache-layer read (nullopt when this composition has no cache layer — a caller
-    /// cannot distinguish that from "key absent"; the intended consumer, the engine's
-    /// canonicalize undo journal, is a follow-up (OpScheduler.h marks it so) and will
-    /// pair this with writeCacheLayer: mergeToBackends merges into backend AND cache,
-    /// so a failed batch must restore BOTH or the cache keeps half-applied canonical
-    /// state that fork()/forkCommitted() read first).
+    /// Read directly from the cache layer. Returns nullopt when there is no cache layer
+    /// or the key is absent, without falling back to the backend.
     task::Task<std::optional<Value>> readCacheLayer(Key key)
     {
         if constexpr (withCacheStorage)
@@ -773,25 +821,6 @@ public:
         {
             co_return std::nullopt;
         }
-    }
-
-    /// Cache-layer counterpart of readCacheLayer: write @p value, or remove the key when
-    /// absent. No-op without a cache layer.
-    task::Task<void> writeCacheLayer(Key key, std::optional<Value> value)
-    {
-        if constexpr (withCacheStorage)
-        {
-            if (value.has_value())
-            {
-                co_await storage2::writeOne(
-                    m_cacheStorage.get(), std::move(key), std::move(*value));
-            }
-            else
-            {
-                co_await storage2::removeOne(m_cacheStorage.get(), std::move(key));
-            }
-        }
-        co_return;
     }
 
     auto fork(CheckpointName const& blockhash)

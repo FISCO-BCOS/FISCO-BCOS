@@ -54,8 +54,7 @@ BOOST_AUTO_TEST_CASE(noMutable)
 BOOST_AUTO_TEST_CASE(readWriteMutable)
 {
     task::syncWait([this]() -> task::Task<void> {
-        auto view = std::make_optional(multiLayerStorage.fork());
-        view->newMutable();
+        auto view = std::make_optional(multiLayerStorage.fork(true));
         StateKey key{"test_table"sv, "test_key"sv};
 
         storage::Entry entry;

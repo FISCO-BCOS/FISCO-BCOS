@@ -133,20 +133,9 @@ struct EthPayloadArtifacts
     std::shared_ptr<ViewType> view;
     bcos::protocol::BlockHeader::Ptr header;
     std::vector<protocol::TransactionReceipt::Ptr> receipts;
-    /// The block's MPT delta (null on the XOR-root path), handed to the CommitObserver (MPT
-    /// pruning) when newPayload commits the block. Kept until the durable write succeeds,
-    /// same rule as header/receipts, so a failed attempt's retry re-reads it.
+    /// The block's MPT delta (null on the XOR-root path), retained for post-commit notification.
     std::shared_ptr<const ledger::mpt::MPTDeltaLayer> mptDelta = nullptr;
-    /// The block's rollback journal, captured BEFORE pushView in newPayload's commit
-    /// section and stashed here immediately: a commit attempt that throws after pushView
-    /// has consumed the view cannot recapture on the CL's retry (captureRollbackJournal
-    /// iterates the view's dirty rows), so the retry reads the journal from the artifact
-    /// and still writes the journal rows with the block — a journal-less committed block
-    /// would refuse every later reorg reaching it. Held by shared_ptr (same convention as
-    /// mptDelta above): the stash and the exception-rollback artifacts-map snapshots then
-    /// copy a refcount instead of the block's whole dirty-row set, and the stash — running
-    /// between the capture's catch and pushView with the view still in hand — is nothrow,
-    /// so it cannot recreate the header-only-without-journal artifact it guards against.
+    /// Captured before pushView and retained so a retry of the whole commit need not recapture it.
     std::shared_ptr<const scheduler_v1::RollbackJournal> rollbackJournal = nullptr;
 };
 
@@ -306,11 +295,8 @@ private:
         L1BuildInput const& l1Input) const;
 
     EngineTracker m_tracker;
-    /// Serializes the newPayload commit section [prepareMPTPruneRows -> merge -> onCommit ->
-    /// artifact consume] against every other commit: MPTPruner stages the block's counting
-    /// work on one shared overlay between the two hooks, so concurrent commits (the
-    /// duplicate-newPayload race the commit path comments describe) would corrupt it. Held
-    /// across co_await, the same pattern as BaselineScheduler::m_commitMutex.
+    /// Serializes commit attempts and artifact consumption. Execution finalizes pruning into
+    /// the payload's private layer; retries merge the same immutable rows.
     std::mutex m_commitMutex;
     std::unordered_map<PayloadID, EthPayloadArtifacts<ViewType>> m_artifacts;
     MemPoolType& m_memPool;

@@ -1033,6 +1033,8 @@ public:
             execution.mptDelta =
                 co_await ledger::mpt::computeMptStateDelta(view, parentHeader.stateRoot,
                     ledgerConfig, m_commitObserver->needsRefCountDeltas(), blockRevision);
+            co_await prepareMPTPruneRowsForExecution(
+                *m_commitObserver, ethHeader.number, *execution.mptDelta, view);
             execution.stateRoot = execution.mptDelta->stateRoot;
         }
         else
@@ -1050,7 +1052,8 @@ public:
     /// row before any execution. A stale replay (number <= head) or a gap
     /// (number > head + 1) throws std::runtime_error instead of executing.
     ///
-    /// @tparam GlobalStateStorage MultiLayerStorage-like: fork()/pushView()/mergeBackStorage()
+    /// @tparam GlobalStateStorage MultiLayerStorage-like: fork(false,
+    /// false)/pushView()/mergeBackStorage()
     /// @param rawUncles raw uncle-header RLP elements (PoW blocks only; empty on PoS)
     /// @param mergeBlock first PoS (merge) block number; blocks below it are PoW and
     ///        receive coinbase/uncle rewards, blocks at or above it pay none
@@ -1111,7 +1114,7 @@ public:
         }
 
         // 1. Fork the execution view, then the height guard.
-        auto view = globalStateStorage.fork();
+        auto view = globalStateStorage.fork(false, false);
         view.newMutable();
 
         // 1a. Height guard: the block must be the DIRECT child of the ledger head
@@ -1162,7 +1165,7 @@ public:
                     {
                         co_await rollbackChainLocked(globalStateStorage, ethHeader.number - 1);
                         // Re-fork: the rolled-back state must be the view's backend.
-                        view = globalStateStorage.fork();
+                        view = globalStateStorage.fork(false, false);
                         view.newMutable();
                         currentNumber =
                             co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
@@ -1220,25 +1223,16 @@ public:
         std::optional<RollbackJournal> rollbackJournal;
         if (m_reorgWindow > 0)
         {
-            auto committed = globalStateStorage.forkCommitted();
+            auto committed = globalStateStorage.fork(false, false);
             rollbackJournal = co_await captureRollbackJournal(view, committed);
         }
 
         // 8. Commit: FIB-104 pattern — push the executed view, then merge the ledger
-        //    prewrite buffer atomically. If anything after the push throws, roll the
-        //    pushed view back (popFrontStorage) so a dirty layer never stays on the
-        //    storage stack to pollute later sync rounds — the same rollback pattern
-        //    BaselineScheduler::coExecuteBlock uses around pushView.
+        //    prewrite buffer atomically with the exact executed layer. A failure discards
+        //    that layer and the whole block so later sync rounds re-execute from the parent.
         //
-        //    MPT pruning (CommitObserver.h): the observer's pre-commit hook turns the
-        //    block's node delta into the deletion keys of expired "/mpt/" node rows,
-        //    applied to prewriteStorage so the deletions land in the SAME WriteBatch as
-        //    the block data; onCommit fires only after the batch has landed. The
-        //    [prepare -> merge -> onCommit] triple runs under m_commitMutex, held from
-        //    this function's entry (BaselineSchedulerMPTHelpers.h's serialization
-        //    contract). A commit
-        //    that fails before onCommit is retried by the sync loop and simply re-runs
-        //    the hook — the pruner's staged overlay is discarded and re-derived.
+        //    Pruning rows were finalized in the executed layer. Commit only adds the ledger
+        //    prewrite and merges that immutable layer; onCommit fires after the batch lands.
         globalStateStorage.pushView(std::move(view));
         try
         {
@@ -1304,13 +1298,6 @@ public:
                 co_await writeRollbackJournalRows(
                     prewriteStorage, ethHeader.number, *rollbackJournal, m_reorgWindow);
             }
-            if (mptDelta)
-            {
-                // The deletions of expired node rows land in the SAME WriteBatch as the
-                // block data (crash-atomicity contract, CommitObserver.h).
-                co_await prepareMPTPruneRows(
-                    *m_commitObserver, ethHeader.number, *mptDelta, prewriteStorage);
-            }
             co_await globalStateStorage.mergeBackStorage(prewriteStorage);
         }
         catch (...)
@@ -1318,14 +1305,8 @@ public:
             globalStateStorage.popFrontStorage();
             throw;
         }
-        // CommitObserver timing contract: AFTER the block's WriteBatch landed. Deliberately
-        // OUTSIDE the rollback try/catch (matching BaselineScheduler-tpp.h and
-        // EngineServiceImpl.h): by now mergeBackStorage has landed and popped this block's
-        // layer, so if an observer ever violated the no-throw contract, the catch above
-        // would pop a deque that no longer holds this block and the resulting
-        // NotExistsImmutableStorageError would mask the observer's own diagnostic for a
-        // block that is in fact committed. onCommit must not throw (Noop and MPTPruner
-        // don't); a violation propagates untouched.
+        // CommitObserver timing contract: AFTER the exact block layer and its ledger prewrite
+        // landed. onCommit must not throw (Noop and MPTPruner don't); a violation propagates.
         if (mptDelta)
         {
             m_commitObserver->onCommit(ethHeader.number, *mptDelta);
@@ -1335,12 +1316,10 @@ public:
         co_return std::move(result);
     }
 
-    /// Roll the committed chain back to @p targetNumber (EL shallow reorg, Phase 3 —
-    /// EthereumChainRollback.h), restoring flat state, counters and the ledger head and
-    /// deleting the rolled-back blocks' number-keyed rows, then re-sync the commit observer
-    /// (the MPT pruner rebuilds its counts from the new head). Serialized against
-    /// verifyAndCommit on m_commitMutex. @throws RollbackRefused when the target is beyond
-    /// the reorg window or a journal row is missing — the caller turns that into a resync.
+    /// Restore flat state, MPT/pruning rows, counters and the ledger head from journals in
+    /// one batch, then clear the cache. Serialized against verifyAndCommit on m_commitMutex.
+    /// @throws RollbackRefused when
+    /// the target exceeds the window or a usable journal is missing; the caller resyncs.
     template <class GlobalStateStorage>
     task::Task<RollbackResult> rollbackChain(
         GlobalStateStorage& globalStateStorage, protocol::BlockNumber targetNumber)
@@ -1479,29 +1458,14 @@ public:
 
 private:
     /// m_commitMutex must already be held (verifyAndCommit's stale-reorg retry and the public
-    /// rollbackChain both are): the rollback body plus the observer re-sync.
+    /// rollbackChain both are).
     template <class GlobalStateStorage>
     task::Task<RollbackResult> rollbackChainLocked(
         GlobalStateStorage& globalStateStorage, protocol::BlockNumber targetNumber)
     {
-        auto result =
-            co_await rollbackCommittedChain(globalStateStorage, targetNumber, m_reorgWindow);
-        // Re-sync the observer's chain-derived in-memory state AFTER the rollback batch
-        // landed (MPTPruner re-walks the post-rollback roots; Noop ignores the hook). The
-        // lookup only ever resolves blocks <= newHead, whose header rows the rollback keeps.
-        typename ledger::mpt::CommitObserver::StateRootLookup stateRootAt =
-            [&globalStateStorage, this](
-                protocol::BlockNumber number) -> task::Task<std::optional<bcos::h256>> {
-            auto committed = globalStateStorage.forkCommitted();
-            auto block = co_await ledger::getBlockData(
-                committed, number, ledger::HEADER, m_blockFactory.get());
-            if (!block || !block->blockHeader())
-            {
-                co_return std::nullopt;
-            }
-            co_return std::make_optional(block->blockHeader()->stateRoot());
-        };
-        co_await m_commitObserver->coOnRollback(result.newHead, std::move(stateRootAt));
+        auto result = co_await rollbackCommittedChain(globalStateStorage, targetNumber,
+            m_reorgWindow, m_commitObserver->needsRefCountDeltas());
+        globalStateStorage.clearCacheStorage();
         co_return result;
     }
 

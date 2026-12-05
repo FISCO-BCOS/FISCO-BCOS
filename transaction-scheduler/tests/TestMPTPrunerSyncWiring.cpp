@@ -23,7 +23,7 @@
  *        driven through verifyAndCommit — the commit path Ethereum EL-mode devp2p block sync
  *        uses. Asserts:
  *          (a) every committed block fires the pruner: the just-committed root reads count 1
- *              with no deadline, and the watermark advances to the head;
+ *              with no deadline in persistent state;
  *          (b) past the window the committed "/mpt/" node-row count plateaus (bounded) —
  *              deletions land PHYSICALLY via the tombstones riding each block's WriteBatch;
  *          (c) roots inside [head-N, head] keep their node rows, older roots are gone from
@@ -470,8 +470,11 @@ BOOST_FIXTURE_TEST_CASE(prunerWiredIntoSyncCommitPath, MPSFixture)
             //     commit really fired the pruner's hooks.
             BOOST_CHECK(pruner->countOf(roots[number]) == std::optional<uint64_t>{1});
             BOOST_CHECK(!pruner->deadlineOf(roots[number]).has_value());
+            if (number >= 2)
+            {
+                BOOST_CHECK_EQUAL(pruner->pendingCount(), 3U);
+            }
         }
-        BOOST_CHECK_EQUAL(pruner->watermark(), c_head);
         BOOST_CHECK_GT(pruner->trackedCount(), 0U);
 
         // (b) Bounded, converged node count: with N=1 the root of block r is obsoleted at
@@ -518,7 +521,6 @@ BOOST_FIXTURE_TEST_CASE(prunerWiredIntoSyncCommitPath, MPSFixture)
             staleRejected = true;
         }
         BOOST_CHECK(staleRejected);
-        BOOST_CHECK_EQUAL(pruner->watermark(), c_head);
         BOOST_CHECK_EQUAL(pruner->trackedCount(), trackedBefore);
         BOOST_CHECK_EQUAL(co_await mptNodeRowCount(backend), nodeCounts[c_head]);
         {

@@ -119,6 +119,7 @@ private:
 
         virtual task::Task<std::unique_ptr<IteratorConcept>> rangeBegin() = 0;
         virtual task::Task<std::unique_ptr<IteratorConcept>> rangeSeekBegin(const Key& key) = 0;
+        virtual bool globallyOrdered() const = 0;
 
         // Generic merge: iterate source and write to destination
         virtual task::Task<void> mergeFrom(StorageConcept& from) = 0;
@@ -169,6 +170,8 @@ private:
     struct StorageModel : StorageConcept
     {
         explicit StorageModel(Storage& storage) : m_storage(std::addressof(storage)) {}
+
+        bool globallyOrdered() const override { return kGloballyOrderedStorage<Storage>; }
 
         task::Task<std::vector<std::optional<ValueType>>> readSome(AnyKeyView keys) override
         {
@@ -270,6 +273,8 @@ private:
 public:
     // Expose Value type to satisfy readOne operator() return type requirement
     using Value = ValueType;
+
+    bool globallyOrdered() const { return m_self->globallyOrdered(); }
 
     // Type-erased iterator facade that satisfies Iterator concept
     class Iterator

@@ -325,7 +325,6 @@ BOOST_AUTO_TEST_CASE(failedCommitRetainsExecutionResultForRetry)
     BOOST_REQUIRE(executedHeader);
 
     prewriteBlockFails = true;
-
     Error::Ptr firstError;
     baselineScheduler.commitBlock(executedHeader,
         [&](Error::Ptr error, ledger::LedgerConfig::Ptr) { firstError = std::move(error); });

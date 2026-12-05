@@ -229,8 +229,8 @@ public:
     // bcos::engine::OpCanonicalReader (engine/bcos-engine/OpCanonicalReaderImpl.h).
 
     /// The read view of @p blockHash's chain: forkChain(ancestors incl. the block itself) for
-    /// a window block, forkCommitted() for the finalized tip, nullopt for anything else
-    /// (finalized blocks below the tip are the ledger's, read them through forkCommitted()).
+    /// a window block, fork(false, false) for the finalized tip, nullopt for anything else
+    /// (finalized blocks below the tip are the ledger's, read them through fork(false, false)).
     task::Task<std::optional<ViewType>> viewAt(bcos::crypto::HashType blockHash)
     {
         co_await hydrateFinalized();
@@ -336,7 +336,7 @@ public:
                 co_return std::nullopt;
             }
         }
-        auto view = m_multiLayerStorage->forkCommitted();
+        auto view = m_multiLayerStorage->fork(false, false);
         co_return co_await ledger::getBlockHash(view, number, ledger::fromStorage);
     }
 
@@ -867,7 +867,7 @@ private:
             auto const finalized = m_finalizedNumber.load();
             if (number > 0 && number <= finalized)
             {
-                auto tipView = m_multiLayerStorage->forkCommitted();
+                auto tipView = m_multiLayerStorage->fork(false, false);
                 auto const canonicalAtHeight =
                     co_await ledger::getBlockHash(tipView, number, ledger::fromStorage);
                 if (number == finalized && canonicalAtHeight.has_value() &&
@@ -2022,7 +2022,7 @@ private:
         {
             co_return;
         }
-        auto view = m_multiLayerStorage->forkCommitted();
+        auto view = m_multiLayerStorage->fork(false, false);
         auto const tip =
             co_await bcos::ledger::getCurrentBlockNumber(view, bcos::ledger::fromStorage);
         if (tip == -1)

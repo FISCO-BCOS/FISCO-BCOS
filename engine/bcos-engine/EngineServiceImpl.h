@@ -216,7 +216,7 @@ public:
             }
         }
 
-        auto view = m_globalStateStorage.get().fork();
+        auto view = m_globalStateStorage.get().fork(false, false);
         auto headBlockNumber = co_await bcos::ledger::getBlockNumber(
             view, forkchoiceState.headBlockHash, bcos::ledger::fromStorage);
         auto safeBlockNumber = co_await bcos::ledger::getBlockNumber(
@@ -441,9 +441,8 @@ private:
         /// received payloads leave these null/empty.
         bcos::protocol::BlockHeader::Ptr header;
         std::vector<protocol::TransactionReceipt::Ptr> receipts;
-        /// The block's MPT delta (null on the XOR-root path). newPayload hands it to the
-        /// CommitObserver (MPT pruning) when the block commits; kept until the durable write
-        /// succeeds, same rule as header/receipts, so a failed attempt's retry re-reads it.
+        /// The block's MPT delta (null on the XOR-root path), retained for post-commit
+        /// notification.
         std::shared_ptr<const ledger::mpt::MPTDeltaLayer> mptDelta = nullptr;
     };
 
@@ -576,8 +575,7 @@ private:
         protocol::Block::Ptr persistBlock;
         std::shared_ptr<protocol::ConstTransactions> blockTxs;
         // The committing block's MPT delta (null on the XOR-root path), borrowed from the
-        // payload entry for the pruning hooks below; the entry keeps owning it until the
-        // durable-write consume step, so a failed attempt's retry re-reads it there.
+        // payload entry for post-commit notification.
         std::shared_ptr<const ledger::mpt::MPTDeltaLayer> commitMptDelta;
         bool parentKnown = false;
         bool cacheHit = false;
@@ -651,6 +649,7 @@ private:
                 PayloadValidationStatus::Syncing, std::nullopt, std::nullopt);
         }
 
+        std::unique_lock commitLock(m_commitMutex);
         {
             std::unique_lock lock(x_state);
             auto it = m_payloadCache.find(payloadId);
@@ -666,17 +665,37 @@ private:
                 co_return engine_common::makeStatus(
                     PayloadValidationStatus::InvalidBlockHash, std::nullopt, mismatch);
             }
-
             // If this payload was built locally (via updateForkchoice), commit the view's
             // state changes to storage. Externally received payloads have no view to commit.
-            // Commit contract: pushView + view.reset() happen here under x_state (a
-            // concurrent duplicate newPayload must never push the same view twice); the
-            // Retry only when a view or header is still pending durable commit.
+            // Commit contract: m_commitMutex serializes all queue/artifact mutations, while
+            // x_state ensures a concurrent duplicate cannot push the same view twice.
             if (it->second.view || it->second.header)
             {
                 stateLayerQueued = true;
                 if (it->second.view)
                 {
+                    bool discardAbandonedLayers = false;
+                    for (auto cacheIt = m_payloadCache.begin(); cacheIt != m_payloadCache.end();)
+                    {
+                        if (cacheIt->first != payloadId && cacheIt->second.header &&
+                            !cacheIt->second.view)
+                        {
+                            std::erase_if(m_blockHashToPayloadId,
+                                [&](auto const& kv) { return kv.second == cacheIt->first; });
+                            std::erase(m_payloadOrder, cacheIt->first);
+                            cacheIt = m_payloadCache.erase(cacheIt);
+                            discardAbandonedLayers = true;
+                        }
+                        else
+                        {
+                            ++cacheIt;
+                        }
+                    }
+                    if (discardAbandonedLayers)
+                    {
+                        engine_common::discardQueuedLayers(m_globalStateStorage.get());
+                    }
+                    it = m_payloadCache.find(payloadId);
                     m_globalStateStorage.get().pushView(std::move(*it->second.view));
                 }
                 it->second.view.reset();
@@ -722,40 +741,23 @@ private:
                             return protocol::Transaction::ConstPtr(tx.decoded);
                         }) |
                         std::ranges::to<std::vector>());
-                    // header/receipts stay intact here: they are consumed only after the
-                    // durable write succeeds, so a throw leaves the entry retryable.
+                    // header/receipts are consumed only after the single durable-write attempt.
                 }
             }
         }  // x_state released — safe to co_await below.
 
-        // MPT pruning (CommitObserver) serialization: m_commitMutex guards the whole commit
-        // section — the pruning hooks stage the block's counting work on one shared overlay
-        // between coPreparePruneRows and onCommit (BaselineSchedulerMPTHelpers.h's
-        // prepareMPTPruneRows contract), so [prepare -> merge -> onCommit] must be serialized
-        // against every other commit, exactly like BaselineScheduler::m_commitMutex (which is
-        // likewise held across co_await). The mutex also settles the concurrent-duplicate
-        // race the comments below describe: the first call to enter commits; a duplicate that
-        // pops the still-unconsumed artifact blocks here and is detected by the re-validation
-        // immediately after locking.
-        std::unique_lock commitLock(m_commitMutex);
+        // The executed layer contains absolute pruning rows. Commit attempts only merge those
+        // fixed rows; a failed attempt retains its artifact for the normal whole-commit retry.
         if (persistLedger)
         {
             bool committedByDuplicate = false;
             {
                 std::unique_lock lock(x_state);
                 auto it = m_payloadCache.find(payloadId);
-                // The entry is consumed by resetting its header after a successful commit
-                // (below), so a present-but-headerless entry means a concurrent duplicate
-                // already landed this block's rows AND counted its delta — re-firing either
-                // would merge idempotent rows but DOUBLE-COUNT the reference movements. A
-                // missing entry is the pre-existing eviction race, answered SYNCING above.
                 committedByDuplicate = it != m_payloadCache.end() && !it->second.header;
             }
             if (committedByDuplicate)
             {
-                // The block IS committed; skip the commit work and fall through to the
-                // idempotent VALID. stateLayerQueued is cleared too: this call owns no layer,
-                // so it must not drain (the no-op duplicate rule at stateLayerQueued).
                 persistLedger = false;
                 stateLayerQueued = false;
             }
@@ -765,33 +767,6 @@ private:
         {
             co_await ledger::prewriteBlockToBuffer(
                 *m_ledger, blockTxs, persistBlock, prewriteStorage);
-            // MPT pruning: the observer turns the block's delta into the deletion keys of
-            // expired node rows, applied to prewriteStorage so deletions land in the SAME
-            // WriteBatch as the block data — the same hook (and ordering) as
-            // BaselineScheduler::coCommitBlock. A throw here fails the commit before any row
-            // lands; the CL's retry re-runs it (the pruner's staged overlay is discarded and
-            // re-derived, so the retry reproduces the identical batch).
-            if (commitMptDelta)
-            {
-                co_await scheduler_v1::prepareMPTPruneRows(*m_commitObserver,
-                    request.executionPayload.blockNumber, *commitMptDelta, prewriteStorage);
-            }
-            // Land the prewritten rows together with the oldest queued layer (the
-            // commit contract's prewrite+merge pairing), then drain the whole queue.
-            // mergeBackStorage throws NotExistsImmutableStorageError on an empty
-            // deque and exposes no emptiness query; the empty case is NOT an error
-            // here: a concurrent duplicate of this newPayload may have
-            // drained the layer between the two attempts, and its prewritten rows
-            // are identical to ours — mergeToBackends then lands the rows directly
-            // (idempotent) instead of surfacing a spurious internal error where the
-            // Engine API requires the idempotent VALID. The drain loop then removes
-            // every remaining queued layer: one left behind by an abandoned failed
-            // merge would otherwise make every later commit merge
-            // one-behind, leaving the newest payload's state queued in-memory —
-            // lost on restart — though it answered VALID. (The MultiLayerStorage
-            // doc itself prescribes draining "in a loop until empty".) Note: awaits
-            // stay OUT of the catch handlers (C++20 forbids them there) — the
-            // handler only records whether the rows still need landing.
             bool rowsLanded = false;
             try
             {
@@ -799,20 +774,11 @@ private:
                 rowsLanded = true;
             }
             catch (bcos::storage2::NotExistsImmutableStorageError const&)
-            {
-                // Queue already empty — nothing to pair with; land the rows below.
-            }
+            {}
             if (!rowsLanded)
             {
                 co_await m_globalStateStorage.get().mergeToBackends(prewriteStorage);
             }
-            co_await engine_common::drainQueuedLayers(m_globalStateStorage.get());
-            // CommitObserver timing contract (CommitObserver.h): AFTER the block's WriteBatch
-            // landed. Deliberately before the artifact consume below and with no co_await in
-            // between: if a retry ever re-ran the hooks for an already-counted block the
-            // double-count would degrade to leaks, while skipping onCommit for a merged block
-            // would under-count and could later delete a live node — the ordering chosen
-            // fails toward the leak side. onCommit must not throw (Noop and MPTPruner don't).
             if (commitMptDelta)
             {
                 m_commitObserver->onCommit(request.executionPayload.blockNumber, *commitMptDelta);
@@ -820,10 +786,12 @@ private:
         }
         else if (stateLayerQueued)
         {
-            // A queued layer without durable work still has to reach the backends. A payload
-            // that owns nothing does not drain, so a no-op duplicate cannot merge another
-            // block's in-flight layer (and cannot fail on that layer's merge either).
-            co_await engine_common::drainQueuedLayers(m_globalStateStorage.get());
+            try
+            {
+                co_await m_globalStateStorage.get().mergeBackStorage();
+            }
+            catch (bcos::storage2::NotExistsImmutableStorageError const&)
+            {}
         }
 
         {
@@ -1232,11 +1200,8 @@ private:
     }
 
     mutable std::shared_mutex x_state;
-    /// Serializes the newPayload commit section [prepareMPTPruneRows -> merge -> onCommit]
-    /// against every other commit: MPTPruner stages the block's counting work on one shared
-    /// overlay between the two hooks, so concurrent commits (the duplicate-newPayload race the
-    /// commit path comments describe) would corrupt it. Held across co_await, the same pattern
-    /// as BaselineScheduler::m_commitMutex.
+    /// Serializes commit attempts and artifact consumption. Execution finalizes pruning into
+    /// the payload's private layer; failed commits retain artifacts for ordinary retry.
     std::mutex m_commitMutex;
     std::reference_wrapper<MemPoolType> m_memPool;
     std::reference_wrapper<GlobalStateStorageType> m_globalStateStorage;

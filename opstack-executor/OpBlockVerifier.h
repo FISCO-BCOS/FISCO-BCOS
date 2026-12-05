@@ -350,10 +350,9 @@ inline std::string renderCommitmentField(std::string_view field, OpEthBlockCommi
 /// executed view, persisted by the previous block's commit) — the height guard enforces it.
 ///
 /// The class is a template over the MultiLayerStorage type (the same storage the engine-lane
-/// OpScheduler serves); commit is serialized on m_commitMutex and follows the FIB-104
-/// pattern: pushView → prewriteBlockToBuffer(+MPT prune rows) → mergeBackStorage, with
-/// popFrontStorage rollback if anything after the push throws. The CommitObserver (MPT
-/// pruning seam) matches the L1 verifier: null keeps the Noop.
+/// OpScheduler serves). Execution finalizes MPT pruning rows; commit pairs the ledger prewrite
+/// with that exact layer in one batch and discards the whole block on failure. Null observer
+/// keeps the Noop.
 template <class MultiLayerStorage>
 class OpBlockVerifier
 {
@@ -413,7 +412,7 @@ public:
         //    for the same reason), then the height guard: the block must be the direct child
         //    of the ledger head this call commits on top of. The view is purely local until
         //    step 8's pushView, so throwing here discards it with zero state pollution.
-        auto view = m_multiLayerStorage->forkCommitted();
+        auto view = m_multiLayerStorage->fork(false, false);
         view.newMutable();
         auto const currentNumber =
             co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
@@ -604,13 +603,12 @@ public:
         }
         result.commitments = computed;
         result.blockHash = blockHash;
+        co_await scheduler_v1::prepareMPTPruneRowsForExecution(
+            *m_commitObserver, number, mptDelta, view);
 
         // 8. Commit: FIB-104 pattern — push the executed view, then merge the ledger prewrite
-        //    buffer atomically; on any failure after the push, roll the pushed view back
-        //    (popFrontStorage) so a dirty layer never stays on the storage stack. The
-        //    [prepareMPTPruneRows -> merge -> onCommit] triple holds m_commitMutex (the
-        //    BaselineSchedulerMPTHelpers.h serialization contract); onCommit fires only after
-        //    the WriteBatch landed, outside the rollback scope.
+        //    buffer atomically with the exact executed layer. Any failure discards that layer
+        //    and the complete block; onCommit fires only after the WriteBatch landed.
         std::unique_lock commitLock(m_commitMutex);
         m_multiLayerStorage->pushView(std::move(view));
         try
@@ -643,11 +641,6 @@ public:
             // matches the OP commit path (OpScheduler::commitPersist).
             co_await ledger::prewriteBlockToBuffer(
                 *m_ledger, blockTxs, outBlock, prewriteStorage, blockHash, /*writeNonces=*/false);
-            // The deletions of expired "/mpt/" node rows land in the SAME WriteBatch as the
-            // block data (crash-atomicity contract, CommitObserver.h); a Noop observer
-            // returns an empty batch.
-            co_await scheduler_v1::prepareMPTPruneRows(
-                *m_commitObserver, number, mptDelta, prewriteStorage);
             co_await m_multiLayerStorage->mergeBackStorage(prewriteStorage);
         }
         catch (...)
@@ -673,10 +666,7 @@ private:
     bcos::ledger::LedgerInterface::Ptr m_ledger;
     bcos::IOServicePool::Ptr m_ioServicePool;
     std::shared_ptr<bcos::ledger::mpt::CommitObserver> m_commitObserver;
-    // Serializes the commit section's [prepareMPTPruneRows -> merge -> onCommit] triple
-    // against every other commit feeding the same observer (the L1 verifier keeps the same
-    // mutex for the same reason). The sync loop commits strictly sequentially; the mutex
-    // keeps the contract independent of that caller property.
+    // Serializes each single-attempt merge and post-commit notification.
     std::mutex m_commitMutex;
 };
 

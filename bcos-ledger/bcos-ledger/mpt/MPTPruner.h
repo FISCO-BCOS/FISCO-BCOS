@@ -14,9 +14,9 @@
  *  limitations under the License.
  *
  * @file MPTPruner.h
- * @brief MPTPruner — the reference-counting, windowed-deletion CommitObserver with fully
- *        in-memory counts: rebuilt by a reachability walk over the recent state roots at
- *        every startup; only expired "/mpt/" node deletions land in the block's WriteBatch
+ * @brief MPTPruner — reference-counting, windowed deletion with counts inline in the
+ *        node storage RLP, a persistent deadline queue, and on-demand batched reads;
+ *        node updates, deletions and queue changes share the block's WriteBatch
  *        (spec §4.8, §5.6)
  */
 #pragma once
@@ -26,8 +26,10 @@
 #include "Constants.h"
 #include "Errors.h"
 #include "NodeDecoder.h"
+#include "NodeStorageCodec.h"
 #include <bcos-framework/ledger/Features.h>
 #include <bcos-framework/ledger/FeaturesStorage.h>
+#include <bcos-framework/ledger/LedgerTypeDef.h>
 #include <bcos-framework/storage/Entry.h>
 #include <bcos-framework/storage2/Storage.h>
 #include <bcos-framework/transaction-executor/StateKey.h>
@@ -44,12 +46,17 @@
 #include <boost/throw_exception.hpp>
 #include <algorithm>
 #include <atomic>
+#include <charconv>
+#include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -116,44 +123,28 @@ struct SweepInlineCompletionCheck<Backend, true>
 /// Reference-counting MPT pruning (spec §4.8), one instance per chain over the committed-state
 /// backend (production: GlobalStateStorage::latestBackend()).
 ///
-/// All pruning state is IN MEMORY — no refcount rows, queue rows, watermarks or seed markers are
-/// persisted anywhere:
-///  - m_counts:  hash → {count, deadline?}. One reference CREATION (each emission of the node by
-///    a trie build — MPTDeltaLayer::refCountDeltas, NOT the deduplicated newNodes map) is +1; one
-///    obsoletion is −1, saturating at 0. A count dropping to 0 schedules the deletion at
-///    blockNumber + pruneWindow; rising back above 0 before then revokes the schedule.
-///  - m_pending: deadline → hashes, the delete queue. Confirmed deletions erase the Entry (a
-///    later revival re-creates it via its +1).
+/// Persistent pruning state:
+///  - each "/mpt/" row stores [refCount, deadline, rawNodeRlp]. The hash is still computed only
+///    over rawNodeRlp; the metadata never changes the state root.
+///  - the deadline queue is persisted beside the nodes. Node and queue updates share the block's
+///    WriteBatch. Head root, tracked count and prune window are also persisted.
+///  - RebuildContext is local to init() and holds the temporary count/deadline tables.
+///    Normal block execution reads persisted values on demand instead of reconstructing maps.
 ///
-/// Because nothing is persisted, every startup REBUILDS both tables by walking the committed
-/// tries (init): the window guarantee keeps the roots of [head−N, head] complete on disk, so the
-/// walk is always resolvable. A restart therefore self-heals any drift, and enabling pruning on
-/// an existing chain needs no seeding or guard — the rebuild covers whatever history is on disk.
-///
-/// Per block, coPreparePruneRows runs inside the commit coroutine under the commit mutex, BEFORE
-/// the block's storage layers merge. It never touches m_counts/m_pending directly: the block's
-/// effects are computed on a scratch OVERLAY (m_staged*, seeded from the entries the block
-/// touches), which onCommit applies to the base tables. The commit flow calls onCommit only
-/// after the block's WriteBatch landed, so a failed merge leaves the counts untouched and the
-/// retried block's prepare recomputes from the pre-block state, producing the identical batch —
-/// prepare is idempotent under commit retry (a direct apply would double-count the deltas and
-/// could schedule the deletion of a node a parallel trie still references):
-///  1. the block's refCountDeltas are applied to the overlay (schedules armed/revoked as above,
-///     staged against the base queue);
-///  2. the queue is consumed up to the current block in full (steady state the matured amount
-///     is ≈ one block's delta): each candidate is re-checked against its entry AS UPDATED
-///     BY THIS BLOCK (a node this very block revived reads count > 0 in the overlay and is not
-///     deleted), and confirmed deletions (count == 0 AND deadline == the queue entry's
-///     deadline — anything else is a stale entry left by a revival or a re-arm) go into the
-///     batch's `deletions` as the single "/mpt/" node-row key. The commit flow applies the
-///     deletions to prewriteStorage, so node deletions land in ONE WriteBatch with the block
-///     data: no crash window, no worker thread racing a concurrent commit (the F2 review fix).
+/// Per block, coPreparePruneRows runs at execution time over the exact parent view, excluding
+/// the current block's provisional rows. Its overlay is block-local: reference movements produce
+/// absolute final values, and matured queue entries are read through the same parent view. The
+/// caller writes those values into the private block layer before publication. Commit only
+/// merges that immutable layer, so merging it again never applies a reference delta twice.
 ///
 /// Window guarantee: a node referenced by the state of block r can only be obsoleted at some
 /// block o > r, so its deletion is consumed at o + N >= r + N + 1 — every state root in
 /// [head − N, head] keeps its full node set on disk (N + 1 provable states).
 ///
-/// Startup rebuild (init), given head = currentBlock and the first MPT block firstMptBlock
+/// Explicit rebuild (forceRebuild, missing/mismatched metadata, or a garbage sweep) deletes
+/// existing rollback journals before its first persistent MPT mutation, since those startup
+/// changes have no journal preimages. Given head = currentBlock and the first MPT block
+/// firstMptBlock
 /// (scenario B/L2: genesis, block 0; scenario A: feature_mpt_state_root's activation block + 1 —
 /// the activation block itself still commits a legacy XOR root), window start
 /// S = max(firstMptBlock, head−N):
@@ -162,7 +153,7 @@ struct SweepInlineCompletionCheck<Backend, true>
 ///    refCountDeltas' per-emission semantics); at each account leaf Account::decode yields the
 ///    storageRoot, non-empty storage tries are walked the same way.
 ///  - Phase 2 (deadlines): walk the roots head−1 .. S NEWEST-FIRST with subtree dedup against
-///    everything already counted (m_counts IS the seen set: Phase 1 plus the newer roots of
+///    everything already counted (context.counts IS the seen set: Phase 1 plus the newer roots of
 ///    this phase): a newly seen node is
 ///    one the head state no longer references, last referenced by the NEWEST root that still
 ///    holds it, s — it was obsoleted at s+1, so deadline = s+1+N (still in the future:
@@ -173,9 +164,9 @@ struct SweepInlineCompletionCheck<Backend, true>
 ///    recovers only roots still on disk, so the walk stops there and the effective window
 ///    starts at the first surviving root.
 ///    Phases 1 and 2 share ONE traversal implementation (walkTrie): the stack, the batched
-///    node-row read (storage2::readSome — MultiGet underneath) and the descend rules live
-///    there once; each phase supplies only its per-node callback (count-and-descend vs.
-///    dedup-against-m_counts-then-arm).
+///    node-row read (storage2::readSome, MultiGet on RocksDB) and the
+///    descend rules live there once; each phase supplies only its per-node callback
+///    (count-and-descend vs. dedup-against-context.counts-then-arm).
 ///  - Phase 3 (first-sweep of pre-existing garbage): scan the "/mpt/" table; a row in neither
 ///    the counts nor the queue is unreachable garbage (historical leak, or nodes written before
 ///    pruning was enabled). Driven by storage.mpt_prune_sweep_garbage: disabled (the default)
@@ -227,8 +218,8 @@ public:
 
     /// The stateRoot of block @p n (nullopt when that block's header is unavailable). A pre-MPT
     /// block may return its legacy XOR root — init truncates the walk at firstMptBlock via the
-    /// features, so the callable need not distinguish. Aliased from the observer base so the
-    /// rollback hook (coOnRollback) and the startup rebuild share one type.
+    /// features, so the callable need not distinguish. Aliased from the observer base for
+    /// startup recovery.
     using StateRootLookup = CommitObserver::StateRootLookup;
 
     /// Called after each deleted chunk of the startup sweep: rows deleted so far, garbage rows
@@ -247,21 +238,41 @@ public:
       : m_backend(std::addressof(backend)), m_pruneWindow(pruneWindow)
     {}
 
-    /// Rebuild the in-memory counts and delete queue from the committed state (see the class
-    /// comment for the three phases). Runs synchronously at boot, before the scheduler starts
-    /// committing — no concurrency. No persistence, no startup guard: any chain state with the
-    /// window's roots intact rebuilds correctly. @p sweepGarbage mirrors
+    /// Restore persistent pruning state at boot. A matching head and prune window loads only
+    /// metadata and the deadline queue; otherwise the three rebuild phases run synchronously
+    /// before the scheduler starts committing. @p forceRebuild forces that reachability walk;
+    /// @p allowRebuild=false refuses it with an actionable error instead of allocating the map.
+    /// @p sweepGarbage mirrors
     /// storage.mpt_prune_sweep_garbage: false skips the Phase-3 garbage scan entirely (only an
     /// informational hint is logged), true deletes the unreachable rows while scanning.
+    /// A failed initialization leaves recovery required; subsequent prepare calls refuse new
+    /// blocks until initialization completes successfully.
     /// @throws MPTInvariantViolation when a
     /// reachable node row is missing (the trie is the source of truth — fail loud, same
     /// convention as Trie.h) or the head header carries no root.
-    bcos::task::Task<void> init(bcos::protocol::BlockNumber currentBlock, int64_t executorVersion,
-        StateRootLookup stateRootAt, bool sweepGarbage, GarbageProgress progress = {})
+    struct InitResult
     {
-        m_watermark.store(currentBlock, std::memory_order_relaxed);
-        m_executorVersion = executorVersion;
+        size_t trackedCount = 0;
+        size_t scheduledCount = 0;
+        uint64_t lastSweepDeleted = 0;
+    };
 
+    bcos::task::Task<InitResult> init(bcos::protocol::BlockNumber currentBlock,
+        int64_t executorVersion, StateRootLookup stateRootAt, bool sweepGarbage,
+        GarbageProgress progress = {}, bool forceRebuild = false, bool allowRebuild = true)
+    {
+        m_recoveryRequired = true;
+        auto result = co_await initImpl(currentBlock, executorVersion, std::move(stateRootAt),
+            sweepGarbage, std::move(progress), forceRebuild, allowRebuild);
+        m_recoveryRequired = false;
+        co_return result;
+    }
+
+private:
+    bcos::task::Task<InitResult> initImpl(bcos::protocol::BlockNumber currentBlock,
+        int64_t executorVersion, StateRootLookup stateRootAt, bool sweepGarbage,
+        GarbageProgress progress, bool forceRebuild, bool allowRebuild)
+    {
         bcos::ledger::Features features;
         co_await features.readFromStorage(*m_backend, currentBlock);
         using Flag = bcos::ledger::Features::Flag;
@@ -287,7 +298,7 @@ public:
                 << "MPT pruning: MPT inactive at boot, counts start empty (the activation "
                    "block's first build seeds them)"
                 << LOG_KV("head", currentBlock);
-            co_return;
+            co_return InitResult{};
         }
 
         auto const headRoot = co_await stateRootAt(currentBlock);
@@ -299,11 +310,33 @@ public:
                     std::to_string(currentBlock)));
         }
 
+        auto const metadata = co_await readMetadataState(*headRoot);
+        if ((forceRebuild || sweepGarbage || !metadata.present || !metadata.matches) &&
+            !allowRebuild)
+        {
+            BOOST_THROW_EXCEPTION(
+                MPTInvariantViolation{} << bcos::errinfo_comment(
+                    "MPT pruning: reference-count rebuild requires a full reachability walk "
+                    "and a large temporary in-memory map. Set "
+                    "storage.mpt_prune_allow_rebuild=true and restart to allow it, or set "
+                    "storage.mpt_prune_window=-1 to disable pruning"));
+        }
+        if (!forceRebuild && !sweepGarbage && metadata.present && metadata.matches)
+        {
+            auto const scheduled = co_await coPendingCount();
+            MPT_PRUNER_LOG(INFO) << "MPT pruning: restored persistent reference counts"
+                                 << LOG_KV("head", currentBlock)
+                                 << LOG_KV("tracked", metadata.tracked)
+                                 << LOG_KV("scheduled", scheduled);
+            co_return InitResult{.trackedCount = metadata.tracked, .scheduledCount = scheduled};
+        }
+
+        RebuildContext context;
         // Phase 1: count the head state's references.
         MPT_PRUNER_LOG(INFO) << "MPT pruning: rebuild phase 1 — counting the head state's "
                                 "references (a full trie walk, progress logged every "
                              << REBUILD_LOG_INTERVAL << " nodes)" << LOG_KV("head", currentBlock);
-        co_await countWalk(*headRoot, true);
+        co_await countWalk(context, *headRoot, true);
 
         // Phase 2: newest-first over [head−N, head): attribute each no-longer-live node to the
         // newest root still referencing it, deadline = s+1+N. The oldest in-window root head−N
@@ -341,12 +374,15 @@ public:
                     << LOG_KV("pruneWindow", m_pruneWindow);
                 break;
             }
-            co_await deadlineWalk(*root, true, static_cast<uint64_t>(block + 1 + m_pruneWindow));
+            co_await deadlineWalk(
+                context, *root, true, static_cast<uint64_t>(block + 1 + m_pruneWindow));
             MPT_PRUNER_LOG(INFO) << "MPT pruning: rebuild phase 2 — in-window root walked"
                                  << LOG_KV("block", block) << LOG_KV("windowStart", windowStart)
-                                 << LOG_KV("tracked", m_counts.size())
-                                 << LOG_KV("scheduled", pendingCount());
+                                 << LOG_KV("tracked", context.counts.size())
+                                 << LOG_KV("scheduled", rebuildPendingCount(context.pending));
         }
+
+        co_await persistRebuild(context, *headRoot);
 
         // Phase 3: unreachable-garbage sweep. With the sweep disabled (the config default) the
         // scan is SKIPPED outright — even counting the garbage would cost the full-table
@@ -364,19 +400,20 @@ public:
                                  << LOG_KV("head", currentBlock)
                                  << LOG_KV("firstMptBlock", *firstMptBlock)
                                  << LOG_KV("windowStart", windowStart)
-                                 << LOG_KV("tracked", m_counts.size())
-                                 << LOG_KV("scheduled", pendingCount())
+                                 << LOG_KV("tracked", context.counts.size())
+                                 << LOG_KV("scheduled", rebuildPendingCount(context.pending))
                                  << LOG_KV("sweepGarbage", false);
-            co_return;
+            co_return InitResult{.trackedCount = context.counts.size(),
+                .scheduledCount = rebuildPendingCount(context.pending)};
         }
         // sweepGarbage=true: scan the "/mpt/" table for unreachable rows (never counted, never
         // queued) and delete WHILE scanning in SWEEP_DELETE_CHUNK batches, never materializing
         // the full garbage set: each range iterator survives deleting already-passed keys
         // (MemoryStorage's ordered index invalidates only erased elements; RocksDBStorage2's
-        // RANGE_SEEK pins a snapshot). Garbage rows are by definition not in m_counts, so no
+        // RANGE_SEEK pins a snapshot). Garbage rows are by definition not in context.counts, so no
         // in-memory table needs a fix-up. The scan is SHARDED on the first hash byte:
         // tbb::parallel_for runs one body per span, driving the coroutine storage API with
-        // tbb::syncWait. init runs before the scheduler starts committing, so m_counts is
+        // tbb::syncWait. init runs before the scheduler starts committing, so context.counts is
         // READ-ONLY for the whole sweep and the shards share it without synchronization; the
         // counters are atomic. A backend without concurrent iterators (kParallelSweepSafe) runs
         // ONE shard spanning the whole table instead — the same code, sequential, with the
@@ -406,7 +443,8 @@ public:
                              << shardCount << " shard(s) (progress logged every "
                              << SWEEP_SCAN_LOG_INTERVAL << " rows)";
         oneapi::tbb::parallel_for(size_t{0}, shardCount,
-            [this, &scanned, &garbage, &garbageDeleted, &progress, &progressMutex](size_t shard) {
+            [this, &context, &scanned, &garbage, &garbageDeleted, &progress, &progressMutex](
+                size_t shard) {
                 auto const startKey = [shard] {
                     (void)shard;  // unused when shardCount == 1 (clang -Wunused-lambda-capture)
                     if constexpr (shardCount > 1)
@@ -431,7 +469,9 @@ public:
                     }
                 }();
                 auto iterator = bcos::task::tbb::syncWait(
-                    bcos::storage2::range(*m_backend, bcos::storage2::RANGE_SEEK, startKey));
+                    bcos::storage2::kGloballyOrderedStorage<Backend> ?
+                        bcos::storage2::range(*m_backend, bcos::storage2::RANGE_SEEK, startKey) :
+                        bcos::storage2::range(*m_backend));
                 std::vector<bcos::executor_v1::StateKey> chunk;
                 while (auto item = bcos::task::tbb::syncWait(iterator.next()))
                 {
@@ -439,7 +479,11 @@ public:
                     bcos::executor_v1::StateKeyView const keyView{key};
                     if (keyView.m_table != bcos::storage2::kMPTTable)
                     {
-                        break;
+                        if constexpr (bcos::storage2::kGloballyOrderedStorage<Backend>)
+                        {
+                            break;
+                        }
+                        continue;
                     }
                     if constexpr (shardCount > 1)
                     {
@@ -459,7 +503,7 @@ public:
                             << LOG_KV("garbage", garbage.load(std::memory_order_relaxed))
                             << LOG_KV(
                                    "garbageDeleted", garbageDeleted.load(std::memory_order_relaxed))
-                            << LOG_KV("tracked", m_counts.size());
+                            << LOG_KV("tracked", context.counts.size());
                     }
                     if (!std::get_if<storage::Entry>(std::addressof(std::get<1>(*item))))
                     {
@@ -474,7 +518,7 @@ public:
                     }
                     bcos::h256 const hash{reinterpret_cast<bcos::byte const*>(keyView.m_key.data()),
                         bcos::h256::SIZE};
-                    if (m_counts.contains(hash))
+                    if (context.counts.contains(hash))
                     {
                         continue;
                     }
@@ -515,48 +559,37 @@ public:
                              << LOG_KV("head", currentBlock)
                              << LOG_KV("firstMptBlock", *firstMptBlock)
                              << LOG_KV("windowStart", windowStart)
-                             << LOG_KV("tracked", m_counts.size())
-                             << LOG_KV("scheduled", pendingCount())
+                             << LOG_KV("tracked", context.counts.size())
+                             << LOG_KV("scheduled", rebuildPendingCount(context.pending))
                              << LOG_KV("scanned", scanned.load(std::memory_order_relaxed))
                              << LOG_KV("garbage", garbage.load(std::memory_order_relaxed))
                              << LOG_KV("garbageDeleted",
                                     garbageDeleted.load(std::memory_order_relaxed))
                              << LOG_KV("sweepGarbage", sweepGarbage);
-        m_lastSweepDeleted = garbageDeleted.load(std::memory_order_relaxed);
+        co_return InitResult{.trackedCount = context.counts.size(),
+            .scheduledCount = rebuildPendingCount(context.pending),
+            .lastSweepDeleted = garbageDeleted.load(std::memory_order_relaxed)};
     }
 
-    /// The pruning rows for @p blockNumber: only the deletions of expired nodes — pruning keeps
-    /// no metadata on disk. Pure in-memory computation plus no reads; issues no writes itself.
-    /// IDEMPOTENT under commit retry: the block's effects are staged on the m_staged* overlay
-    /// and land on m_counts/m_pending only in onCommit (which the commit flow calls after the
-    /// block's WriteBatch landed), so a retried block recomputes from the pre-block state and
-    /// produces the identical batch — applying the refCountDeltas twice would schedule (and
-    /// eventually delete) nodes a parallel trie still references.
-    bcos::task::Task<PruneRowBatch> coPreparePruneRows(
+public:
+    /// Compute absolute pruning rows for @p blockNumber from its parent view. All overlay state
+    /// is local to this call; no observer-owned count or queue overlay survives into commit.
+    bcos::task::Task<PruneRowBatch> coPreparePruneRows(PruneStateView& parentView,
         bcos::protocol::BlockNumber blockNumber, MPTDeltaLayer const& delta) override
     {
+        if (m_recoveryRequired)
+        {
+            BOOST_THROW_EXCEPTION(MPTInvariantViolation{} << bcos::errinfo_comment(
+                                      "MPT pruning recovery is required; restart the block flow "
+                                      "and complete initialization before executing more blocks"));
+        }
         PruneRowBatch out;
-        // Fresh overlay per prepare; entries it does not touch read through to the base tables.
-        // A previous uncommitted overlay (a failed commit whose retry this is) is DISCARDED —
-        // the retry re-derives everything from the pre-block state.
-        m_stagedCounts.clear();
-        m_stagedDeadlineErases.clear();
-        m_stagedDeadlineInserts.clear();
+        std::unordered_map<bcos::h256, Entry, H256FastHash> originalCounts;
+        std::unordered_map<bcos::h256, bcos::bytes, H256FastHash> stagedRaw;
+        std::unordered_map<bcos::h256, Entry, H256FastHash> stagedCounts;
+        std::map<uint64_t, std::unordered_set<bcos::h256>> stagedDeadlineErases;
+        std::map<uint64_t, std::unordered_set<bcos::h256>> stagedDeadlineInserts;
 
-        // A delta that changed nodes but carries an EMPTY refCountDeltas means the tally was
-        // never kept (a build run with trackRefCounts=false — production avoids this via
-        // needsRefCountDeltas — so reaching here is a producer WIRING bug). The set reading
-        // this would fall back to (+1 per newNodes hash, −1 per obsoleted/intraBlock hash)
-        // cannot see duplicate emissions: content-addressed nodes shared across this block's
-        // tries are created once per referencing trie but appear once in the deduplicated
-        // newNodes map, so creations would be under-counted and a later obsoletion would
-        // delete a node another trie still references (MPTDeltaLayer::refCountDeltas'
-        // comment). Fail LOUD, not skip: skipping is not a pure leak either — nodes born in
-        // the skipped block stay uncounted forever, so their later obsoletion could still
-        // delete a live node. Throwing fails this block's commit (coPreparePruneRows is
-        // co_awaited on the BaselineScheduler commit path), surfacing the bug on the first
-        // block it affects. A fully empty delta is the normal empty block and passes through
-        // silently.
         if (delta.refCountDeltas.empty() &&
             (!delta.newNodes.empty() || !delta.obsoletedNodes.empty() ||
                 !delta.intraBlockObsoleted.empty()))
@@ -564,149 +597,212 @@ public:
             BOOST_THROW_EXCEPTION(
                 MPTInvariantViolation{} << bcos::errinfo_comment(
                     "MPT pruning: block " + std::to_string(blockNumber) +
-                    " carries node changes but no refCountDeltas tally "
-                    "(newNodes=" +
-                    std::to_string(delta.newNodes.size()) +
-                    ", obsoletedNodes=" + std::to_string(delta.obsoletedNodes.size()) +
-                    ", intraBlockObsoleted=" + std::to_string(delta.intraBlockObsoleted.size()) +
-                    ") — the producer ran without trackRefCounts; check "
-                    "the observer's needsRefCountDeltas wiring"));
+                    " carries node changes but no refCountDeltas tally; check the observer's "
+                    "needsRefCountDeltas wiring"));
         }
 
         auto const horizon = static_cast<uint64_t>(blockNumber);
-
-        // Seed the overlay with a copy of every base entry the block can touch: the movements'
-        // hashes, plus every hash sitting in an expired queue bucket (the consumption re-check
-        // below reads those entries as updated by this block).
+        std::unordered_set<bcos::h256, H256FastHash> required;
         for (auto const& [hash, movement] : delta.refCountDeltas)
         {
-            if (auto const it = m_counts.find(hash); it != m_counts.end())
-            {
-                m_stagedCounts.emplace(hash, it->second);
-            }
+            required.insert(hash);
         }
-        for (auto const& [deadline, bucket] : m_pending)
+        for (auto const& [hash, raw] : delta.newNodes)
         {
+            required.insert(hash);
+            stagedRaw[hash] = raw;
+        }
+
+        std::map<uint64_t, std::unordered_set<bcos::h256>> matured;
+        bool const globallyOrdered = parentView.globallyOrdered();
+        auto queueIterator = co_await (
+            globallyOrdered ? bcos::storage2::range(parentView, bcos::storage2::RANGE_SEEK,
+                                  bcos::executor_v1::StateKey{
+                                      bcos::storage2::kMPTPruneQueueTable, std::string_view{}}) :
+                              bcos::storage2::range(parentView));
+        while (auto item = co_await queueIterator.next())
+        {
+            bcos::executor_v1::StateKeyView const key{std::get<0>(*item)};
+            if (key.m_table != bcos::storage2::kMPTPruneQueueTable)
+            {
+                if (globallyOrdered)
+                {
+                    break;
+                }
+                continue;
+            }
+            auto const [deadline, hash] = decodeQueueKey(key);
             if (deadline > horizon)
             {
-                break;
+                if (globallyOrdered)
+                {
+                    break;
+                }
+                continue;
             }
-            for (auto const& hash : bucket)
+            if (!std::get_if<bcos::storage::Entry>(std::addressof(std::get<1>(*item))))
             {
-                if (m_stagedCounts.contains(hash))
-                {
-                    continue;
-                }
-                if (auto const it = m_counts.find(hash); it != m_counts.end())
-                {
-                    m_stagedCounts.emplace(hash, it->second);
-                }
+                continue;
             }
+            required.insert(hash);
+            matured[deadline].insert(hash);
         }
 
-        // Apply the block's reference movements ON THE OVERLAY. A node this block revived
-        // (0→>0) reads as alive for the deletion re-check below, because the overlay counts are
-        // updated first. stageSchedule()/revoke() mutate the overlay entry and stage the
-        // matching queue-bucket change against the base queue; onCommit applies both.
+        auto hashes = required | std::views::transform([](auto const& hash) { return hash; }) |
+                      std::ranges::to<std::vector>();
+        auto keys = hashes | std::views::transform([](auto const& hash) {
+            return bcos::ledger::mptNodeStateKey(hash);
+        }) | std::ranges::to<std::vector>();
+        auto const entries = co_await bcos::storage2::readSome(parentView, std::move(keys));
+        for (size_t i = 0; i < entries.size(); ++i)
+        {
+            auto& entry = stagedCounts[hashes[i]];
+            if (!entries[i])
+            {
+                continue;
+            }
+            auto stored = decodeStoredNode(entries[i]->get());
+            entry.count = stored.refCount;
+            if (stored.deadline != 0)
+            {
+                entry.deadline = stored.deadline;
+            }
+            originalCounts.emplace(hashes[i], entry);
+            stagedRaw[hashes[i]] = std::move(stored.rlp);
+        }
+
         for (auto const& [hash, movement] : delta.refCountDeltas)
         {
-            auto& entry = m_stagedCounts[hash];  // seeded above, or a fresh {0, none}
+            auto& entry = stagedCounts[hash];
             uint64_t const newCount = static_cast<uint64_t>(
                 std::max<int64_t>(0, static_cast<int64_t>(entry.count) + movement));
             bool const wasObsoleted =
                 delta.obsoletedNodes.contains(hash) || delta.intraBlockObsoleted.contains(hash);
             if (newCount == 0 && wasObsoleted && !entry.deadline)
             {
-                // >0→0, or the saturating 0→0 of a node with no counted history: schedule the
-                // deletion.
-                stageSchedule(hash, static_cast<uint64_t>(blockNumber + m_pruneWindow));
+                entry.deadline = static_cast<uint64_t>(blockNumber + m_pruneWindow);
+                stagedDeadlineInserts[*entry.deadline].insert(hash);
             }
             else if (newCount > 0 && entry.deadline)
             {
-                // 0→>0: revived before its deletion ran — revoke the schedule.
-                revoke(hash, entry);
+                stagedDeadlineErases[*entry.deadline].insert(hash);
+                if (auto const inserted = stagedDeadlineInserts.find(*entry.deadline);
+                    inserted != stagedDeadlineInserts.end())
+                {
+                    inserted->second.erase(hash);
+                    if (inserted->second.empty())
+                    {
+                        stagedDeadlineInserts.erase(inserted);
+                    }
+                }
+                entry.deadline.reset();
             }
             entry.count = newCount;
         }
 
-        // Consume the expired delete queue, oldest deadline first, in full — in steady state
-        // the matured amount is ≈ one block's delta. The CONSUMED view is the base queue minus
-        // the staged erases (a bucket entry this block's movements already revoked is skipped);
-        // the removals themselves are only staged — onCommit mutates the base buckets.
-        for (auto bucketIt = m_pending.begin();
-            bucketIt != m_pending.end() && bucketIt->first <= horizon; ++bucketIt)
+        for (auto const& [deadline, bucket] : matured)
         {
-            uint64_t const deadline = bucketIt->first;
-            for (auto const& hash : bucketIt->second)
+            for (auto const& hash : bucket)
             {
-                if (auto const erasedIt = m_stagedDeadlineErases.find(deadline);
-                    erasedIt != m_stagedDeadlineErases.end() && erasedIt->second.contains(hash))
+                if (auto const erased = stagedDeadlineErases.find(deadline);
+                    erased != stagedDeadlineErases.end() && erased->second.contains(hash))
                 {
-                    continue;  // revoked by this block's movements — never a candidate
+                    continue;
                 }
-                // Re-check before deleting: a queue entry is only a hint — the count entry (AS
-                // UPDATED BY THIS BLOCK, read overlay-then-base) is the verdict. count == 0 AND
-                // deadline == this entry's deadline confirms the schedule was never revoked or
-                // re-armed (a re-armed node carries a NEWER deadline, mismatching this stale
-                // entry).
-                Entry const* entry = nullptr;
-                if (auto const stagedIt = m_stagedCounts.find(hash);
-                    stagedIt != m_stagedCounts.end())
-                {
-                    entry = std::addressof(stagedIt->second);
-                }
-                else if (auto const baseIt = m_counts.find(hash); baseIt != m_counts.end())
-                {
-                    entry = std::addressof(baseIt->second);
-                }
-                bool const confirmed = entry != nullptr && entry->count == 0 &&
-                                       entry->deadline == deadline &&
-                                       // Unreachable under correct accounting (an emission this
-                                       // block implies a positive post-block count), kept as a
-                                       // belt-and-braces: never delete a node this block's own
-                                       // flush is writing in the same WriteBatch — a leak
-                                       // beats a deleted live node.
+                auto& entry = stagedCounts[hash];
+                bool const confirmed = entry.count == 0 && entry.deadline == deadline &&
                                        !delta.newNodes.contains(hash);
                 if (confirmed)
                 {
                     out.deletions.push_back(bcos::ledger::mptNodeStateKey(hash));
-                    // onCommit erases the base entry (a later revival re-creates it via its +1).
-                    auto& staged = m_stagedCounts[hash];
-                    staged.count = 0;
-                    staged.deadline.reset();
-                    m_stagedDeadlineErases[deadline].insert(hash);
+                    entry.deadline.reset();
+                    stagedDeadlineErases[deadline].insert(hash);
                 }
-                else if (entry == nullptr || entry->count != 0 || entry->deadline != deadline)
+                else if (entry.count != 0 || entry.deadline != deadline)
                 {
-                    // Disqualified for a self-healing reason — revoked, re-armed (a newer
-                    // deadline mismatches this stale queue entry) or untracked: the hint is
-                    // dead weight, consumed with the bucket.
-                    m_stagedDeadlineErases[deadline].insert(hash);
-                }
-                else
-                {
-                    // count == 0 and the deadline matches, blocked ONLY by the newNodes
-                    // belt-and-braces — unreachable under correct accounting, so worth a loud
-                    // log. KEEP the queue entry: the next block's prepare re-checks it (the
-                    // entry is consistent, just deferred), while erasing it here would orphan
-                    // the count entry ({count 0, expired deadline}, referenced by no bucket)
-                    // until a restart.
-                    MPT_PRUNER_LOG(WARNING)
-                        << "MPT pruning: the newNodes guard blocked a matured deletion whose "
-                           "count entry still matches its schedule (unreachable under correct "
-                           "accounting) — the queue entry is kept for re-check at the next "
-                           "block"
-                        << LOG_KV("block", blockNumber) << LOG_KV("deadline", deadline)
-                        << LOG_KV("hash", hash.abridged());
+                    stagedDeadlineErases[deadline].insert(hash);
                 }
             }
         }
 
-        // Steady-state observability. `out.deletions` IS the batch handed back to the caller —
-        // this block's CONFIRMED deletions. The staged counting (m_staged*) is not yet
-        // committed, so tracked/pending/nextDeadline deliberately read the BASE tables: the
-        // pre-block committed state, not the overlay (onCommit applies the staged changes only
-        // after the block's WriteBatch landed).
+        for (auto const& [deadline, hashesForDeadline] : stagedDeadlineErases)
+        {
+            for (auto const& hash : hashesForDeadline)
+            {
+                out.queueDeletions.push_back(queueStateKey(deadline, hash));
+            }
+        }
+        for (auto const& [deadline, hashesForDeadline] : stagedDeadlineInserts)
+        {
+            for (auto const& hash : hashesForDeadline)
+            {
+                out.queueUpserts.emplace_back(
+                    queueStateKey(deadline, hash), makeEntry(std::string_view{}));
+            }
+        }
+
+        uint64_t tracked = 0;
+        if (auto entry = co_await bcos::storage2::readOne(
+                parentView, metadataKey(bcos::storage2::kMPTPruneTrackedCountKey));
+            entry)
+        {
+            tracked = parseMetadataInteger<uint64_t>(
+                entry->get(), bcos::storage2::kMPTPruneTrackedCountKey);
+        }
+        int64_t trackedDelta = 0;
+        for (auto const& [hash, staged] : stagedCounts)
+        {
+            auto const original = originalCounts.find(hash);
+            bool const before = original != originalCounts.end() &&
+                                (original->second.count != 0 || original->second.deadline);
+            bool const after = staged.count != 0 || staged.deadline.has_value();
+            if (before != after)
+            {
+                trackedDelta += after ? 1 : -1;
+            }
+            if (!after)
+            {
+                continue;
+            }
+            bool const changed = original == originalCounts.end() ||
+                                 original->second.count != staged.count ||
+                                 original->second.deadline != staged.deadline;
+            if (!changed && !delta.newNodes.contains(hash))
+            {
+                continue;
+            }
+            auto const raw = stagedRaw.find(hash);
+            if (raw == stagedRaw.end())
+            {
+                continue;
+            }
+            out.upserts.emplace_back(bcos::ledger::mptNodeStateKey(hash),
+                makeEntry(encodeStoredNode(
+                    bcos::ref(raw->second), staged.count, staged.deadline.value_or(0))));
+        }
+        tracked = static_cast<uint64_t>(
+            std::max<int64_t>(0, static_cast<int64_t>(tracked) + trackedDelta));
+
+        auto headRoot = delta.stateRoot;
+        if (headRoot == bcos::h256{})
+        {
+            if (auto entry = co_await bcos::storage2::readOne(
+                    parentView, metadataKey(bcos::storage2::kMPTPruneHeadRootKey));
+                entry && entry->get().size() == bcos::h256::SIZE)
+            {
+                auto const raw = entry->get();
+                headRoot = bcos::h256(bcos::bytesConstRef(
+                    reinterpret_cast<bcos::byte const*>(raw.data()), raw.size()));
+            }
+            else
+            {
+                BOOST_THROW_EXCEPTION(MPTInvariantViolation{} << bcos::errinfo_comment(
+                                          "MPT pruning: block " + std::to_string(blockNumber) +
+                                          " has no stateRoot in its delta or parent metadata"));
+            }
+        }
+        appendMetadata(out, tracked, headRoot);
+
         if (!out.deletions.empty())
         {
             MPT_PRUNER_LOG(DEBUG) << "MPT pruning: block deletions confirmed"
@@ -715,15 +811,12 @@ public:
         }
         if (blockNumber % summaryLogInterval(m_pruneWindow) == 0)
         {
-            auto const nextDeadline = nextPendingDeadline();
             MPT_PRUNER_LOG(INFO) << "MPT pruning: steady-state summary"
                                  << LOG_KV("block", blockNumber)
                                  << LOG_KV("deletions", out.deletions.size())
-                                 << LOG_KV("tracked", trackedCount())
-                                 << LOG_KV("pending", pendingCount())
-                                 << LOG_KV("nextDeadline", nextDeadline ?
-                                                               std::to_string(*nextDeadline) :
-                                                               std::string{"-"});
+                                 << LOG_KV("tracked", tracked)
+                                 << LOG_KV("queueUpserts", out.queueUpserts.size())
+                                 << LOG_KV("queueDeletions", out.queueDeletions.size());
         }
         co_return out;
     }
@@ -731,133 +824,109 @@ public:
     /// The pruner counts references from the delta — the build must maintain the tally.
     bool needsRefCountDeltas() const noexcept override { return true; }
 
-    /// EL-mode shallow-reorg hook (EthereumChainRollback.h): after a rollback to @p newHead the
-    /// in-memory counts/queue no longer describe the chain — blocks above newHead armed or
-    /// consumed schedules that must be re-derived. Nothing was persisted, so the exact fix is
-    /// the same rebuild every startup runs: discard every table (including any uncommitted
-    /// staged overlay) and re-walk the post-rollback roots. Costs a full head-trie walk per
-    /// reorg — the accepted trade-off for exact self-healing, and only paid when pruning is
-    /// enabled (the default Noop observer keeps the hook a no-op). The startup window
-    /// invariant (mpt_prune_window >= reorg_window, enforced by NodeConfig) guarantees every
-    /// root in [newHead - N, newHead] is still fully resolvable on disk. The garbage sweep is
-    /// NOT re-run: a reorg deletes no node rows itself, and the next boot's sweep policy
-    /// covers whatever the rollback made unreachable.
-    bcos::task::Task<void> coOnRollback(
-        bcos::protocol::BlockNumber newHead, StateRootLookup stateRootAt) override
-    {
-        m_stagedCounts.clear();
-        m_stagedDeadlineErases.clear();
-        m_stagedDeadlineInserts.clear();
-        m_counts.clear();
-        m_pending.clear();
-        co_await init(newHead, m_executorVersion, std::move(stateRootAt), /*sweepGarbage=*/false);
-    }
-
-    /// After the block's WriteBatch: apply the staged overlay to the base tables and advance
-    /// the in-memory watermark. coPreparePruneRows staged the block's counting work precisely so
-    /// that a failed merge (which never reaches this hook) leaves the counts untouched and the
-    /// commit retry reproduces the identical batch. Deletions already landed with the batch —
-    /// there is nothing to hand off. The CommitObserver contract forbids throwing and blocking
-    /// here.
-    void onCommit(bcos::protocol::BlockNumber blockNumber, MPTDeltaLayer const& /*delta*/) override
-    {
-        for (auto const& [deadline, hashes] : m_stagedDeadlineErases)
-        {
-            if (auto const bucketIt = m_pending.find(deadline); bucketIt != m_pending.end())
-            {
-                for (auto const& hash : hashes)
-                {
-                    bucketIt->second.erase(hash);
-                }
-                if (bucketIt->second.empty())
-                {
-                    m_pending.erase(bucketIt);
-                }
-            }
-        }
-        for (auto const& [deadline, hashes] : m_stagedDeadlineInserts)
-        {
-            auto& bucket = m_pending[deadline];
-            bucket.insert(hashes.begin(), hashes.end());
-        }
-        for (auto const& [hash, staged] : m_stagedCounts)
-        {
-            if (staged.count == 0 && !staged.deadline)
-            {
-                m_counts.erase(hash);  // confirmed-deleted, or never tracked
-            }
-            else
-            {
-                m_counts[hash] = staged;
-            }
-        }
-        m_stagedCounts.clear();
-        m_stagedDeadlineErases.clear();
-        m_stagedDeadlineInserts.clear();
-
-        auto current = m_watermark.load(std::memory_order_relaxed);
-        while (current < blockNumber &&
-               !m_watermark.compare_exchange_weak(current, blockNumber, std::memory_order_relaxed))
-        {
-        }
-    }
-
-    /// Highest committed block number this pruner has seen (currentBlock at init(), onCommit
-    /// afterwards). −1 before either. Purely observational — nothing is persisted.
-    bcos::protocol::BlockNumber watermark() const noexcept
-    {
-        return m_watermark.load(std::memory_order_relaxed);
-    }
-
-    /// Outcome of the latest startup garbage sweep (init Phase 3), for logging/tooling.
-    uint64_t lastSweepDeleted() const noexcept { return m_lastSweepDeleted; }
-
     /// The tracked reference count of @p hash, or nullopt when untracked (never seen, or
     /// already deleted and erased). Introspection for tests and tooling.
     std::optional<uint64_t> countOf(bcos::h256 const& hash) const
     {
-        auto const it = m_counts.find(hash);
-        if (it == m_counts.end())
+        auto stored = bcos::task::syncWait(readStoredNode(hash));
+        if (!stored)
         {
             return std::nullopt;
         }
-        return it->second.count;
+        return stored->refCount;
     }
 
     /// The deletion deadline currently armed for @p hash, or nullopt when none.
     std::optional<uint64_t> deadlineOf(bcos::h256 const& hash) const
     {
-        auto const it = m_counts.find(hash);
-        if (it == m_counts.end())
+        auto stored = bcos::task::syncWait(readStoredNode(hash));
+        if (!stored || stored->deadline == 0)
         {
             return std::nullopt;
         }
-        return it->second.deadline;
+        return stored->deadline;
     }
 
-    /// Total scheduled deletions across all deadlines.
-    size_t pendingCount() const noexcept
+    bcos::task::Task<size_t> coPendingCount() const
     {
+        constexpr bool ordered = bcos::storage2::kGloballyOrderedStorage<Backend>;
+        auto iterator =
+            co_await (ordered ? bcos::storage2::range(*m_backend, bcos::storage2::RANGE_SEEK,
+                                    bcos::executor_v1::StateKey{
+                                        bcos::storage2::kMPTPruneQueueTable, std::string_view{}}) :
+                                bcos::storage2::range(*m_backend));
         size_t total = 0;
-        for (auto const& [deadline, bucket] : m_pending)
+        while (auto item = co_await iterator.next())
         {
-            total += bucket.size();
+            bcos::executor_v1::StateKeyView const key{std::get<0>(*item)};
+            if (key.m_table != bcos::storage2::kMPTPruneQueueTable)
+            {
+                if constexpr (ordered)
+                {
+                    break;
+                }
+                continue;
+            }
+            if (std::get_if<bcos::storage::Entry>(std::addressof(std::get<1>(*item))))
+            {
+                ++total;
+            }
         }
-        return total;
+        co_return total;
     }
 
-    /// The earliest armed deadline, or nullopt when the queue is empty.
-    std::optional<uint64_t> nextPendingDeadline() const noexcept
+    /// Total scheduled deletions across all deadlines, read from the committed queue.
+    size_t pendingCount() const { return bcos::task::syncWait(coPendingCount()); }
+
+    /// The earliest armed deadline, or nullopt when the committed queue is empty.
+    std::optional<uint64_t> nextPendingDeadline() const
     {
-        if (m_pending.empty())
+        constexpr bool ordered = bcos::storage2::kGloballyOrderedStorage<Backend>;
+        auto iterator = bcos::task::syncWait(
+            ordered ? bcos::storage2::range(*m_backend, bcos::storage2::RANGE_SEEK,
+                          bcos::executor_v1::StateKey{
+                              bcos::storage2::kMPTPruneQueueTable, std::string_view{}}) :
+                      bcos::storage2::range(*m_backend));
+        std::optional<uint64_t> earliest;
+        while (auto item = bcos::task::syncWait(iterator.next()))
         {
-            return std::nullopt;
+            bcos::executor_v1::StateKeyView const key{std::get<0>(*item)};
+            if (key.m_table != bcos::storage2::kMPTPruneQueueTable)
+            {
+                if constexpr (ordered)
+                {
+                    break;
+                }
+                continue;
+            }
+            if (std::get_if<bcos::storage::Entry>(std::addressof(std::get<1>(*item))))
+            {
+                auto const deadline = decodeQueueKey(key).first;
+                if (!earliest || deadline < *earliest)
+                {
+                    earliest = deadline;
+                }
+                if constexpr (ordered)
+                {
+                    return deadline;
+                }
+            }
         }
-        return m_pending.begin()->first;
+        return earliest;
     }
 
     /// Number of hashes with a count entry (counted live nodes plus scheduled ones).
-    size_t trackedCount() const noexcept { return m_counts.size(); }
+    size_t trackedCount() const
+    {
+        if (auto entry = bcos::task::syncWait(bcos::storage2::readOne(
+                *m_backend, metadataKey(bcos::storage2::kMPTPruneTrackedCountKey)));
+            entry)
+        {
+            return parseMetadataInteger<uint64_t>(
+                entry->get(), bcos::storage2::kMPTPruneTrackedCountKey);
+        }
+        return 0;
+    }
 
     /// Steady-state observability: coPreparePruneRows emits one INFO summary every
     /// summaryLogInterval(m_pruneWindow) blocks. The interval tracks the prune window — the
@@ -879,43 +948,404 @@ private:
         std::optional<uint64_t> deadline{};
     };
 
-    /// The hash-addressed children of @p node, plus — for an account-trie leaf — the account's
-    /// storage root. Inline node refs are embedded in their parent and never stored as rows, so
-    /// they carry no count and are not descended into (an inline subtree is < 32 bytes and can
-    /// hold no hash ref of its own).
-    static void descend(
-        TrieNode const& node, bool accountTrie, std::vector<std::pair<bcos::h256, bool>>& stack)
+    struct H256FastHash
     {
-        if (auto const* ext = std::get_if<ExtensionNode>(&node))
+        size_t operator()(bcos::h256 const& hash) const noexcept
         {
-            if (ext->child.size() == HASH_REF_ENCODED_SIZE && ext->child[0] == RLP_HASH_REF_PREFIX)
+            size_t value;
+            std::memcpy(&value, hash.data(), sizeof(value));
+            return value;
+        }
+    };
+
+    struct RebuildContext
+    {
+        using PendingMap = std::map<uint64_t, std::unordered_set<bcos::h256>>;
+
+        std::unordered_map<bcos::h256, Entry, H256FastHash> counts;
+        PendingMap pending;
+    };
+
+    static size_t rebuildPendingCount(typename RebuildContext::PendingMap const& pending) noexcept
+    {
+        size_t total = 0;
+        for (auto const& [deadline, bucket] : pending)
+        {
+            total += bucket.size();
+        }
+        return total;
+    }
+
+    using StoredNodeMap = std::unordered_map<bcos::h256, StoredNode, H256FastHash>;
+
+    static bcos::storage::Entry makeEntry(bcos::bytes value)
+    {
+        bcos::storage::Entry entry;
+        entry.set(std::move(value));
+        return entry;
+    }
+
+    static bcos::executor_v1::StateKey metadataKey(std::string_view key)
+    {
+        return {bcos::storage2::kMPTPruneMetaTable, key};
+    }
+
+    static bcos::executor_v1::StateKey queueStateKey(uint64_t deadline, bcos::h256 const& hash)
+    {
+        std::string key(8 + bcos::h256::SIZE, '\0');
+        for (size_t i = 0; i < 8; ++i)
+        {
+            key[i] = static_cast<char>((deadline >> ((7 - i) * 8)) & 0xff);
+        }
+        std::memcpy(key.data() + 8, hash.data(), bcos::h256::SIZE);
+        return {bcos::storage2::kMPTPruneQueueTable, key};
+    }
+
+    static std::pair<uint64_t, bcos::h256> decodeQueueKey(
+        bcos::executor_v1::StateKeyView const& key)
+    {
+        if (key.m_key.size() != 8 + bcos::h256::SIZE)
+        {
+            BOOST_THROW_EXCEPTION(MPTInvariantViolation{}
+                                  << bcos::errinfo_comment("invalid MPT prune queue key length"));
+        }
+        uint64_t deadline = 0;
+        for (size_t i = 0; i < 8; ++i)
+        {
+            deadline = (deadline << 8) | static_cast<uint8_t>(key.m_key[i]);
+        }
+        return {deadline,
+            bcos::h256(bcos::bytesConstRef(
+                reinterpret_cast<bcos::byte const*>(key.m_key.data() + 8), bcos::h256::SIZE))};
+    }
+
+    bcos::task::Task<StoredNodeMap> readStoredNodes(std::vector<bcos::h256> const& hashes) const
+    {
+        StoredNodeMap result;
+        if (hashes.empty())
+        {
+            co_return result;
+        }
+        auto keys = hashes | std::views::transform([](auto const& hash) {
+            return bcos::ledger::mptNodeStateKey(hash);
+        }) | std::ranges::to<std::vector>();
+        auto const entries = co_await bcos::storage2::readSome(*m_backend, std::move(keys));
+        for (size_t i = 0; i < entries.size(); ++i)
+        {
+            if (entries[i])
             {
-                stack.emplace_back(
-                    bcos::h256(bcos::bytesConstRef(ext->child.data(), ext->child.size())
-                            .getCroppedData(1)),
-                    accountTrie);
+                auto const raw = entries[i]->get();
+                result.emplace(hashes[i], decodeStoredNode(raw));
             }
         }
-        else if (auto const* branch = std::get_if<BranchNode>(&node))
+        co_return result;
+    }
+
+    bcos::task::Task<std::optional<StoredNode>> readStoredNode(bcos::h256 const& hash) const
+    {
+        auto nodes = co_await readStoredNodes({hash});
+        auto const it = nodes.find(hash);
+        if (it == nodes.end())
         {
-            for (auto const& child : branch->children)
+            co_return std::nullopt;
+        }
+        co_return std::move(it->second);
+    }
+
+    static bcos::storage::Entry makeEntry(std::string_view value)
+    {
+        bcos::storage::Entry entry;
+        entry.set(value);
+        return entry;
+    }
+
+    template <class Integer>
+    static Integer parseMetadataInteger(std::string_view raw, std::string_view field)
+    {
+        Integer value{};
+        auto const* begin = raw.data();
+        auto const* end = begin + raw.size();
+        auto const [position, error] = std::from_chars(begin, end, value);
+        if (error != std::errc{} || position != end)
+        {
+            BOOST_THROW_EXCEPTION(
+                MPTInvariantViolation{} << bcos::errinfo_comment(
+                    "invalid MPT prune metadata integer in " + std::string(field)));
+        }
+        return value;
+    }
+
+    void appendMetadata(PruneRowBatch& out, uint64_t tracked, bcos::h256 const& headRoot) const
+    {
+        out.upserts.emplace_back(metadataKey(bcos::storage2::kMPTPruneTrackedCountKey),
+            makeEntry(std::to_string(tracked)));
+        out.upserts.emplace_back(metadataKey(bcos::storage2::kMPTPruneHeadRootKey),
+            makeEntry(bcos::bytes(headRoot.begin(), headRoot.end())));
+        out.upserts.emplace_back(metadataKey(bcos::storage2::kMPTPruneWindowKey),
+            makeEntry(std::to_string(m_pruneWindow)));
+    }
+
+    struct MetadataState
+    {
+        bool present = false;
+        bool matches = false;
+        uint64_t tracked = 0;
+    };
+
+    bcos::task::Task<MetadataState> readMetadataState(bcos::h256 const& headRoot)
+    {
+        MetadataState state;
+        auto trackedEntry = co_await bcos::storage2::readOne(
+            *m_backend, metadataKey(bcos::storage2::kMPTPruneTrackedCountKey));
+        auto rootEntry = co_await bcos::storage2::readOne(
+            *m_backend, metadataKey(bcos::storage2::kMPTPruneHeadRootKey));
+        auto windowEntry = co_await bcos::storage2::readOne(
+            *m_backend, metadataKey(bcos::storage2::kMPTPruneWindowKey));
+        auto rebuildEntry = co_await bcos::storage2::readOne(
+            *m_backend, metadataKey(bcos::storage2::kMPTPruneRebuildInProgressKey));
+        state.present = trackedEntry && rootEntry && windowEntry;
+        if (!state.present)
+        {
+            co_return state;
+        }
+        auto const trackedRaw = trackedEntry->get();
+        auto const rootRaw = rootEntry->get();
+        auto const windowRaw = windowEntry->get();
+        state.tracked =
+            parseMetadataInteger<uint64_t>(trackedRaw, bcos::storage2::kMPTPruneTrackedCountKey);
+        auto const storedWindow =
+            parseMetadataInteger<int64_t>(windowRaw, bcos::storage2::kMPTPruneWindowKey);
+        state.matches =
+            (!rebuildEntry || rebuildEntry->get() == "0") && storedWindow == m_pruneWindow &&
+            rootRaw.size() == bcos::h256::SIZE &&
+            bcos::h256(bcos::bytesConstRef(
+                reinterpret_cast<bcos::byte const*>(rootRaw.data()), rootRaw.size())) == headRoot;
+        co_return state;
+    }
+
+    bcos::task::Task<void> invalidateRollbackJournals()
+    {
+        auto iterator = co_await (
+            bcos::storage2::kGloballyOrderedStorage<Backend> ?
+                bcos::storage2::range(*m_backend, bcos::storage2::RANGE_SEEK,
+                    bcos::executor_v1::StateKey{ledger::SYS_ROLLBACK_JOURNAL, std::string_view{}}) :
+                bcos::storage2::range(*m_backend));
+        std::vector<bcos::executor_v1::StateKey> chunk;
+        while (auto item = co_await iterator.next())
+        {
+            auto key = std::get<0>(*item);
+            bcos::executor_v1::StateKeyView const keyView{key};
+            if (keyView.m_table != ledger::SYS_ROLLBACK_JOURNAL)
             {
-                if (child.kind() == NodeRef::Kind::Hash)
+                if constexpr (bcos::storage2::kGloballyOrderedStorage<Backend>)
                 {
-                    stack.emplace_back(child.hash(), accountTrie);
+                    break;
+                }
+                continue;
+            }
+            chunk.push_back(std::move(key));
+            if (chunk.size() >= SWEEP_DELETE_CHUNK)
+            {
+                co_await bcos::storage2::removeSome(*m_backend, std::move(chunk));
+                chunk.clear();
+            }
+        }
+        if (!chunk.empty())
+        {
+            co_await bcos::storage2::removeSome(*m_backend, std::move(chunk));
+        }
+    }
+
+    bcos::task::Task<void> clearPersistentQueue()
+    {
+        auto iterator =
+            co_await (bcos::storage2::kGloballyOrderedStorage<Backend> ?
+                          bcos::storage2::range(*m_backend, bcos::storage2::RANGE_SEEK,
+                              bcos::executor_v1::StateKey{
+                                  bcos::storage2::kMPTPruneQueueTable, std::string_view{}}) :
+                          bcos::storage2::range(*m_backend));
+        std::vector<bcos::executor_v1::StateKey> chunk;
+        while (auto item = co_await iterator.next())
+        {
+            bcos::executor_v1::StateKeyView const key{std::get<0>(*item)};
+            if (key.m_table != bcos::storage2::kMPTPruneQueueTable)
+            {
+                if constexpr (bcos::storage2::kGloballyOrderedStorage<Backend>)
+                {
+                    break;
+                }
+                continue;
+            }
+            chunk.push_back(std::get<0>(*item));
+            if (chunk.size() >= SWEEP_DELETE_CHUNK)
+            {
+                co_await bcos::storage2::removeSome(*m_backend, std::move(chunk));
+                chunk.clear();
+            }
+        }
+        if (!chunk.empty())
+        {
+            co_await bcos::storage2::removeSome(*m_backend, std::move(chunk));
+        }
+    }
+
+    bcos::task::Task<void> persistNodeCounts(
+        RebuildContext& context, std::vector<bcos::h256> const& hashes)
+    {
+        auto storedNodes = co_await readStoredNodes(hashes);
+        std::vector<std::pair<bcos::executor_v1::StateKey, bcos::storage::Entry>> upserts;
+        for (auto const& hash : hashes)
+        {
+            auto const stored = storedNodes.find(hash);
+            if (stored == storedNodes.end())
+            {
+                BOOST_THROW_EXCEPTION(MPTInvariantViolation{} << bcos::errinfo_comment(
+                                          "MPT pruning rebuild: reachable node row missing"));
+            }
+            auto const& computed = context.counts[hash];
+            auto const deadline = computed.deadline.value_or(0);
+            if (stored->second.refCount == computed.count && stored->second.deadline == deadline)
+            {
+                continue;
+            }
+            upserts.emplace_back(bcos::ledger::mptNodeStateKey(hash),
+                makeEntry(
+                    encodeStoredNode(bcos::ref(stored->second.rlp), computed.count, deadline)));
+        }
+        if (!upserts.empty())
+        {
+            co_await bcos::storage2::writeSome(*m_backend, std::move(upserts));
+        }
+    }
+
+    bcos::task::Task<void> invalidateUntrackedNodes(RebuildContext& context)
+    {
+        auto iterator = co_await (
+            bcos::storage2::kGloballyOrderedStorage<Backend> ?
+                bcos::storage2::range(*m_backend, bcos::storage2::RANGE_SEEK,
+                    bcos::executor_v1::StateKey{bcos::storage2::kMPTTable, std::string_view{}}) :
+                bcos::storage2::range(*m_backend));
+        std::vector<std::pair<bcos::executor_v1::StateKey, bcos::storage::Entry>> upserts;
+        while (auto item = co_await iterator.next())
+        {
+            bcos::executor_v1::StateKeyView const key{std::get<0>(*item)};
+            if (key.m_table != bcos::storage2::kMPTTable)
+            {
+                if constexpr (bcos::storage2::kGloballyOrderedStorage<Backend>)
+                {
+                    break;
+                }
+                continue;
+            }
+            if (key.m_key.size() != bcos::h256::SIZE)
+            {
+                continue;
+            }
+            bcos::h256 const hash{bcos::bytesConstRef(
+                reinterpret_cast<bcos::byte const*>(key.m_key.data()), bcos::h256::SIZE)};
+            if (context.counts.contains(hash))
+            {
+                continue;
+            }
+            auto const* entry =
+                std::get_if<bcos::storage::Entry>(std::addressof(std::get<1>(*item)));
+            if (!entry)
+            {
+                continue;
+            }
+            StoredNode stored;
+            try
+            {
+                stored = decodeStoredNode(entry->get());
+            }
+            catch (bcos::storage2::MPTNodeStorageError const&)
+            {
+                continue;
+            }
+            if (stored.refCount == 0 && stored.deadline == 0)
+            {
+                continue;
+            }
+            upserts.emplace_back(bcos::ledger::mptNodeStateKey(hash),
+                makeEntry(encodeStoredNode(bcos::ref(stored.rlp), 0, 0)));
+            if (upserts.size() >= SWEEP_DELETE_CHUNK)
+            {
+                co_await bcos::storage2::writeSome(*m_backend, std::move(upserts));
+                upserts.clear();
+            }
+        }
+        if (!upserts.empty())
+        {
+            co_await bcos::storage2::writeSome(*m_backend, std::move(upserts));
+        }
+    }
+
+    bcos::task::Task<void> persistRebuild(RebuildContext& context, bcos::h256 const& headRoot)
+    {
+        // Startup mutations have no block journal. Delete stale rollback history before the
+        // first MPT write so preflight cannot apply journals invalidated by this rebuild/sweep.
+        co_await invalidateRollbackJournals();
+
+        PruneRowBatch inProgress;
+        inProgress.upserts.emplace_back(metadataKey(bcos::storage2::kMPTPruneRebuildInProgressKey),
+            makeEntry(std::string_view{"1"}));
+        co_await bcos::storage2::writeSome(*m_backend, std::move(inProgress.upserts));
+
+        // The rebuilt set is authoritative: abandoned rows must restart from zero when revived.
+        co_await invalidateUntrackedNodes(context);
+        std::vector<bcos::h256> hashes;
+        for (auto const& [hash, entry] : context.counts)
+        {
+            hashes.push_back(hash);
+            if (hashes.size() >= SWEEP_DELETE_CHUNK)
+            {
+                co_await persistNodeCounts(context, hashes);
+                hashes.clear();
+            }
+        }
+        if (!hashes.empty())
+        {
+            co_await persistNodeCounts(context, hashes);
+        }
+
+        co_await clearPersistentQueue();
+        std::vector<std::pair<bcos::executor_v1::StateKey, bcos::storage::Entry>> queueUpserts;
+        for (auto const& [deadline, bucket] : context.pending)
+        {
+            for (auto const& hash : bucket)
+            {
+                queueUpserts.emplace_back(
+                    queueStateKey(deadline, hash), makeEntry(std::string_view{}));
+                if (queueUpserts.size() >= SWEEP_DELETE_CHUNK)
+                {
+                    co_await bcos::storage2::writeSome(*m_backend, std::move(queueUpserts));
+                    queueUpserts.clear();
                 }
             }
         }
-        else if (accountTrie)
+        if (!queueUpserts.empty())
         {
-            if (auto const* leaf = std::get_if<LeafNode>(&node))
-            {
-                auto const account = Account::decode(bcos::ref(leaf->value));
-                if (account.storageRoot != emptyRootHash())
-                {
-                    stack.emplace_back(account.storageRoot, false);
-                }
-            }
+            co_await bcos::storage2::writeSome(*m_backend, std::move(queueUpserts));
+        }
+
+        PruneRowBatch metadata;
+        appendMetadata(metadata, context.counts.size(), headRoot);
+        metadata.upserts.emplace_back(metadataKey(bcos::storage2::kMPTPruneRebuildInProgressKey),
+            makeEntry(std::string_view{"0"}));
+        co_await bcos::storage2::writeSome(*m_backend, std::move(metadata.upserts));
+    }
+
+    static void descend(NodeReferences const& node, bool accountTrie,
+        std::vector<std::pair<bcos::h256, bool>>& stack)
+    {
+        for (auto const& child : node.children)
+        {
+            stack.emplace_back(child, accountTrie);
+        }
+        if (accountTrie && node.accountLeaf && node.storageRoot &&
+            *node.storageRoot != emptyRootHash())
+        {
+            stack.emplace_back(*node.storageRoot, false);
         }
     }
 
@@ -929,9 +1359,9 @@ private:
     /// dominated by the 64KB data-block read + decompress behind every hash-random key —
     /// synchronous, single-threaded work one MultiGet serializes. The walk keeps up to
     /// WALK_READ_WAYS sub-batches' MultiGets running CONCURRENTLY as tbb::task_group tasks,
-    /// multiplying the startup-rebuild throughput on multi-core hosts; 32 outstanding fetches
-    /// keep the storage queue fed without meaningful queueing overhead.
-    static constexpr size_t WALK_READ_WAYS = 32;
+    /// multiplying the startup-rebuild throughput on multi-core hosts; 8 outstanding fetches
+    /// bound the I/O and page-cache pressure on archive-scale databases.
+    static constexpr size_t WALK_READ_WAYS = 8;
 
     /// The single trie-traversal implementation behind BOTH rebuild phases (countWalk and
     /// deadlineWalk below are thin wrappers supplying the per-node callback): iterative over an
@@ -942,8 +1372,8 @@ private:
     ///
     /// Node rows are fetched in BATCHES: up to WALK_READ_BATCH entries are popped per
     /// sub-batch, each run through @p onNode in pop order, and the accepted rows are fetched
-    /// with one storage2::readSome (rocksdb::MultiGet underneath on the production backend)
-    /// instead of a point read per node — the dominant startup-rebuild cost on a cold RocksDB.
+    /// with one batched MultiGet instead of a point read per node — the dominant startup-rebuild
+    /// cost on a cold RocksDB.
     /// Collection, fetch and application are PIPELINED: each sub-batch's fetch (the blocking
     /// MultiGet AND the RLP decode of its rows, both inside the tbb task) is launched as soon
     /// as the sub-batch is collected, up to WALK_READ_WAYS fetches stay in flight, and the
@@ -960,8 +1390,25 @@ private:
     /// relying on MultiGet's duplicate-key contract. The fail-loud contract is unchanged: a
     /// reachable row missing from the batch's results throws the same MPTInvariantViolation,
     /// captured inside the fetch task and rethrown on the walk's thread.
+    struct WalkStats
+    {
+        uint64_t batches = 0;
+        uint64_t nodeReads = 0;
+        uint64_t readMicros = 0;
+        uint64_t decodeMicros = 0;
+        uint64_t waitMicros = 0;
+    };
+
+    static uint64_t elapsedMicros(std::chrono::steady_clock::time_point start)
+    {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start)
+                .count());
+    }
+
     template <typename OnNode>
-    bcos::task::Task<void> walkTrie(bcos::h256 root, bool accountTrie, OnNode&& onNode)
+    bcos::task::Task<void> walkTrie(
+        bcos::h256 root, bool accountTrie, OnNode&& onNode, WalkStats* stats = nullptr)
     {
         if (root == emptyRootHash())
         {
@@ -978,13 +1425,16 @@ private:
             std::vector<size_t> resultIndex;
             std::vector<bcos::h256> keyHashes;
             std::vector<bcos::executor_v1::StateKey> keys;
-            std::vector<std::optional<TrieNode>> decoded;  // slot -> parsed node
+            std::vector<bool> decodeAccount;
+            std::vector<std::optional<NodeReferences>> decoded;
+            uint64_t readMicros = 0;
+            uint64_t decodeMicros = 0;
             std::exception_ptr error;
         };
         std::vector<Way> ways(WALK_READ_WAYS);
-        std::unordered_map<bcos::h256, size_t> dedup;  // hash -> slot, per sub-batch
-        size_t head = 0;                               // oldest in-flight sub-batch, next to apply
-        size_t tail = 0;                               // next slot to collect into
+        std::unordered_map<bcos::h256, size_t, H256FastHash> dedup;
+        size_t head = 0;  // oldest in-flight sub-batch, next to apply
+        size_t tail = 0;  // next slot to collect into
         size_t inFlight = 0;
         // A throw anywhere below (onNode, a rethrown fetch error) must first join the
         // in-flight fetch tasks: they reference this frame.
@@ -1004,6 +1454,7 @@ private:
                     way.resultIndex.clear();
                     way.keyHashes.clear();
                     way.keys.clear();
+                    way.decodeAccount.clear();
                     dedup.clear();
                     for (size_t popped = 0; popped < WALK_READ_BATCH && !stack.empty(); ++popped)
                     {
@@ -1013,12 +1464,14 @@ private:
                         {
                             continue;
                         }
-                        auto const [it, inserted] = dedup.try_emplace(hash, way.keys.size());
+                        auto const [it, inserted] = dedup.try_emplace(hash, way.keyHashes.size());
                         if (inserted)
                         {
                             way.keyHashes.push_back(hash);
+                            way.decodeAccount.push_back(false);
                             way.keys.push_back(bcos::ledger::mptNodeStateKey(hash));
                         }
+                        way.decodeAccount[it->second] = way.decodeAccount[it->second] || isAccount;
                         way.accepted.emplace_back(hash, isAccount);
                         way.resultIndex.push_back(it->second);
                     }
@@ -1028,20 +1481,27 @@ private:
                     }
                     way.error = nullptr;
                     way.decoded.clear();
-                    way.decoded.resize(way.keys.size());
+                    way.decoded.resize(way.keyHashes.size());
+                    way.readMicros = 0;
+                    way.decodeMicros = 0;
+                    if (stats)
+                    {
+                        ++stats->batches;
+                        stats->nodeReads += way.keyHashes.size();
+                    }
                     way.fetch.run([this, &way] {
                         try
                         {
+                            auto const readStart = std::chrono::steady_clock::now();
                             auto const entries = bcos::task::tbb::syncWait(
                                 bcos::storage2::readSome(*m_backend, std::move(way.keys)));
+                            way.readMicros = elapsedMicros(readStart);
+                            auto const decodeStart = std::chrono::steady_clock::now();
                             for (size_t slot = 0; slot < entries.size(); ++slot)
                             {
                                 auto const& entry = entries[slot];
                                 if (!entry)
                                 {
-                                    // A reachable node row missing from the committed backend
-                                    // violates the window guarantee the rebuild relies on —
-                                    // fail loud, same convention as Trie.h.
                                     BOOST_THROW_EXCEPTION(
                                         MPTInvariantViolation{} << bcos::errinfo_comment(
                                             "MPT pruning rebuild: reachable node row missing "
@@ -1049,9 +1509,11 @@ private:
                                             way.keyHashes[slot].abridged() + ")"));
                                 }
                                 auto const raw = entry->get();
-                                way.decoded[slot] = decodeNode(bcos::bytesConstRef(
-                                    reinterpret_cast<bcos::byte const*>(raw.data()), raw.size()));
+                                auto stored = decodeStoredNode(raw);
+                                way.decoded[slot] = decodeNodeReferences(
+                                    bcos::ref(stored.rlp), way.decodeAccount[slot]);
                             }
+                            way.decodeMicros = elapsedMicros(decodeStart);
                         }
                         catch (...)
                         {
@@ -1069,7 +1531,14 @@ private:
                     break;  // the last pops were all rejected by onNode; nothing to apply
                 }
                 auto& way = ways[head];
+                auto const waitStart = std::chrono::steady_clock::now();
                 way.fetch.wait();
+                if (stats)
+                {
+                    stats->waitMicros += elapsedMicros(waitStart);
+                    stats->readMicros += way.readMicros;
+                    stats->decodeMicros += way.decodeMicros;
+                }
                 if (way.error)
                 {
                     std::rethrow_exception(way.error);
@@ -1094,93 +1563,59 @@ private:
 
     /// Phase 1: count EVERY encounter of each hash-addressed node reachable from @p root (no
     /// dedup — K referencing tries are K live references) and always descend. The counted keys
-    /// double as Phase 2's seen set: deadlineWalk dedups against m_counts itself, so no separate
-    /// set is kept.
-    bcos::task::Task<void> countWalk(bcos::h256 root, bool accountTrie)
+    /// double as Phase 2's seen set: deadlineWalk dedups against context.counts itself, so no
+    /// separate set is kept.
+    bcos::task::Task<void> countWalk(RebuildContext& context, bcos::h256 root, bool accountTrie)
     {
+        auto const start = std::chrono::steady_clock::now();
         uint64_t visited = 0;
-        co_await walkTrie(root, accountTrie, [this, &visited](bcos::h256 const& hash) {
-            ++m_counts[hash].count;
-            if (++visited % REBUILD_LOG_INTERVAL == 0)
-            {
-                MPT_PRUNER_LOG(INFO)
-                    << "MPT pruning: rebuild phase 1 progress" << LOG_KV("nodes", visited)
-                    << LOG_KV("tracked", m_counts.size());
-            }
-            return true;
-        });
+        WalkStats stats;
+        co_await walkTrie(
+            root, accountTrie,
+            [&context, &visited](bcos::h256 const& hash) {
+                ++context.counts[hash].count;
+                if (++visited % REBUILD_LOG_INTERVAL == 0)
+                {
+                    MPT_PRUNER_LOG(INFO)
+                        << "MPT pruning: rebuild phase 1 progress" << LOG_KV("nodes", visited)
+                        << LOG_KV("tracked", context.counts.size());
+                }
+                return true;
+            },
+            &stats);
+        MPT_PRUNER_LOG(INFO) << "MPT pruning: rebuild phase 1 finished" << LOG_KV("nodes", visited)
+                             << LOG_KV("tracked", context.counts.size())
+                             << LOG_KV("batches", stats.batches)
+                             << LOG_KV("nodeReads", stats.nodeReads)
+                             << LOG_KV("elapsedMs", elapsedMicros(start) / 1000)
+                             << LOG_KV("readTotalMs", stats.readMicros / 1000)
+                             << LOG_KV("decodeTotalMs", stats.decodeMicros / 1000)
+                             << LOG_KV("waitMs", stats.waitMicros / 1000);
     }
 
-    /// Phase 2: walk @p root's trie, deduping against m_counts itself (whose key set covers the
-    /// head state plus the newer roots already walked in this phase) — an already-counted hash
+    /// Phase 2: walk @p root's trie, deduping against context.counts itself (whose key set covers
+    /// the head state plus the newer roots already walked in this phase) — an already-counted hash
     /// is neither re-armed nor descended into. A node with no entry yet is one the head state
     /// no longer references, so its fresh entry (count 0) is armed with @p deadline = s+1+N,
     /// s the walked root's block.
-    bcos::task::Task<void> deadlineWalk(bcos::h256 root, bool accountTrie, uint64_t deadline)
+    bcos::task::Task<void> deadlineWalk(
+        RebuildContext& context, bcos::h256 root, bool accountTrie, uint64_t deadline)
     {
-        co_await walkTrie(root, accountTrie, [this, deadline](bcos::h256 const& hash) {
-            auto const [it, inserted] = m_counts.try_emplace(hash);
+        co_await walkTrie(root, accountTrie, [&context, deadline](bcos::h256 const& hash) {
+            auto const [it, inserted] = context.counts.try_emplace(hash);
             if (!inserted)
             {
                 return false;
             }
             it->second.deadline = deadline;
-            m_pending[deadline].insert(hash);
+            context.pending[deadline].insert(hash);
             return true;
         });
     }
 
-    /// Arm @p hash's deletion at @p deadline on the overlay: the deadline lands on the staged
-    /// entry and the queue insert is staged for onCommit. The per-block prepare path only.
-    void stageSchedule(bcos::h256 const& hash, uint64_t deadline)
-    {
-        m_stagedCounts[hash].deadline = deadline;
-        m_stagedDeadlineInserts[deadline].insert(hash);
-    }
-
-    /// Revoke @p hash's pending deletion on the overlay: stage the removal from its base-queue
-    /// bucket (a no-op there when the deadline was armed by this same prepare — but then the
-    /// staged INSERT is dropped instead) and clear the staged entry's deadline.
-    void revoke(bcos::h256 const& hash, Entry& entry)
-    {
-        if (entry.deadline)
-        {
-            m_stagedDeadlineErases[*entry.deadline].insert(hash);
-            if (auto const insIt = m_stagedDeadlineInserts.find(*entry.deadline);
-                insIt != m_stagedDeadlineInserts.end())
-            {
-                insIt->second.erase(hash);
-                if (insIt->second.empty())
-                {
-                    m_stagedDeadlineInserts.erase(insIt);
-                }
-            }
-        }
-        entry.deadline.reset();
-    }
-
     Backend* m_backend;
     int64_t m_pruneWindow;
-    // The chain's executor_version, captured by init and replayed by coOnRollback's rebuild
-    // (the lane — legacy vs Ethereum — decides firstMptBlock; it is genesis-fixed, so the
-    // init-time value stays correct across a reorg).
-    int64_t m_executorVersion = 0;
-    std::atomic<int64_t> m_watermark{-1};
-    uint64_t m_lastSweepDeleted = 0;
-    std::unordered_map<bcos::h256, Entry> m_counts;
-    std::map<uint64_t, std::unordered_set<bcos::h256>> m_pending;
-
-    /// The per-block scratch overlay (see the class comment): populated by coPreparePruneRows,
-    /// applied to m_counts/m_pending by onCommit, and empty outside a commit — the commit flow
-    /// serializes prepare → merge → onCommit under the commit mutex, and a retried prepare
-    /// discards and recomputes the overlay from the pre-block state. m_stagedCounts overlays
-    /// the count entries the block touches (read overlay-then-base); a staged {count 0, no
-    /// deadline} entry tells onCommit to ERASE the base entry (a confirmed deletion — or a
-    /// never-tracked hash, whose erase is a no-op). m_stagedDeadlineErases/Inserts are the
-    /// queue-bucket changes to replay against m_pending.
-    std::unordered_map<bcos::h256, Entry> m_stagedCounts;
-    std::map<uint64_t, std::unordered_set<bcos::h256>> m_stagedDeadlineErases;
-    std::map<uint64_t, std::unordered_set<bcos::h256>> m_stagedDeadlineInserts;
+    bool m_recoveryRequired = false;
 };
 
 }  // namespace bcos::ledger::mpt
