@@ -1572,7 +1572,7 @@ private:
         WalkStats stats;
         co_await walkTrie(
             root, accountTrie,
-            [this, &context, &visited](bcos::h256 const& hash) {
+            [&context, &visited](bcos::h256 const& hash) {
                 ++context.counts[hash].count;
                 if (++visited % REBUILD_LOG_INTERVAL == 0)
                 {
@@ -1601,7 +1601,7 @@ private:
     bcos::task::Task<void> deadlineWalk(
         RebuildContext& context, bcos::h256 root, bool accountTrie, uint64_t deadline)
     {
-        co_await walkTrie(root, accountTrie, [this, &context, deadline](bcos::h256 const& hash) {
+        co_await walkTrie(root, accountTrie, [&context, deadline](bcos::h256 const& hash) {
             auto const [it, inserted] = context.counts.try_emplace(hash);
             if (!inserted)
             {

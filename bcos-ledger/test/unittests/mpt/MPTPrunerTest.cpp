@@ -2437,8 +2437,8 @@ BOOST_FIXTURE_TEST_CASE(InterruptedQueueReplacementRebuildsAfterRocksDBReopen, R
         rootA = seedTrieFlushed(nodes, emptyRootHash(),
             {{accountKeyHash(makeAddress(1)), makePruneAccount(0, 100).encode()}})
                     .root;
-        rootB = seedTrieFlushed(nodes, rootA,
-            {{accountKeyHash(makeAddress(1)), makePruneAccount(1, 200).encode()}})
+        rootB = seedTrieFlushed(
+            nodes, rootA, {{accountKeyHash(makeAddress(1)), makePruneAccount(1, 200).encode()}})
                     .root;
         roots = {{1, rootA}, {2, rootB}};
         RocksPruner initial(backend, 2);
@@ -2452,8 +2452,7 @@ BOOST_FIXTURE_TEST_CASE(InterruptedQueueReplacementRebuildsAfterRocksDBReopen, R
             bcos::storage2::readOne(backend, bcos::ledger::mptNodeStateKey(rootB)));
         BOOST_REQUIRE(rootEntry.has_value());
         auto const stored = decodeStoredNode(rootEntry->get());
-        bcos::task::syncWait(bcos::storage2::writeOne(backend,
-            bcos::ledger::mptNodeStateKey(rootB),
+        bcos::task::syncWait(bcos::storage2::writeOne(backend, bcos::ledger::mptNodeStateKey(rootB),
             bcos::storage::Entry(encodeStoredNode(bcos::ref(stored.rlp), 99))));
         bcos::task::syncWait(bcos::storage2::writeOne(backend,
             bcos::executor_v1::StateKey{bcos::ledger::SYS_ROLLBACK_JOURNAL, std::string{"3"}},
@@ -2471,14 +2470,15 @@ BOOST_FIXTURE_TEST_CASE(InterruptedQueueReplacementRebuildsAfterRocksDBReopen, R
             bcos::storage2::readOne(backend, bcos::ledger::mptNodeStateKey(rootB)));
         BOOST_REQUIRE(rootEntry.has_value());
         BOOST_CHECK_EQUAL(decodeStoredNode(rootEntry->get()).refCount, 1U);
-        auto marker = bcos::task::syncWait(bcos::storage2::readOne(backend,
-            bcos::executor_v1::StateKeyView{bcos::storage2::kMPTPruneMetaTable,
-                        bcos::storage2::kMPTPruneRebuildInProgressKey}));
+        auto marker = bcos::task::syncWait(bcos::storage2::readOne(
+            backend, bcos::executor_v1::StateKeyView{bcos::storage2::kMPTPruneMetaTable,
+                         bcos::storage2::kMPTPruneRebuildInProgressKey}));
         BOOST_REQUIRE(marker.has_value());
         BOOST_CHECK_EQUAL(marker->get(), "1");
-        BOOST_CHECK(!bcos::task::syncWait(bcos::storage2::readOne(backend,
-            bcos::executor_v1::StateKeyView{bcos::ledger::SYS_ROLLBACK_JOURNAL, "3"}))
-                        .has_value());
+        BOOST_CHECK(!bcos::task::syncWait(
+            bcos::storage2::readOne(
+                backend, bcos::executor_v1::StateKeyView{bcos::ledger::SYS_ROLLBACK_JOURNAL, "3"}))
+                .has_value());
         BOOST_CHECK_EQUAL(interrupted.pendingCount(), expectedPending);
         BOOST_CHECK(interrupted.deadlineOf(rootA) == expectedDeadline);
 
@@ -2497,9 +2497,9 @@ BOOST_FIXTURE_TEST_CASE(InterruptedQueueReplacementRebuildsAfterRocksDBReopen, R
     BOOST_CHECK_EQUAL(recovered.pendingCount(), expectedPending);
     BOOST_CHECK(recovered.countOf(rootB) == std::optional<uint64_t>{1});
     BOOST_CHECK(recovered.deadlineOf(rootA) == expectedDeadline);
-    auto marker = bcos::task::syncWait(bcos::storage2::readOne(backend,
-        bcos::executor_v1::StateKeyView{bcos::storage2::kMPTPruneMetaTable,
-                    bcos::storage2::kMPTPruneRebuildInProgressKey}));
+    auto marker = bcos::task::syncWait(bcos::storage2::readOne(
+        backend, bcos::executor_v1::StateKeyView{bcos::storage2::kMPTPruneMetaTable,
+                     bcos::storage2::kMPTPruneRebuildInProgressKey}));
     BOOST_REQUIRE(marker.has_value());
     BOOST_CHECK_EQUAL(marker->get(), "0");
     RocksPruner fastRestored(backend, 2);
@@ -2583,13 +2583,14 @@ BOOST_FIXTURE_TEST_CASE(InterruptedQueueReplacementRebuildsAfterRocksDBReopen, R
         BOOST_REQUIRE(persistedJournal.has_value());
         auto const rawJournal = persistedJournal->get();
         BOOST_CHECK(bcos::scheduler_v1::decodeRollbackJournal(
-            bcos::bytesConstRef(reinterpret_cast<bcos::byte const*>(rawJournal.data()),
-                rawJournal.size()))
-                        .includesMPT);
+            bcos::bytesConstRef(
+                reinterpret_cast<bcos::byte const*>(rawJournal.data()), rawJournal.size()))
+                .includesMPT);
         BOOST_CHECK(recovered.countOf(delta.stateRoot) == std::optional<uint64_t>{1});
         BOOST_CHECK_GT(recovered.pendingCount(), expectedPending);
 
-        auto resultRollback = co_await bcos::scheduler_v1::rollbackCommittedChain(storage, 2, 2, true);
+        auto resultRollback =
+            co_await bcos::scheduler_v1::rollbackCommittedChain(storage, 2, 2, true);
         storage.clearCacheStorage();
         BOOST_CHECK_EQUAL(resultRollback.oldHead, 3);
         BOOST_CHECK_EQUAL(resultRollback.newHead, 2);
@@ -2604,8 +2605,8 @@ BOOST_FIXTURE_TEST_CASE(InterruptedQueueReplacementRebuildsAfterRocksDBReopen, R
         BOOST_CHECK(fastRestored.countOf(delta.stateRoot) == std::nullopt);
         BOOST_CHECK_EQUAL(fastRestored.pendingCount(), expectedPending);
         BOOST_CHECK(fastRestored.deadlineOf(rootA) == expectedDeadline);
-        BOOST_CHECK(!co_await bcos::storage2::existsOne(backend,
-            bcos::executor_v1::StateKeyView{bcos::ledger::SYS_NUMBER_2_HASH, "3"}));
+        BOOST_CHECK(!co_await bcos::storage2::existsOne(
+            backend, bcos::executor_v1::StateKeyView{bcos::ledger::SYS_NUMBER_2_HASH, "3"}));
     }());
 }
 

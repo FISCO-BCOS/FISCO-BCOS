@@ -633,7 +633,7 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
     std::shared_ptr<const scheduler_v1::RollbackJournal> rollbackJournal;
     // Set when THIS block still owns a queued (or about-to-be-queued) state layer: either this
     // call pushes one, or a previous attempt pushed it and failed, leaving it queued for the
-    // retry (commit_retry_without_ledger_drains_after_failed_merge). A payload whose artifact
+    // retry (commit_retry_without_ledger_after_failed_merge). A payload whose artifact
     // was consumed by a successful commit owns nothing, so a no-op duplicate must not drain —
     // otherwise it would merge another block's in-flight layer (and could fail on it).
     bool stateLayerQueued = false;
@@ -746,6 +746,7 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
     }
     // The executed layer contains absolute pruning rows. Commit attempts only merge those
     // fixed rows; a failed attempt retains its artifact for the normal whole-commit retry.
+    bool discardAbandonedLayers = false;
     std::unique_lock commitLock(m_commitMutex);
     {
         auto guard = m_tracker.lockExclusive();
@@ -756,6 +757,19 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
             stateLayerQueued = true;
             if (artifactIt->second.view)
             {
+                for (auto it = m_artifacts.begin(); it != m_artifacts.end();)
+                {
+                    if (it->first != payloadId && it->second.header && !it->second.view)
+                    {
+                        guard.erasePayload(it->first);
+                        it = m_artifacts.erase(it);
+                        discardAbandonedLayers = true;
+                    }
+                    else
+                    {
+                        ++it;
+                    }
+                }
                 localView = std::move(*artifactIt->second.view);
                 artifactIt->second.view.reset();
             }
@@ -764,6 +778,10 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
                 localArtifact = artifactIt->second;
             }
         }
+    }
+    if (discardAbandonedLayers)
+    {
+        engine_common::discardQueuedLayers(m_globalStateStorage);
     }
 
     if (localArtifact && localArtifact->rollbackJournal)
@@ -922,7 +940,6 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
             {
                 co_await m_globalStateStorage.mergeToBackends(prewriteStorage);
             }
-            co_await engine_common::drainQueuedLayers(m_globalStateStorage);
             if (localArtifact->mptDelta)
             {
                 m_commitObserver->onCommit(
@@ -937,7 +954,6 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
             }
             catch (bcos::storage2::NotExistsImmutableStorageError const&)
             {}
-            co_await engine_common::drainQueuedLayers(m_globalStateStorage);
         }
     }
     catch (...)

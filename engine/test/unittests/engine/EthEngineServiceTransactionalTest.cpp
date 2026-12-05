@@ -72,8 +72,8 @@ struct GateMergeStorage
     std::atomic<unsigned> mergeCount{0};
     // Mirror of the inner MultiLayerStorage deque depth: +1 per pushView, -1 per
     // landed deque-consuming merge (bare and extra overloads), unchanged on the
-    // NotExistsImmutableStorageError empty-deque throw. The drain contract of
-    // commit_drains_every_queued_layer asserts this reaches zero.
+    // NotExistsImmutableStorageError empty-deque throw, and -1 per discarded layer.
+    // Commit and replacement tests assert this reaches zero.
     std::atomic<int> queuedDepth{0};
 
     ViewType fork(bool includeMutable = false, bool includeImmutable = true)
@@ -89,6 +89,16 @@ struct GateMergeStorage
         }
         inner.pushView(std::move(view));
         ++queuedDepth;
+    }
+
+    bool popFrontStorage()
+    {
+        if (!inner.popFrontStorage())
+        {
+            return false;
+        }
+        --queuedDepth;
+        return true;
     }
 
     task::Task<std::shared_ptr<MutableStorage>> mergeBackStorage()
@@ -564,51 +574,72 @@ BOOST_AUTO_TEST_CASE(commit_merge_failure_leaves_cache_and_artifacts)
     BOOST_CHECK_EQUAL(storage.queuedDepth.load(), 0);
 }
 
-BOOST_AUTO_TEST_CASE(commit_drains_every_queued_layer)
+BOOST_AUTO_TEST_CASE(replacement_payload_discards_abandoned_queued_layer)
 {
-    GateMergeStorage storage;
-    MemPoolImpl memPool;
-    StubExecutor executor;
-    StubScheduler scheduler;
-    auto blockFactory = bcos::test::createBlockFactory(bcos::test::createNormalCryptoSuite());
-    auto ledger = std::make_shared<PersistingFakeLedger>(blockFactory, 20, 10, 10);
+    auto run = [](auto& service, GateMergeStorage& storage) {
+        auto forkchoice = makeForkchoiceState();
+        seedForkchoiceStorage(storage, forkchoice);
+        PayloadAttributes attrsN = makeAttrs(1'700'000'000'000ULL);
+        auto buildN = task::syncWait(service.updateForkchoice(forkchoice, &attrsN, 3));
+        BOOST_REQUIRE(buildN.payloadId.has_value());
+        auto payloadN = task::syncWait(service.getPayload(*buildN.payloadId, 3));
+        storage.throwOnMerge->store(true);
+        storage.mergeGate->store(true);
 
-    using Service = EthEngineService<MemPoolImpl, GateMergeStorage, StubExecutor, StubScheduler>;
-    Service service(memPool, storage, executor, scheduler, blockFactory, ledger);
-    auto forkchoice = makeForkchoiceState();
-    seedForkchoiceStorage(storage, forkchoice);
+        NewPayloadRequest requestN;
+        requestN.executionPayload = payloadN->executionPayload;
+        requestN.parentBeaconBlockRoot = attrsN.parentBeaconBlockRoot;
+        BOOST_CHECK_THROW(task::syncWait(service.newPayload(requestN, 3)), std::runtime_error);
+        BOOST_CHECK_EQUAL(storage.queuedDepth.load(), 1);
 
-    PayloadAttributes attrsN = makeAttrs(1'700'000'000'000ULL);
-    auto buildN = task::syncWait(service.updateForkchoice(forkchoice, &attrsN, 3));
-    BOOST_REQUIRE(buildN.payloadId.has_value());
-    auto payloadN = task::syncWait(service.getPayload(*buildN.payloadId, 3));
-    storage.throwOnMerge->store(true);
-    storage.mergeGate->store(true);
+        storage.throwOnMerge->store(false);
+        PayloadAttributes attrsN1 = makeAttrs(1'700'000'001'000ULL);
+        auto buildN1 = task::syncWait(service.updateForkchoice(forkchoice, &attrsN1, 3));
+        BOOST_REQUIRE(buildN1.payloadId.has_value());
+        BOOST_REQUIRE(*buildN1.payloadId != *buildN.payloadId);
+        auto payloadN1 = task::syncWait(service.getPayload(*buildN1.payloadId, 3));
 
-    NewPayloadRequest requestN;
-    requestN.executionPayload = payloadN->executionPayload;
-    requestN.parentBeaconBlockRoot = attrsN.parentBeaconBlockRoot;
-    BOOST_CHECK_THROW(task::syncWait(service.newPayload(requestN, 3)), std::runtime_error);
-    BOOST_CHECK_EQUAL(storage.queuedDepth.load(), 1);
+        NewPayloadRequest requestN1;
+        requestN1.executionPayload = payloadN1->executionPayload;
+        requestN1.parentBeaconBlockRoot = attrsN1.parentBeaconBlockRoot;
+        auto statusN1 = task::syncWait(service.newPayload(requestN1, 3));
+        BOOST_CHECK_EQUAL(
+            static_cast<int>(statusN1.status), static_cast<int>(PayloadValidationStatus::Valid));
+        BOOST_CHECK_EQUAL(storage.queuedDepth.load(), 0);
+        BOOST_CHECK_EQUAL(storage.mergeCount.load(), 1u);
 
-    storage.throwOnMerge->store(false);
-    PayloadAttributes attrsN1 = makeAttrs(1'700'000'001'000ULL);
-    auto buildN1 = task::syncWait(service.updateForkchoice(forkchoice, &attrsN1, 3));
-    BOOST_REQUIRE(buildN1.payloadId.has_value());
-    BOOST_REQUIRE(*buildN1.payloadId != *buildN.payloadId);
-    auto payloadN1 = task::syncWait(service.getPayload(*buildN1.payloadId, 3));
+        auto abandonedStatus = task::syncWait(service.newPayload(requestN, 3));
+        BOOST_CHECK_EQUAL(static_cast<int>(abandonedStatus.status),
+            static_cast<int>(PayloadValidationStatus::Syncing));
+    };
 
-    NewPayloadRequest requestN1;
-    requestN1.executionPayload = payloadN1->executionPayload;
-    requestN1.parentBeaconBlockRoot = attrsN1.parentBeaconBlockRoot;
-    auto statusN1 = task::syncWait(service.newPayload(requestN1, 3));
-    BOOST_CHECK_EQUAL(
-        static_cast<int>(statusN1.status), static_cast<int>(PayloadValidationStatus::Valid));
-    BOOST_CHECK_EQUAL(storage.queuedDepth.load(), 0);
-    BOOST_CHECK_EQUAL(storage.mergeCount.load(), 2u);
+    {
+        GateMergeStorage storage;
+        MemPoolImpl memPool;
+        StubExecutor executor;
+        StubScheduler scheduler;
+        auto blockFactory = bcos::test::createBlockFactory(bcos::test::createNormalCryptoSuite());
+        auto ledger = std::make_shared<PersistingFakeLedger>(blockFactory, 20, 10, 10);
+        using Service =
+            EthEngineService<MemPoolImpl, GateMergeStorage, StubExecutor, StubScheduler>;
+        Service service(memPool, storage, executor, scheduler, blockFactory, ledger);
+        run(service, storage);
+    }
+    {
+        GateMergeStorage storage;
+        MemPoolImpl memPool;
+        StubExecutor executor;
+        StubScheduler scheduler;
+        auto blockFactory = bcos::test::createBlockFactory(bcos::test::createNormalCryptoSuite());
+        auto ledger = std::make_shared<PersistingFakeLedger>(blockFactory, 20, 10, 10);
+        using Service =
+            EngineServiceImpl<MemPoolImpl, GateMergeStorage, StubExecutor, StubScheduler>;
+        Service service(memPool, storage, executor, scheduler, blockFactory, ledger);
+        run(service, storage);
+    }
 }
 
-BOOST_AUTO_TEST_CASE(commit_retry_without_ledger_drains_after_failed_merge)
+BOOST_AUTO_TEST_CASE(commit_retry_without_ledger_after_failed_merge)
 {
     auto run = [](auto& service, GateMergeStorage& storage) {
         auto forkchoice = makeForkchoiceState();
@@ -659,7 +690,7 @@ BOOST_AUTO_TEST_CASE(commit_retry_without_ledger_drains_after_failed_merge)
     }
 }
 
-BOOST_AUTO_TEST_CASE(commit_retry_after_successful_merge_and_failed_drain)
+BOOST_AUTO_TEST_CASE(commit_retry_after_failed_prewrite_merge)
 {
     auto run = [](auto& service, GateMergeStorage& storage) {
         auto forkchoice = makeForkchoiceState();
@@ -670,17 +701,16 @@ BOOST_AUTO_TEST_CASE(commit_retry_after_successful_merge_and_failed_drain)
         auto payload = task::syncWait(service.getPayload(*build.payloadId, 3));
 
         storage.throwOnMerge->store(true);
-        storage.failOnMergeCall = 2;
+        storage.failOnMergeCall = 1;
         storage.mergeGate->store(true);
         NewPayloadRequest request;
         request.executionPayload = payload->executionPayload;
         request.parentBeaconBlockRoot = attrs.parentBeaconBlockRoot;
         BOOST_CHECK_THROW(task::syncWait(service.newPayload(request, 3)), std::runtime_error);
-        // The prewrite merge landed, then the subsequent drain failed. Only that first
-        // merge is counted as landed; retry must not recalculate or double-apply it.
-        BOOST_CHECK_EQUAL(storage.mergeCount.load(), 1u);
-        BOOST_CHECK_EQUAL(storage.queuedDepth.load(), 0);
-        BOOST_CHECK_EQUAL(storage.mergeAttempts.load(), 2);
+        // The failed prewrite merge leaves exactly this payload's layer queued for retry.
+        BOOST_CHECK_EQUAL(storage.mergeCount.load(), 0u);
+        BOOST_CHECK_EQUAL(storage.queuedDepth.load(), 1);
+        BOOST_CHECK_EQUAL(storage.mergeAttempts.load(), 1);
 
         storage.throwOnMerge->store(false);
         auto retryStatus = task::syncWait(service.newPayload(request, 3));
@@ -720,7 +750,7 @@ BOOST_AUTO_TEST_CASE(duplicate_new_payload_does_not_drain_a_foreign_layer)
     // queued state, so it must not drain the deque. MultiLayerStorage merges the OLDEST layer,
     // so draining there would land another block's in-flight state before that block's ledger
     // rows are written — and would surface that merge's error inside an unrelated duplicate.
-    // commit_retry_without_ledger_drains_after_failed_merge pins the other side of the
+    // commit_retry_without_ledger_after_failed_merge pins the other side of the
     // predicate: a block that still owns a queued layer DOES drain.
     auto run = [](auto& service, GateMergeStorage& storage) {
         auto forkchoice = makeForkchoiceState();

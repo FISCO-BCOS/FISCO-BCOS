@@ -190,6 +190,12 @@ task::Task<void> prepareMPTPruneRowsForExecution(ledger::mpt::CommitObserver& co
         co_return;
     }
     auto parent = view.fork(false, true);
+    if constexpr (ViewType::withCacheStorage)
+    {
+        // A failed backend merge can leave newer, uncommitted values in the shared cache.
+        // Keep the explicit ancestor layers, but read committed fallbacks from the backend.
+        parent.m_cacheStorage = nullptr;
+    }
     ledger::mpt::PruneStateView parentStorage(parent);
     auto pruneRows =
         co_await commitObserver.coPreparePruneRows(parentStorage, blockNumber, mptDelta);

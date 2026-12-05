@@ -95,7 +95,7 @@ BOOST_AUTO_TEST_CASE(followsCommittedAdvancesIgnoresPendingAndHandlesRollbacks)
     BOOST_REQUIRE(cached.has_value());
     BOOST_CHECK_EQUAL(cached->get(), "10");
 
-    // In-flight uncommitted writes stay invisible to forkCommitted().
+    // In-flight uncommitted writes stay invisible to the committed view.
     auto pendingView = storageOwner->storage().fork();
     pendingView.newMutable();
     storage::Entry pendingEntry;

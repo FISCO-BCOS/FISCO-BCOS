@@ -14,8 +14,8 @@
  * limitations under the License.
  *
  * @file EngineStorageCommit.h
- * @brief Shared engine commit helpers (queued-layer drain, executable-tx selection, header
- *        commitments) used by the Eth/Op services.
+ * @brief Shared engine commit helpers (abandoned-layer disposal, executable-tx selection,
+ *        header commitments) used by the Eth/Op services.
  */
 
 #pragma once
@@ -36,26 +36,13 @@
 namespace bcos::engine::engine_common
 {
 
-/// Merge every remaining queued layer. Empty deque is NotExistsImmutableStorageError
-/// and ends the loop. This still merge-alls; discarding abandoned
-/// layers needs a coroutine-safe commit serial.
+/// Discard queued layers abandoned by their payload. Ledger prewrites are payload-specific,
+/// so merging these layers later would pair one payload's state with another payload's rows.
 template <class Storage>
-task::Task<void> drainQueuedLayers(Storage& storage)
+void discardQueuedLayers(Storage& storage)
 {
-    for (;;)
+    while (storage.popFrontStorage())
     {
-        bool drained = false;
-        try
-        {
-            co_await storage.mergeBackStorage();
-            drained = true;
-        }
-        catch (bcos::storage2::NotExistsImmutableStorageError const&)
-        {}
-        if (!drained)
-        {
-            co_return;
-        }
     }
 }
 

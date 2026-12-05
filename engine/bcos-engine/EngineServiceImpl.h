@@ -649,6 +649,7 @@ private:
                 PayloadValidationStatus::Syncing, std::nullopt, std::nullopt);
         }
 
+        std::unique_lock commitLock(m_commitMutex);
         {
             std::unique_lock lock(x_state);
             auto it = m_payloadCache.find(payloadId);
@@ -666,13 +667,35 @@ private:
             }
             // If this payload was built locally (via updateForkchoice), commit the view's
             // state changes to storage. Externally received payloads have no view to commit.
-            // Commit contract: pushView + view.reset() happen here under x_state (a
-            // concurrent duplicate newPayload must never push the same view twice).
+            // Commit contract: m_commitMutex serializes all queue/artifact mutations, while
+            // x_state ensures a concurrent duplicate cannot push the same view twice.
             if (it->second.view || it->second.header)
             {
                 stateLayerQueued = true;
                 if (it->second.view)
                 {
+                    bool discardAbandonedLayers = false;
+                    for (auto cacheIt = m_payloadCache.begin(); cacheIt != m_payloadCache.end();)
+                    {
+                        if (cacheIt->first != payloadId && cacheIt->second.header &&
+                            !cacheIt->second.view)
+                        {
+                            std::erase_if(m_blockHashToPayloadId,
+                                [&](auto const& kv) { return kv.second == cacheIt->first; });
+                            std::erase(m_payloadOrder, cacheIt->first);
+                            cacheIt = m_payloadCache.erase(cacheIt);
+                            discardAbandonedLayers = true;
+                        }
+                        else
+                        {
+                            ++cacheIt;
+                        }
+                    }
+                    if (discardAbandonedLayers)
+                    {
+                        engine_common::discardQueuedLayers(m_globalStateStorage.get());
+                    }
+                    it = m_payloadCache.find(payloadId);
                     m_globalStateStorage.get().pushView(std::move(*it->second.view));
                 }
                 it->second.view.reset();
@@ -725,7 +748,6 @@ private:
 
         // The executed layer contains absolute pruning rows. Commit attempts only merge those
         // fixed rows; a failed attempt retains its artifact for the normal whole-commit retry.
-        std::unique_lock commitLock(m_commitMutex);
         if (persistLedger)
         {
             bool committedByDuplicate = false;
@@ -757,7 +779,6 @@ private:
             {
                 co_await m_globalStateStorage.get().mergeToBackends(prewriteStorage);
             }
-            co_await engine_common::drainQueuedLayers(m_globalStateStorage.get());
             if (commitMptDelta)
             {
                 m_commitObserver->onCommit(request.executionPayload.blockNumber, *commitMptDelta);
@@ -771,7 +792,6 @@ private:
             }
             catch (bcos::storage2::NotExistsImmutableStorageError const&)
             {}
-            co_await engine_common::drainQueuedLayers(m_globalStateStorage.get());
         }
 
         {

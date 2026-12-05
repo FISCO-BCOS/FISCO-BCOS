@@ -1018,5 +1018,98 @@ BOOST_AUTO_TEST_CASE(mergeFailureKeepsPublishedNodesReadableAndLayerIdempotent)
     BOOST_CHECK(stored.rlp == raw);
 }
 
+BOOST_AUTO_TEST_CASE(pruningParentBypassesSharedCache)
+{
+    using CacheStorage = memory_storage::MemoryStorage<StateKey, StateValue,
+        memory_storage::Attribute(memory_storage::CONCURRENT | memory_storage::LRU)>;
+    using CachedStorage =
+        storage2::MultiLayerStorage<MWMutableStorage, CacheStorage, MWCheckpointBackend>;
+    struct Observer final : ledger::mpt::CommitObserver
+    {
+        StateKey key;
+        uint64_t observed = 0;
+
+        void onCommit(protocol::BlockNumber, ledger::mpt::MPTDeltaLayer const&) override {}
+        bool needsRefCountDeltas() const noexcept override { return true; }
+        task::Task<ledger::mpt::PruneRowBatch> coPreparePruneRows(
+            ledger::mpt::PruneStateView& parent, protocol::BlockNumber,
+            ledger::mpt::MPTDeltaLayer const&) override
+        {
+            auto entry = co_await storage2::readOne(parent, key);
+            BOOST_REQUIRE(entry.has_value());
+            observed = ledger::mpt::decodeStoredNode(entry->get()).refCount;
+            co_return ledger::mpt::PruneRowBatch{};
+        }
+    };
+
+    MWBackendStorage backend;
+    MWCheckpointBackend checkpointBackend{backend};
+    CacheStorage cache;
+    CachedStorage storage{checkpointBackend, cache};
+    h256 const hash{0x7CU};
+    bcos::bytes const raw{0xC0};
+    auto const key = storage2::mptNodeStateKey(hash);
+    storage::Entry committed;
+    committed.set(ledger::mpt::encodeStoredNode(bcos::ref(raw), 2));
+    task::syncWait(storage2::writeOne(storage.latestBackend(), key, committed));
+    storage::Entry stale;
+    stale.set(ledger::mpt::encodeStoredNode(bcos::ref(raw), 1));
+    task::syncWait(storage2::writeOne(cache, key, stale));
+
+    Observer observer;
+    observer.key = key;
+    auto view = storage.fork();
+    view.newMutable();
+    ledger::mpt::MPTDeltaLayer delta;
+    task::syncWait(scheduler_v1::prepareMPTPruneRowsForExecution(observer, 1, delta, view));
+    BOOST_CHECK_EQUAL(observer.observed, 2U);
+}
+
+BOOST_AUTO_TEST_CASE(mergeFailureClearsSharedCache)
+{
+    using CacheStorage = memory_storage::MemoryStorage<StateKey, StateValue,
+        memory_storage::Attribute(memory_storage::CONCURRENT | memory_storage::LRU)>;
+    struct CountingCacheStorage : CacheStorage
+    {
+        using Base = CacheStorage;
+        using Base::Base;
+
+        unsigned completedMerges = 0;
+
+        task::Immediate<void> merge(MWMutableStorage& first, MWMutableStorage& second)
+        {
+            auto result = Base::merge(first, second);
+            ++completedMerges;
+            return result;
+        }
+    };
+    using CachedStorage = storage2::MultiLayerStorage<MWMutableStorage, CountingCacheStorage,
+        MWFailingCheckpointBackend>;
+
+    MWFailingBackendStorage backend;
+    MWFailingCheckpointBackend checkpointBackend{backend};
+    CountingCacheStorage cache;
+    CachedStorage storage{checkpointBackend, cache};
+    StateKey const key{"state", "account"};
+    auto view = storage.fork();
+    view.newMutable();
+    task::syncWait(storage2::writeOne(view, key, storage::Entry{"uncommitted"}));
+    storage.pushView(std::move(view));
+
+    backend.failMerges = 1;
+    MWMutableStorage prewrite;
+    BOOST_CHECK_THROW(task::syncWait(storage.mergeBackStorage(prewrite)), std::runtime_error);
+    BOOST_CHECK_EQUAL(cache.completedMerges, 1U);
+    BOOST_CHECK(!task::syncWait(storage.readCacheLayer(key)).has_value());
+    auto committed = storage.fork(false, false);
+    BOOST_CHECK(!task::syncWait(storage2::readOne(committed, key)).has_value());
+
+    task::syncWait(storage.mergeBackStorage(prewrite));
+    auto landed = storage.fork(false, false);
+    auto entry = task::syncWait(storage2::readOne(landed, key));
+    BOOST_REQUIRE(entry.has_value());
+    BOOST_CHECK_EQUAL(entry->get(), "uncommitted");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 }  // namespace

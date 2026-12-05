@@ -696,13 +696,15 @@ public:
         co_await mergeBackStorage();
     }
 
-    void popFrontStorage()
+    bool popFrontStorage()
     {
         std::unique_lock lock(m_listMutex);
-        if (!m_storages.empty())
+        if (m_storages.empty())
         {
-            m_storages.pop_front();
+            return false;
         }
+        m_storages.pop_front();
+        return true;
     }
 
 private:
@@ -716,17 +718,27 @@ private:
     {
         if constexpr (withCacheStorage)
         {
-            tbb::parallel_invoke(
-                [&]() {
-                    ittapi::Report report(ittapi::ITT_DOMAINS::instance().STORAGE2,
-                        ittapi::ITT_DOMAINS::instance().MERGE_BACKEND);
-                    task::tbb::syncWait(storage2::merge(m_latestBackend, storages...));
-                },
-                [&]() {
-                    ittapi::Report report(ittapi::ITT_DOMAINS::instance().STORAGE2,
-                        ittapi::ITT_DOMAINS::instance().MERGE_CACHE);
-                    task::tbb::syncWait(storage2::merge(m_cacheStorage.get(), storages...));
-                });
+            try
+            {
+                tbb::parallel_invoke(
+                    [&]() {
+                        ittapi::Report report(ittapi::ITT_DOMAINS::instance().STORAGE2,
+                            ittapi::ITT_DOMAINS::instance().MERGE_BACKEND);
+                        task::tbb::syncWait(storage2::merge(m_latestBackend, storages...));
+                    },
+                    [&]() {
+                        ittapi::Report report(ittapi::ITT_DOMAINS::instance().STORAGE2,
+                            ittapi::ITT_DOMAINS::instance().MERGE_CACHE);
+                        task::tbb::syncWait(storage2::merge(m_cacheStorage.get(), storages...));
+                    });
+            }
+            catch (...)
+            {
+                // The two merges are not atomic. Never let a failed backend merge leave
+                // uncommitted values readable from the cache-only side of the composition.
+                m_cacheStorage.get().clear();
+                throw;
+            }
         }
         else
         {
