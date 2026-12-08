@@ -905,11 +905,13 @@ BOOST_AUTO_TEST_CASE(op_safe_above_head_matches_eth_legacy)
     registerVerifiedBlock(
         pair.legacyStorage, forkchoiceState.safeBlockHash, c_safeOrderingBlockNumber);
     registerVerifiedBlock(
-        pair.legacyStorage, forkchoiceState.finalizedBlockHash, c_headOrderingBlockNumber);
+        pair.legacyStorage, forkchoiceState.finalizedBlockHash, c_headOrderingBlockNumber - 1);
     registerVerifiedBlock(pair.opStorage, forkchoiceState.headBlockHash, c_headOrderingBlockNumber);
     registerVerifiedBlock(pair.opStorage, forkchoiceState.safeBlockHash, c_safeOrderingBlockNumber);
     registerVerifiedBlock(
-        pair.opStorage, forkchoiceState.finalizedBlockHash, c_headOrderingBlockNumber);
+        pair.opStorage, forkchoiceState.finalizedBlockHash, c_headOrderingBlockNumber - 1);
+    registerCurrentBlockNumber(pair.legacyStorage, c_headOrderingBlockNumber);
+    registerCurrentBlockNumber(pair.opStorage, c_headOrderingBlockNumber);
     checkBothExceptionMessages<bcos::engine::InvalidForkchoiceState>(
         [&] {
             return bcos::task::syncWait(pair.legacy.updateForkchoice(forkchoiceState, nullptr, 3));
@@ -935,6 +937,8 @@ BOOST_AUTO_TEST_CASE(op_finalized_above_head_matches_eth_legacy)
     registerVerifiedBlock(pair.opStorage, forkchoiceState.safeBlockHash, c_headOrderingBlockNumber);
     registerVerifiedBlock(
         pair.opStorage, forkchoiceState.finalizedBlockHash, c_safeOrderingBlockNumber);
+    registerCurrentBlockNumber(pair.legacyStorage, c_headOrderingBlockNumber);
+    registerCurrentBlockNumber(pair.opStorage, c_headOrderingBlockNumber);
     checkBothExceptionMessages<bcos::engine::InvalidForkchoiceState>(
         [&] {
             return bcos::task::syncWait(pair.legacy.updateForkchoice(forkchoiceState, nullptr, 3));
@@ -961,6 +965,8 @@ BOOST_AUTO_TEST_CASE(op_finalized_above_safe_matches_eth_legacy)
     registerVerifiedBlock(pair.opStorage, forkchoiceState.safeBlockHash, c_headOrderingBlockNumber);
     registerVerifiedBlock(
         pair.opStorage, forkchoiceState.finalizedBlockHash, c_safeOrderingBlockNumber);
+    registerCurrentBlockNumber(pair.legacyStorage, c_finalizedOrderingBlockNumber);
+    registerCurrentBlockNumber(pair.opStorage, c_finalizedOrderingBlockNumber);
     checkBothExceptionMessages<bcos::engine::InvalidForkchoiceState>(
         [&] {
             return bcos::task::syncWait(pair.legacy.updateForkchoice(forkchoiceState, nullptr, 3));

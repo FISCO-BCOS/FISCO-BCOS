@@ -33,8 +33,8 @@
  * covers withdrawalsRoot-bearing headers). The verifier therefore assembles the SAME shared
  * stages OpScheduler::execute runs — preBlockOpEthSteps → SchedulerSerialImpl(serial=true) →
  * finalizeOpEthBlockResult — plus the ledger MPT increment (ledger::mpt::computeMptStateDelta,
- * the L1 mechanism) and the FIB-104 commit sequence (pushView → prewriteBlockToBuffer →
- * mergeBackStorage), reusing the helpers rather than copying their logic.
+ * the L1 mechanism) and the FIB-104 commit sequence (attach → prewriteBlockToBuffer →
+ * finalizeUpTo), reusing the helpers rather than copying their logic.
  */
 
 #include <opstack-executor/OpCommon.h>         // OpConsensusError / OpStorageError
@@ -351,8 +351,8 @@ inline std::string renderCommitmentField(std::string_view field, OpEthBlockCommi
 ///
 /// The class is a template over the MultiLayerStorage type (the same storage the engine-lane
 /// OpScheduler serves); commit is serialized on m_commitMutex and follows the FIB-104
-/// pattern: pushView → prewriteBlockToBuffer(+MPT prune rows) → mergeBackStorage, with
-/// popFrontStorage rollback if anything after the push throws. The CommitObserver (MPT
+/// pattern: prewriteBlockToBuffer(+MPT prune rows) → attach → finalizeUpTo. A failed
+/// finalization leaves the candidate available for retry. The CommitObserver (MPT
 /// pruning seam) matches the L1 verifier: null keeps the Noop.
 template <class MultiLayerStorage>
 class OpBlockVerifier
@@ -388,8 +388,7 @@ public:
     ///  - bcos::evm::OpConsensusError — inadmissible tx type byte, undecodable envelope,
     ///    block-shape violations (missing L1-attributes deposit, gas-pool overrun, ...)
     ///  - bcos::evm::engine::OpStorageError — storage/IO and MPT-trie faults
-    /// On any throw nothing is committed (the executed view is discarded / the pushed view
-    /// is rolled back).
+    /// A rejected block never attaches. A failed finalization leaves its candidate retryable.
     task::Task<OpBlockVerificationResult> verifyAndCommit(bcos::devp2p::sync::Block const& block)
     {
         namespace edetail = bcos::evm::engine::detail;
@@ -409,10 +408,10 @@ public:
         }
 
         // 1. Fork the execution view over the COMMITTED state (an engine-lane pending layer
-        //    must not leak into sync execution — OpScheduler::coExecuteBlock forks committed
-        //    for the same reason), then the height guard: the block must be the direct child
+        //    must not leak into sync execution), then the height guard: the block must be the
+        //    direct child
         //    of the ledger head this call commits on top of. The view is purely local until
-        //    step 8's pushView, so throwing here discards it with zero state pollution.
+        //    step 8's attach, so throwing here discards it with zero state pollution.
         auto view = m_multiLayerStorage->forkCommitted();
         view.newMutable();
         auto const currentNumber =
@@ -605,17 +604,14 @@ public:
         result.commitments = computed;
         result.blockHash = blockHash;
 
-        // 8. Commit: FIB-104 pattern — push the executed view, then merge the ledger prewrite
-        //    buffer atomically; on any failure after the push, roll the pushed view back
-        //    (popFrontStorage) so a dirty layer never stays on the storage stack. The
+        // 8. Commit: attach the execution and ledger layers as one candidate, then finalize
+        //    that exact node. A failed merge leaves the candidate intact for retry. The
         //    [prepareMPTPruneRows -> merge -> onCommit] triple holds m_commitMutex (the
         //    BaselineSchedulerMPTHelpers.h serialization contract); onCommit fires only after
         //    the WriteBatch landed, outside the rollback scope.
         std::unique_lock commitLock(m_commitMutex);
-        m_multiLayerStorage->pushView(std::move(view));
-        try
+        typename MultiLayerStorage::MutableStorage prewriteStorage;
         {
-            typename MultiLayerStorage::MutableStorage prewriteStorage;
             auto outBlock = m_blockFactory->createBlock();
             // The p2p block hash is keccak256(rlp(header)); inject it so the ledger metadata
             // (SYS_NUMBER_2_HASH / SYS_HASH_2_NUMBER) and any header->hash() reader see the
@@ -648,15 +644,17 @@ public:
             // returns an empty batch.
             co_await scheduler_v1::prepareMPTPruneRows(
                 *m_commitObserver, number, mptDelta, prewriteStorage);
-            co_await m_multiLayerStorage->mergeBackStorage(prewriteStorage);
+            auto const parentHash = ethHeader.parentInfo.blockHash;
+            if (!m_multiLayerStorage->contains(parentHash))
+            {
+                m_multiLayerStorage->initializeFinalized(parentHash);
+            }
+            m_multiLayerStorage->attach(blockHash, parentHash,
+                {view.m_mutableStorage,
+                    std::make_shared<typename MultiLayerStorage::MutableStorage>(
+                        std::move(prewriteStorage))});
+            co_await m_multiLayerStorage->finalizeUpTo(blockHash);
         }
-        catch (...)
-        {
-            m_multiLayerStorage->popFrontStorage();
-            throw;
-        }
-        // CommitObserver timing contract: AFTER the block's WriteBatch landed (Noop and
-        // MPTPruner never throw here).
         m_commitObserver->onCommit(number, mptDelta);
 
         result.header = std::move(header);

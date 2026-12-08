@@ -126,9 +126,8 @@ inline RollbackJournal decodeRollbackJournal(bcos::bytesConstRef encoded)
 /// @p view: every dirty row of the view's top mutable layer OUTSIDE the content-addressed
 /// "/mpt/" node table, plus the two ledger counters the commit's prewrite bumps outside
 /// the view. Pre-block values are batch-read from @p committed — a COMMITTED-plane view
-/// (MultiLayerStorage::forkCommitted), so in-flight layers of other blocks can never leak
-/// into the journal. The caller runs on the commit path under the commit mutex, so the
-/// committed plane is exactly the parent block's state.
+/// Read the pre-block values from the selected parent's view, which may itself include
+/// unfinalized ancestors. The caller supplies that view without the block's mutable layer.
 template <class ViewType, class CommittedStorage>
 task::Task<RollbackJournal> captureRollbackJournal(ViewType& view, CommittedStorage& committed)
 {
@@ -211,11 +210,10 @@ struct RollbackResult
 /// rolled-back range [targetNumber+1, head]).
 ///
 /// Preflight is fully read-only and refuses LOUDLY (RollbackRefused) before any write;
-/// the apply is ONE MutableStorage batch merged via mergeToBackends (no interaction with
-/// the pending-layer deque — the caller guarantees it is empty, which the serialized
-/// commit path under the verifier's commit mutex provides).
+/// the apply is ONE MutableStorage batch merged via mergeFinalized. The caller must
+/// guarantee that no candidate nodes remain in the storage tree.
 ///
-/// @tparam GlobalStateStorage MultiLayerStorage-like: forkCommitted()/mergeToBackends()/
+/// @tparam GlobalStateStorage MultiLayerStorage-like: forkCommitted()/mergeFinalized()/
 ///         MutableStorage
 template <class GlobalStateStorage>
 task::Task<RollbackResult> rollbackCommittedChain(
@@ -324,7 +322,7 @@ task::Task<RollbackResult> rollbackCommittedChain(
         executor_v1::StateKey{ledger::SYS_CURRENT_STATE, ledger::SYS_KEY_CURRENT_NUMBER},
         std::move(numberEntry));
 
-    co_await globalStateStorage.mergeToBackends(batch);
+    co_await globalStateStorage.mergeFinalized(batch);
     co_return RollbackResult{.oldHead = head, .newHead = targetNumber};
 }
 

@@ -409,10 +409,9 @@ task::Task<void> RBDriveChain(RBFixture& fixture, SchedulerSerialImpl& scheduler
 
 BOOST_AUTO_TEST_SUITE(EthereumChainRollbackSuite)
 
-// (a) The stale-reorg retry: commit chain A1..A4, then feed the verifier a fork block B3
-// whose parent is the canonical A2 — the verifier must rewind to 2 and commit B3, all
-// inside verifyAndCommit.
-BOOST_FIXTURE_TEST_CASE(staleReorgRetryRollsBackAndCommits, RBFixture)
+// (a) A stale fork cannot use an evicted parent directly. An explicit bounded rollback
+// re-anchors the finalized root, after which the fork block verifies and commits.
+BOOST_FIXTURE_TEST_CASE(staleReorgRequiresExplicitRollbackThenCommits, RBFixture)
 {
     task::syncWait([&, this]() -> task::Task<void> {
         auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testRBStale");
@@ -450,6 +449,16 @@ BOOST_FIXTURE_TEST_CASE(staleReorgRetryRollsBackAndCommits, RBFixture)
         auto decoder = [&chain](bcos::bytes const& raw) -> protocol::Transaction::Ptr {
             return chain.rawToTx.at(raw);
         };
+        BOOST_CHECK_THROW(
+            co_await verifier.verifyAndCommit(multiLayerStorage, *fakeLedger, forkHeader,
+                chain.headers[1], std::vector<bcos::bytes>{}, std::vector<bcos::bytes>{}, forks, 1,
+                std::vector<bcos::bytes>{}, 0, decoder, stateRootCalc),
+            StaleOrOutOfOrderBlock);
+        BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(400));
+        auto rollback = co_await verifier.rollbackChain(multiLayerStorage, 2);
+        BOOST_CHECK_EQUAL(rollback.oldHead, 4);
+        BOOST_CHECK_EQUAL(rollback.newHead, 2);
+
         auto result = co_await verifier.verifyAndCommit(multiLayerStorage, *fakeLedger, forkHeader,
             chain.headers[1], std::vector<bcos::bytes>{}, std::vector<bcos::bytes>{}, forks, 1,
             std::vector<bcos::bytes>{}, 0, decoder, stateRootCalc);

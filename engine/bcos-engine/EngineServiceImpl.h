@@ -51,6 +51,7 @@
 #include <bcos-ledger/mpt/Constants.h>
 #include <bcos-ledger/mpt/EthTrieRoots.h>
 #include <bcos-tars-protocol/protocol/Web3RawTransaction.h>
+#include <bcos-transaction-scheduler/StorageChainViews.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -216,7 +217,17 @@ public:
             }
         }
 
-        auto view = m_globalStateStorage.get().fork();
+        auto headView = co_await scheduler_v1::viewAtParent(
+            m_globalStateStorage.get(), forkchoiceState.headBlockHash);
+        if (!headView)
+        {
+            co_return ForkchoiceUpdatedResult{
+                .payloadStatus = engine_common::makeStatus(
+                    PayloadValidationStatus::Syncing, std::nullopt, std::nullopt),
+                .payloadId = std::nullopt,
+            };
+        }
+        auto view = std::move(*headView);
         auto headBlockNumber = co_await bcos::ledger::getBlockNumber(
             view, forkchoiceState.headBlockHash, bcos::ledger::fromStorage);
         auto safeBlockNumber = co_await bcos::ledger::getBlockNumber(
@@ -558,6 +569,11 @@ private:
             }
         }
 
+        if (m_globalStateStorage.get().finalizedTip() == request.executionPayload.blockHash)
+        {
+            co_return engine_common::makeStatus(
+                PayloadValidationStatus::Valid, request.executionPayload.blockHash, std::nullopt);
+        }
         PayloadID payloadId;
 
         // Commit I/O (ledger persist + state merge) is performed WITHOUT x_state held: a
@@ -566,12 +582,10 @@ private:
         // The locked region below only validates, resolves and prepares; the co_awaits
         // follow after the lock is released; the cache publish re-acquires it.
         bool persistLedger = false;
-        // Set when THIS block still owns a queued (or about-to-be-queued) state layer: either
-        // this call pushes one, or a previous attempt pushed it and failed, leaving it queued
-        // for the retry. A payload whose artifact was consumed by a successful commit owns
-        // nothing, so a no-op duplicate must not drain — otherwise it would merge another
-        // block's in-flight layer (and could fail on it).
+        // Set when this block still owns a state layer to attach or an attached node to retry.
+        // A consumed artifact owns neither and must not finalize another block.
         bool stateLayerQueued = false;
+        std::shared_ptr<ViewType> executedView;
         typename GlobalStateStorageType::MutableStorage prewriteStorage;
         protocol::Block::Ptr persistBlock;
         std::shared_ptr<protocol::ConstTransactions> blockTxs;
@@ -669,17 +683,13 @@ private:
 
             // If this payload was built locally (via updateForkchoice), commit the view's
             // state changes to storage. Externally received payloads have no view to commit.
-            // Commit contract: pushView + view.reset() happen here under x_state (a
+            // Commit contract: attach + view.reset() happen here under x_state (a
             // concurrent duplicate newPayload must never push the same view twice); the
             // Retry only when a view or header is still pending durable commit.
             if (it->second.view || it->second.header)
             {
                 stateLayerQueued = true;
-                if (it->second.view)
-                {
-                    m_globalStateStorage.get().pushView(std::move(*it->second.view));
-                }
-                it->second.view.reset();
+                executedView = it->second.view;
                 if (m_ledger && it->second.header)
                 {
                     // Locally built payload: persist the ledger block tables atomically with
@@ -754,8 +764,8 @@ private:
             if (committedByDuplicate)
             {
                 // The block IS committed; skip the commit work and fall through to the
-                // idempotent VALID. stateLayerQueued is cleared too: this call owns no layer,
-                // so it must not drain (the no-op duplicate rule at stateLayerQueued).
+                // idempotent VALID. This call owns no layer, so it must not finalize another
+                // block's attached node (the no-op duplicate rule at stateLayerQueued).
                 persistLedger = false;
                 stateLayerQueued = false;
             }
@@ -776,37 +786,28 @@ private:
                 co_await scheduler_v1::prepareMPTPruneRows(*m_commitObserver,
                     request.executionPayload.blockNumber, *commitMptDelta, prewriteStorage);
             }
-            // Land the prewritten rows together with the oldest queued layer (the
-            // commit contract's prewrite+merge pairing), then drain the whole queue.
-            // mergeBackStorage throws NotExistsImmutableStorageError on an empty
-            // deque and exposes no emptiness query; the empty case is NOT an error
-            // here: a concurrent duplicate of this newPayload may have
-            // drained the layer between the two attempts, and its prewritten rows
-            // are identical to ours — mergeToBackends then lands the rows directly
-            // (idempotent) instead of surfacing a spurious internal error where the
-            // Engine API requires the idempotent VALID. The drain loop then removes
-            // every remaining queued layer: one left behind by an abandoned failed
-            // merge would otherwise make every later commit merge
-            // one-behind, leaving the newest payload's state queued in-memory —
-            // lost on restart — though it answered VALID. (The MultiLayerStorage
-            // doc itself prescribes draining "in a loop until empty".) Note: awaits
-            // stay OUT of the catch handlers (C++20 forbids them there) — the
-            // handler only records whether the rows still need landing.
-            bool rowsLanded = false;
-            try
+            // The execution state and its ledger prewrite are attached under the payload's
+            // block hash and finalized as one node. A retry reuses the attached node.
+            auto const blockHash = request.executionPayload.blockHash;
+            auto const parentHash = request.executionPayload.parentHash;
+            if (!m_globalStateStorage.get().contains(parentHash))
             {
-                co_await m_globalStateStorage.get().mergeBackStorage(prewriteStorage);
-                rowsLanded = true;
+                auto parentView =
+                    co_await scheduler_v1::viewAtParent(m_globalStateStorage.get(), parentHash);
+                if (!parentView)
+                {
+                    co_return engine_common::makeStatus(
+                        PayloadValidationStatus::Syncing, std::nullopt, std::nullopt);
+                }
             }
-            catch (bcos::storage2::NotExistsImmutableStorageError const&)
+            if (m_globalStateStorage.get().finalizedTip() != blockHash)
             {
-                // Queue already empty — nothing to pair with; land the rows below.
+                m_globalStateStorage.get().attach(blockHash, parentHash,
+                    {executedView ? executedView->m_mutableStorage : nullptr,
+                        std::make_shared<typename GlobalStateStorageType::MutableStorage>(
+                            std::move(prewriteStorage))});
+                co_await m_globalStateStorage.get().finalizeUpTo(blockHash);
             }
-            if (!rowsLanded)
-            {
-                co_await m_globalStateStorage.get().mergeToBackends(prewriteStorage);
-            }
-            co_await engine_common::drainQueuedLayers(m_globalStateStorage.get());
             // CommitObserver timing contract (CommitObserver.h): AFTER the block's WriteBatch
             // landed. Deliberately before the artifact consume below and with no co_await in
             // between: if a retry ever re-ran the hooks for an already-counted block the
@@ -820,10 +821,25 @@ private:
         }
         else if (stateLayerQueued)
         {
-            // A queued layer without durable work still has to reach the backends. A payload
-            // that owns nothing does not drain, so a no-op duplicate cannot merge another
-            // block's in-flight layer (and cannot fail on that layer's merge either).
-            co_await engine_common::drainQueuedLayers(m_globalStateStorage.get());
+            auto const blockHash = request.executionPayload.blockHash;
+            auto const parentHash = request.executionPayload.parentHash;
+            if (!m_globalStateStorage.get().contains(parentHash))
+            {
+                auto parentView =
+                    co_await scheduler_v1::viewAtParent(m_globalStateStorage.get(), parentHash);
+                if (!parentView)
+                {
+                    co_return engine_common::makeStatus(
+                        PayloadValidationStatus::Syncing, std::nullopt, std::nullopt);
+                }
+            }
+            if (m_globalStateStorage.get().finalizedTip() != blockHash)
+            {
+                m_globalStateStorage.get().attach(blockHash, parentHash,
+                    {executedView ? executedView->m_mutableStorage : nullptr,
+                        std::make_shared<typename GlobalStateStorageType::MutableStorage>()});
+                co_await m_globalStateStorage.get().finalizeUpTo(blockHash);
+            }
         }
 
         {
@@ -832,6 +848,7 @@ private:
             // built body. Evict everything else (one row per produced block).
             if (auto it = m_payloadCache.find(payloadId); it != m_payloadCache.end())
             {
+                it->second.view.reset();
                 it->second.header.reset();
                 it->second.receipts.clear();
                 it->second.mptDelta.reset();

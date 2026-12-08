@@ -45,6 +45,7 @@
 #include <bcos-tars-protocol/protocol/Web3RawTransaction.h>
 #include <bcos-task/Task.h>
 #include <bcos-transaction-scheduler/EthereumChainRollback.h>
+#include <bcos-transaction-scheduler/StorageChainViews.h>
 #include <bcos-utilities/Bloom.h>
 #include <bcos-utilities/DataConvertUtility.h>
 #include <bcos-utilities/Exceptions.h>
@@ -137,15 +138,15 @@ struct EthPayloadArtifacts
     /// pruning) when newPayload commits the block. Kept until the durable write succeeds,
     /// same rule as header/receipts, so a failed attempt's retry re-reads it.
     std::shared_ptr<const ledger::mpt::MPTDeltaLayer> mptDelta = nullptr;
-    /// The block's rollback journal, captured BEFORE pushView in newPayload's commit
-    /// section and stashed here immediately: a commit attempt that throws after pushView
+    /// The block's rollback journal, captured BEFORE attach in newPayload's commit
+    /// section and stashed here immediately: a commit attempt that throws after attach
     /// has consumed the view cannot recapture on the CL's retry (captureRollbackJournal
     /// iterates the view's dirty rows), so the retry reads the journal from the artifact
     /// and still writes the journal rows with the block — a journal-less committed block
     /// would refuse every later reorg reaching it. Held by shared_ptr (same convention as
     /// mptDelta above): the stash and the exception-rollback artifacts-map snapshots then
     /// copy a refcount instead of the block's whole dirty-row set, and the stash — running
-    /// between the capture's catch and pushView with the view still in hand — is nothrow,
+    /// between the capture's catch and attach with the view still in hand — is nothrow,
     /// so it cannot recreate the header-only-without-journal artifact it guards against.
     std::shared_ptr<const scheduler_v1::RollbackJournal> rollbackJournal = nullptr;
 };

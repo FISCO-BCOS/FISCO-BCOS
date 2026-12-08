@@ -67,10 +67,23 @@ public:
     }
 
     task::Task<engine_common::ExternalPayloadResult> verifyAndCommit(
-        RealGlobalStateStorage&, engine_common::ExternalPayloadBlock const& block) override
+        RealGlobalStateStorage& storage, engine_common::ExternalPayloadBlock const& block) override
     {
         ++calls;
         lastBlock = block;
+        if (result.outcome == engine_common::ExternalPayloadOutcome::Valid)
+        {
+            auto layer = std::make_shared<RealGlobalStateStorage::MutableStorage>();
+            auto const blockHash = protocol::ethHeaderHash(block.ethHeader);
+            auto const blockNumber = block.ethHeader.number;
+            writeHashToNumber(*layer, blockHash, blockNumber);
+            writeNumberToHash(*layer, blockNumber, blockHash);
+            storage::Entry numberEntry{std::to_string(blockNumber)};
+            co_await storage2::writeOne(*layer,
+                executor_v1::StateKey{ledger::SYS_CURRENT_STATE, ledger::SYS_KEY_CURRENT_NUMBER},
+                std::move(numberEntry));
+            storage.attach(blockHash, block.ethHeader.parentInfo.blockHash, {std::move(layer)});
+        }
         co_return result;
     }
     task::Task<engine_common::ExternalRollbackResult> rollbackToCommitted(
@@ -708,8 +721,8 @@ BOOST_FIXTURE_TEST_CASE(fcuHeadBehindTipAcceptedThenJumpsToTip, ExternalPayloadF
     BOOST_CHECK_EQUAL(*jumped.payloadStatus.latestValidHash, c_headHash);
 }
 
-// Phase 3 rewires the behind-tip case: a canonical head behind the committed tip now
-// REWINDS the chain to that head (IExternalPayloadVerifier::rollbackToCommitted), which
+// A canonical head behind the committed tip and outside the candidate tree REWINDS the
+// committed chain to that head (IExternalPayloadVerifier::rollbackToCommitted), which
 // makes it the new tip — so payloadAttributes on it start a build (geth's
 // SetCanonical-then-build) instead of failing with InvalidPayloadAttributes.
 BOOST_FIXTURE_TEST_CASE(fcuAttributesOnBehindTipHeadRewindsAndBuilds, ExternalPayloadFixture)

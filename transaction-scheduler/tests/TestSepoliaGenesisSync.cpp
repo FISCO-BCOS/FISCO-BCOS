@@ -79,9 +79,6 @@ using ESMultiLayerStorage = MultiLayerStorage<ESMutableStorage, void, ESCheckpoi
 /// 15 pre-funded EOAs; the state root over exactly these allocs is the canonical
 /// Sepolia genesis state root (verified against the archive RPC).
 const char* kSepoliaStateRoot = "5eb6e371a698b8d68f665192350ffcecbbbf322916f4b51bd79bb6887da3f494";
-const char* kSepoliaGenesisHash =
-    "25a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9";
-
 struct SepoliaAlloc
 {
     std::string_view address;
@@ -203,9 +200,22 @@ BOOST_FIXTURE_TEST_CASE(loadSepoliaGenesisVerifyEmptyBlock, ESSFixture)
             co_await storage2::readOne(backendStorage, storage2::mptNodeStateKey(genesisStateRoot));
         BOOST_CHECK(rootNodeEntry.has_value());
 
-        // 3. Genesis bookkeeping: block-0 hash mapping + height + v2 system config.
-        auto genesisHash =
-            crypto::HashType(std::string_view(kSepoliaGenesisHash), crypto::HashType::FromHex);
+        // 3. A real EMPTY block (Sepolia block 1 had no transactions): every root is the
+        //    empty trie root and the state root stays the genesis root.
+        bcos::protocol::EthBlockHeaderData parentHeader;
+        parentHeader.number = 0;
+        parentHeader.timestamp = 1633358105;  // Sepolia genesis timestamp
+        parentHeader.parentInfo.blockHash = bcos::h256{};
+        parentHeader.difficulty = 0;
+        parentHeader.uncleHash = bcos::protocol::c_emptyOmmersHash;
+        parentHeader.gasLimit = 30000000;
+        parentHeader.gasUsed = 0;
+        parentHeader.baseFee = u256(1000000000);
+        parentHeader.stateRoot = genesisStateRoot;
+        parentHeader.txsRoot = ledger::mpt::emptyRootHash();
+        parentHeader.receiptsRoot = ledger::mpt::emptyRootHash();
+
+        auto genesisHash = bcos::protocol::ethHeaderHash(parentHeader);
         co_await ESSWriteBlockHash(backendStorage, 0, genesisHash);
         {
             storage::Entry entry;
@@ -221,21 +231,6 @@ BOOST_FIXTURE_TEST_CASE(loadSepoliaGenesisVerifyEmptyBlock, ESSFixture)
             std::to_string(ledger::ETHEREUM_EXECUTOR_VERSION));
         co_await ESSWriteSystemConfig(backendStorage,
             std::string(magic_enum::enum_name(ledger::SystemConfig::tx_gas_limit)), "30000000");
-
-        // 4. A real EMPTY block (Sepolia block 1 had no transactions): every root is the
-        //    empty trie root and the state root stays the genesis root.
-        bcos::protocol::EthBlockHeaderData parentHeader;
-        parentHeader.number = 0;
-        parentHeader.timestamp = 1633358105;  // Sepolia genesis timestamp
-        parentHeader.parentInfo.blockHash = genesisHash;
-        parentHeader.difficulty = 0;
-        parentHeader.uncleHash = bcos::crypto::HashType{};
-        parentHeader.gasLimit = 30000000;
-        parentHeader.gasUsed = 0;
-        parentHeader.baseFee = u256(1000000000);
-        parentHeader.stateRoot = genesisStateRoot;
-        parentHeader.txsRoot = ledger::mpt::emptyRootHash();
-        parentHeader.receiptsRoot = ledger::mpt::emptyRootHash();
 
         bcos::protocol::EthBlockHeaderData ethHeader;
         ethHeader.number = 1;

@@ -157,6 +157,26 @@ struct FaultyMergeMLS : RocksMLS
             onAfterMerge(call);
         }
     }
+
+    bcos::task::Task<RocksMLS::FinalizationReport> finalizeUpTo(
+        bcos::crypto::HashType const& target)
+    {
+        auto const call = ++mergeCalls;
+        if (onBeforeMerge)
+        {
+            onBeforeMerge(call);
+        }
+        if (failOnMergeCall > 0 && call == failOnMergeCall)
+        {
+            throw bcos::evm::engine::OpStorageError("injected finalized merge failure");
+        }
+        auto report = co_await RocksMLS::finalizeUpTo(target);
+        if (onAfterMerge)
+        {
+            onAfterMerge(call);
+        }
+        co_return report;
+    }
 };
 
 bcos::crypto::CryptoSuite::Ptr makeCryptoSuite()

@@ -122,7 +122,11 @@ task::Task<void> EBSWriteBlockHash(
     storage::Entry entry;
     entry.set(hash.asBytes());
     co_await storage2::writeOne(
-        storage, StateKey{ledger::SYS_NUMBER_2_HASH, std::to_string(number)}, std::move(entry));
+        storage, StateKey{ledger::SYS_NUMBER_2_HASH, std::to_string(number)}, entry);
+    storage::Entry numberEntry{std::to_string(number)};
+    co_await storage2::writeOne(storage,
+        StateKey{ledger::SYS_HASH_2_NUMBER, bcos::concepts::bytebuffer::toView(hash)},
+        std::move(numberEntry));
 }
 
 task::Task<void> EBSWriteCurrentNumber(EBSBackendStorage& storage, int64_t number)

@@ -308,7 +308,7 @@ public:
     /// i.e. including the pending (executed, not yet committed) layers.
     std::optional<storage::Entry> headerRowInView(protocol::BlockNumber number)
     {
-        auto view = multiLayerStorage.fork();
+        auto view = baselineScheduler.pendingView();
         view.newMutable();
         return task::syncWait(storage2::readOne(
             view, StateKey{ledger::SYS_NUMBER_2_BLOCK_HEADER, std::to_string(number)}));
@@ -538,16 +538,15 @@ BOOST_AUTO_TEST_CASE(pipelineVisibilityNegativeControl)
     auto header500 = executeOneBlock(500);  // XOR
     commitOneBlock(header500);
 
-    // Forked BEFORE block 501 executes: fork() snapshots the layer list at call time, so
-    // this view will never see 501's mutable layer.
-    auto staleView = multiLayerStorage.fork();
+    // Captured BEFORE block 501 executes: this pending-view snapshot will never see its layer.
+    auto staleView = baselineScheduler.pendingView();
     staleView.newMutable();
 
     auto header501 = executeOneBlock(501);  // MPT, stays pending — nodes only in its layer
     BOOST_CHECK_EQUAL(backendNodeCount(backendStorage), 0);
 
-    // Forked AFTER pushView: carries 501's layer.
-    auto freshView = multiLayerStorage.fork();
+    // A fresh pending view carries 501's layer.
+    auto freshView = baselineScheduler.pendingView();
     freshView.newMutable();
 
     // The candidate next-block delta, written identically into both views' mutable layers.

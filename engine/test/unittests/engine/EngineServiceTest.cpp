@@ -676,12 +676,12 @@ BOOST_AUTO_TEST_CASE(forkchoice_rejects_safe_block_number_above_head)
         h256("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
         h256("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
         h256("0000000000000000000000000000000000000000000000000000000000000011")};
-    globalStateStorageFixture.setBlockNumber(
+    globalStateStorageFixture.setCommittedTip(
         forkchoiceState.headBlockHash, c_svcHeadOrderingBlockNumber);
     globalStateStorageFixture.setBlockNumber(
         forkchoiceState.safeBlockHash, c_svcSafeOrderingBlockNumber);
-    globalStateStorageFixture.setBlockNumber(
-        forkchoiceState.finalizedBlockHash, c_svcHeadOrderingBlockNumber);
+    globalStateStorageFixture.setCanonicalBlock(
+        forkchoiceState.finalizedBlockHash, c_svcHeadOrderingBlockNumber - 1);
 
     svcCheckForkchoiceComment(
         [&]() { task::syncWait(engineService.updateForkchoice(forkchoiceState, nullptr, 3)); },
@@ -698,7 +698,7 @@ BOOST_AUTO_TEST_CASE(forkchoice_rejects_finalized_block_number_above_safe)
         h256("1212121212121212121212121212121212121212121212121212121212121212"),
         h256("1313131313131313131313131313131313131313131313131313131313131313"),
         h256("1414141414141414141414141414141414141414141414141414141414141414")};
-    globalStateStorageFixture.setBlockNumber(
+    globalStateStorageFixture.setCommittedTip(
         forkchoiceState.headBlockHash, c_svcFinalizedOrderingBlockNumber);
     globalStateStorageFixture.setBlockNumber(
         forkchoiceState.safeBlockHash, c_svcHeadOrderingBlockNumber);
@@ -710,7 +710,7 @@ BOOST_AUTO_TEST_CASE(forkchoice_rejects_finalized_block_number_above_safe)
         "Forkchoice finalized block number must not exceed safe block number");
 }
 
-BOOST_AUTO_TEST_CASE(forkchoice_ignores_stale_update_after_newer_head_wins)
+BOOST_AUTO_TEST_CASE(forkchoice_returns_syncing_for_stale_head_after_newer_head_wins)
 {
     MemPoolImpl memPool;
     RealGlobalStateStorageFixture globalStateStorageFixture;
@@ -736,10 +736,14 @@ BOOST_AUTO_TEST_CASE(forkchoice_ignores_stale_update_after_newer_head_wins)
     globalStateStorageFixture.setBlockNumber(
         thirdForkchoice.headBlockHash, c_svcStaleThirdBlockNumber);
 
+    globalStateStorageFixture.setCommittedTip(
+        firstForkchoice.headBlockHash, c_svcStaleInitialBlockNumber);
     auto firstResult = task::syncWait(engineService.updateForkchoice(firstForkchoice, nullptr, 3));
     BOOST_CHECK_EQUAL(static_cast<int>(firstResult.payloadStatus.status),
         static_cast<int>(PayloadValidationStatus::Valid));
 
+    globalStateStorageFixture.setCommittedTip(
+        secondForkchoice.headBlockHash, c_svcStaleNextBlockNumber);
     auto secondResult =
         task::syncWait(engineService.updateForkchoice(secondForkchoice, nullptr, 3));
     BOOST_CHECK_EQUAL(static_cast<int>(secondResult.payloadStatus.status),
@@ -747,8 +751,10 @@ BOOST_AUTO_TEST_CASE(forkchoice_ignores_stale_update_after_newer_head_wins)
 
     auto staleResult = task::syncWait(engineService.updateForkchoice(firstForkchoice, nullptr, 3));
     BOOST_CHECK_EQUAL(static_cast<int>(staleResult.payloadStatus.status),
-        static_cast<int>(PayloadValidationStatus::Valid));
+        static_cast<int>(PayloadValidationStatus::Syncing));
 
+    globalStateStorageFixture.setCommittedTip(
+        thirdForkchoice.headBlockHash, c_svcStaleThirdBlockNumber);
     auto thirdResult = task::syncWait(engineService.updateForkchoice(thirdForkchoice, nullptr, 3));
     BOOST_CHECK_EQUAL(static_cast<int>(thirdResult.payloadStatus.status),
         static_cast<int>(PayloadValidationStatus::Valid));

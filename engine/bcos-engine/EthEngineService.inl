@@ -77,7 +77,30 @@ task::Task<ForkchoiceUpdatedResult> EthEngineService<MemPoolType, GlobalStateSto
         }
     }
 
-    auto view = m_globalStateStorage.fork();
+    auto headView =
+        co_await scheduler_v1::viewAtParent(m_globalStateStorage, forkchoiceState.headBlockHash);
+    if (!headView && m_externalPayloadVerifier && m_globalStateStorage.empty())
+    {
+        auto committed = m_globalStateStorage.forkCommitted();
+        if (co_await bcos::ledger::getBlockNumber(
+                committed, forkchoiceState.headBlockHash, bcos::ledger::fromStorage))
+        {
+            headView.emplace(std::move(committed));
+        }
+    }
+    if (!headView)
+    {
+        if (m_clSync)
+        {
+            m_clSync->requestBackfill(forkchoiceState.headBlockHash);
+        }
+        co_return ForkchoiceUpdatedResult{
+            .payloadStatus = engine_common::makeStatus(
+                PayloadValidationStatus::Syncing, std::nullopt, std::nullopt),
+            .payloadId = std::nullopt,
+        };
+    }
+    auto view = std::move(*headView);
     auto headBlockNumber = co_await bcos::ledger::getBlockNumber(
         view, forkchoiceState.headBlockHash, bcos::ledger::fromStorage);
     // All-zero safe/finalized hashes are the Engine-API "not set" value: skip number
@@ -141,19 +164,20 @@ task::Task<ForkchoiceUpdatedResult> EthEngineService<MemPoolType, GlobalStateSto
         co_await bcos::ledger::getBlockHash(view, *headBlockNumber, bcos::ledger::fromStorage);
     bool const headCanonical =
         canonicalHeadHash.has_value() && *canonicalHeadHash == forkchoiceState.headBlockHash;
-    // EL mode: the CL's head may lag the committed tip (the devp2p sync loop commits
-    // blocks the CL has not voted on yet). Phase 3: rewind the committed chain to the CL's
-    // head (EthereumChainRollback.h). headCanonical is guaranteed here — a rollback deletes
-    // the orphan blocks' hash->number rows, so any head hash that RESOLVED above is
-    // canonical. The tip read doubles as the build guard's ground truth below.
-    bcos::protocol::BlockNumber ledgerTip = 0;
+    bcos::protocol::BlockNumber ledgerTip = *headBlockNumber;
     if (m_externalPayloadVerifier)
     {
         ledgerTip = co_await bcos::ledger::getCurrentBlockNumber(view, bcos::ledger::fromStorage);
         if (*headBlockNumber < ledgerTip)
         {
-            // Never rewind below a finalized height the tracker already accepted: finality
-            // is the CL's promise that the prefix is immutable.
+            if (!headCanonical)
+            {
+                co_return ForkchoiceUpdatedResult{
+                    .payloadStatus = engine_common::makeStatus(
+                        PayloadValidationStatus::Syncing, std::nullopt, std::nullopt),
+                    .payloadId = std::nullopt,
+                };
+            }
             auto const storedFinalized = m_tracker.finalizedBlockNumber();
             if (storedFinalized.has_value() && *headBlockNumber < *storedFinalized)
             {
@@ -166,9 +190,6 @@ task::Task<ForkchoiceUpdatedResult> EthEngineService<MemPoolType, GlobalStateSto
                 m_globalStateStorage, *headBlockNumber);
             if (!rollback.rolledBack)
             {
-                // Beyond the reorg window (or a journal row missing): local state cannot
-                // serve this head — the CL must backfill from the network, so answer
-                // SYNCING (and log loud: on a healthy chain this never fires).
                 BCOS_LOG(ERROR) << LOG_BADGE("EthEngineService")
                                 << LOG_DESC("forkchoice head rollback refused; answering SYNCING")
                                 << LOG_KV("head", forkchoiceState.headBlockHash.abridged())
@@ -181,10 +202,8 @@ task::Task<ForkchoiceUpdatedResult> EthEngineService<MemPoolType, GlobalStateSto
                     .payloadId = std::nullopt,
                 };
             }
-            BCOS_LOG(INFO) << LOG_BADGE("EthEngineService")
-                           << LOG_DESC("forkchoice head behind the tip: chain rewound")
-                           << LOG_KV("head", forkchoiceState.headBlockHash.abridged())
-                           << LOG_KV("newTip", *headBlockNumber) << LOG_KV("oldTip", ledgerTip);
+            m_globalStateStorage.initializeFinalized(forkchoiceState.headBlockHash);
+            view = m_globalStateStorage.finalizedView();
             ledgerTip = *headBlockNumber;
         }
     }
@@ -213,17 +232,30 @@ task::Task<ForkchoiceUpdatedResult> EthEngineService<MemPoolType, GlobalStateSto
         .finalizedCanonical = engine_common::forkchoiceHashIsCanonical(
             forkchoiceState.finalizedBlockHash, canonicalFinalizedHash),
         .allowCanonicalHeadJump = m_externalPayloadVerifier != nullptr,
+        .headKnown = m_externalPayloadVerifier != nullptr,
     };
-    if (m_tracker.applyForkchoice(resolved) == ForkchoiceApplyResult::Rewind)
+    if (m_tracker.applyForkchoice(resolved) == ForkchoiceApplyResult::Rewind &&
+        !m_externalPayloadVerifier)
     {
-        // The L1 lane has no in-memory window to rewind in (its reorg model is the on-disk
-        // rollback journal above), so an older head keeps today's behaviour: VALID without
-        // a payloadId and the tracker untouched (resolved.headKnown stays false here).
         co_return ForkchoiceUpdatedResult{
             .payloadStatus = engine_common::makeStatus(
                 PayloadValidationStatus::Valid, forkchoiceState.headBlockHash, std::nullopt),
             .payloadId = std::nullopt,
         };
+    }
+
+    if (finalizedSet && m_externalPayloadVerifier &&
+        m_globalStateStorage.finalizedTip() != forkchoiceState.finalizedBlockHash &&
+        m_globalStateStorage.contains(forkchoiceState.finalizedBlockHash))
+    {
+        co_await m_externalPayloadVerifier->finalizeUpTo(
+            m_globalStateStorage, forkchoiceState.finalizedBlockHash);
+        if (m_ledgerConfigState && m_ledger)
+        {
+            auto ledgerConfig = co_await ledger::getLedgerConfig(*m_ledger);
+            m_ledgerConfigState->set(
+                std::make_shared<const bcos::ledger::LedgerConfig>(*ledgerConfig));
+        }
     }
 
     ForkchoiceUpdatedResult result{
@@ -237,10 +269,9 @@ task::Task<ForkchoiceUpdatedResult> EthEngineService<MemPoolType, GlobalStateSto
     }
     if (m_externalPayloadVerifier && *headBlockNumber != ledgerTip)
     {
-        // EL mode: building requires the head to be the committed tip — the executor
-        // runs on the latest state, so a payload parented to an older head would mint a
-        // block whose stateRoot commits to the wrong parent state. The CL must let the
-        // backfill catch up (or move its head to the tip) before asking for a payload.
+        // EL mode: building requires the selected head's state, either a tree candidate or
+        // the explicitly rewound finalized tip. An older committed head cannot be used without
+        // that rollback because its state has already left the candidate tree.
         BOOST_THROW_EXCEPTION(InvalidPayloadAttributes{} << bcos::errinfo_comment{
                                   "forkchoice head is not the committed ledger tip; cannot "
                                   "build a payload on a non-tip head"});
@@ -622,21 +653,13 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
     BuiltPayloadPtr cached;
     PayloadID payloadId;
     std::optional<EthPayloadArtifacts<ViewType>> localArtifact;
-    // The artifact's executed view, moved out of the artifact inside the m_commitMutex
-    // critical section (the take-out below) and pushed only after the rollback journal
-    // capture — capture reads pre-block values from the committed plane and must run
-    // BEFORE the view is queued. Restored into the artifact if capture throws.
-    std::optional<ViewType> localView;
+    // The artifact and this local handle share the executed view until the node is attached.
+    std::shared_ptr<ViewType> localView;
+    std::shared_ptr<const ledger::mpt::MPTDeltaLayer> commitMptDelta;
     // The block's rollback journal (EthereumChainRollback.h), captured when the wiring
     // reports a reorg window; written into the same prewrite buffer as the block data.
     // Shared ownership: the artifact stash and the hydration below are refcount copies.
     std::shared_ptr<const scheduler_v1::RollbackJournal> rollbackJournal;
-    // Set when THIS block still owns a queued (or about-to-be-queued) state layer: either this
-    // call pushes one, or a previous attempt pushed it and failed, leaving it queued for the
-    // retry (commit_retry_without_ledger_drains_after_failed_merge). A payload whose artifact
-    // was consumed by a successful commit owns nothing, so a no-op duplicate must not drain —
-    // otherwise it would merge another block's in-flight layer (and could fail on it).
-    bool stateLayerQueued = false;
     enum class NewPayloadMiss
     {
         None,
@@ -644,12 +667,19 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
         NotBuiltHere,
         CacheMiss,
     };
+    if (m_globalStateStorage.finalizedTip() == request.executionPayload.blockHash)
+    {
+        co_return engine_common::makeStatus(
+            PayloadValidationStatus::Valid, request.executionPayload.blockHash, std::nullopt);
+    }
     auto miss = NewPayloadMiss::None;
     {
         auto guard = m_tracker.lockExclusive();
         auto const& forkchoiceState = guard.forkchoiceState();
-        auto parentKnown = request.executionPayload.parentHash == forkchoiceState.headBlockHash ||
-                           guard.payloadIdForHash(request.executionPayload.parentHash).has_value();
+        auto parentKnown =
+            request.executionPayload.parentHash == forkchoiceState.headBlockHash ||
+            guard.payloadIdForHash(request.executionPayload.parentHash).has_value() ||
+            m_globalStateStorage.contains(request.executionPayload.parentHash);
         if (!parentKnown)
         {
             miss = NewPayloadMiss::ParentUnknown;
@@ -671,7 +701,7 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
     }
     if (miss != NewPayloadMiss::None)
     {
-        auto view = m_globalStateStorage.fork();
+        auto view = m_globalStateStorage.forkCommitted();
         ledger::LedgerConfig missLedgerConfig;
         auto const blockNumber = request.executionPayload.blockNumber;
         auto const parentNumber = blockNumber > 0 ? blockNumber - 1 : 0;
@@ -750,7 +780,7 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
     // prepareMPTPruneRows contract), so [prepare -> merge -> onCommit] must be serialized
     // against every other commit, exactly like BaselineScheduler::m_commitMutex (likewise
     // held across co_await). The mutex is taken BEFORE the artifact take-out, so take-out
-    // -> rollback-journal capture -> pushView is one critical section (lock order
+    // -> rollback-journal capture -> attach is one critical section (lock order
     // m_commitMutex -> tracker, same as the commitRetainedPayload re-lock below): a
     // concurrent duplicate newPayload sees either the full artifact (it commits) or none
     // (commitRetainedPayload cleared it; the fail-closed ledger guard below answers the
@@ -761,20 +791,15 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
     {
         auto guard = m_tracker.lockExclusive();
         auto artifactIt = m_artifacts.find(payloadId);
-        // Keep artifacts until the durable write succeeds so a retry can finish the block.
-        // The view is MOVED OUT here (not pushed) so the same view is never taken twice; it
-        // is pushed after the rollback journal capture — capture reads pre-block values
-        // from the committed plane and requires the view not yet queued. header/receipts
-        // are only read here and consumed after the I/O succeeds, so their presence is the
-        // retry discriminator.
+        // The artifact and the commit attempt share the executed view. The storage tree owns
+        // the attached layers after commit, while a failed attempt can reuse the same view.
         if (artifactIt != m_artifacts.end() &&
             (artifactIt->second.view || artifactIt->second.header))
         {
-            stateLayerQueued = true;
+            commitMptDelta = artifactIt->second.mptDelta;
             if (artifactIt->second.view)
             {
-                localView = std::move(*artifactIt->second.view);
-                artifactIt->second.view.reset();
+                localView = artifactIt->second.view;
             }
             if (m_ledger && artifactIt->second.header)
             {
@@ -783,10 +808,7 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
         }
     }
 
-    // Retry hydration: a previous attempt that threw AFTER pushView consumed the view
-    // left the artifact header-only but with the journal stashed (the stash below).
-    // The view is gone, so the capture cannot re-run — restore the stashed journal so
-    // its rows still land in the block's prewrite buffer.
+    // Restore the journal retained by an earlier attempt before building the retry's ledger.
     if (localArtifact && localArtifact->rollbackJournal)
     {
         rollbackJournal = localArtifact->rollbackJournal;
@@ -796,7 +818,7 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
     // EthereumChainRollback.h — not a copy): capture the pre-block values of every
     // flat-state row this block dirtied, so a later shallow reorg can rewind a block
     // committed through the SELF-BUILT lane too. Captured under m_commitMutex (only the
-    // committing call journals) and BEFORE pushView — exactly the verifier's step 7a
+    // committing call journals) and BEFORE attach — exactly the verifier's step 7a
     // ordering. Disabled when the wiring reports a zero reorg window (the seam's single
     // source is the shared verifier instance). The if-constexpr keeps storages without a
     // committed-plane fork (unit-test stubs) compiling — they can never wire a reorg
@@ -809,9 +831,15 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
         {
             try
             {
-                auto committed = m_globalStateStorage.forkCommitted();
+                auto parentState = co_await scheduler_v1::viewAtParent(
+                    m_globalStateStorage, cached->executionPayload.parentHash);
+                if (!parentState)
+                {
+                    co_return engine_common::makeStatus(
+                        PayloadValidationStatus::Syncing, std::nullopt, std::nullopt);
+                }
                 rollbackJournal = std::make_shared<const scheduler_v1::RollbackJournal>(
-                    co_await scheduler_v1::captureRollbackJournal(*localView, committed));
+                    co_await scheduler_v1::captureRollbackJournal(*localView, *parentState));
             }
             catch (...)
             {
@@ -834,20 +862,14 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
                 throw;
             }
 
-            // Stash the journal in the artifact BEFORE pushView consumes the view: a
-            // throw in the commit section below (prewrite, sidecar writes, prune rows,
-            // merge) escapes with the artifact header-only, and the CL's retry cannot
-            // recapture — the view is gone. The retry restores the journal from the
-            // artifact (the hydration above), so the block always lands WITH its
-            // journal rows. m_artifacts cannot change underneath — m_commitMutex is
-            // held.
+            // Retain the journal in the artifact so a later retry need not recapture it.
             if (rollbackJournal)
             {
                 auto guard = m_tracker.lockExclusive();
                 if (auto artifactIt = m_artifacts.find(payloadId); artifactIt != m_artifacts.end())
                 {
                     // Refcount copy (nothrow): a deep copy here would be the one throwing
-                    // statement between the capture's catch and pushView, and a bad_alloc
+                    // statement between the capture's catch and attach, and a bad_alloc
                     // would leave a header-only artifact without a journal — exactly the
                     // state this stash exists to prevent.
                     artifactIt->second.rollbackJournal = rollbackJournal;
@@ -855,12 +877,6 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
             }
         }
     }
-    if (localView)
-    {
-        m_globalStateStorage.pushView(std::move(*localView));
-        localView.reset();
-    }
-
     if (localArtifact)
     {
         typename GlobalStateStorageType::MutableStorage prewriteStorage;
@@ -957,62 +973,79 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
             co_await scheduler_v1::writeRollbackJournalRows(prewriteStorage,
                 cached->executionPayload.blockNumber, *rollbackJournal, reorgWindow);
         }
-        // MPT pruning: the observer turns the block's delta into the deletion keys of expired
-        // node rows, applied to prewriteStorage so deletions land in the SAME WriteBatch as
-        // the block data — the same hook (and ordering) as BaselineScheduler::coCommitBlock.
-        // A throw here fails the commit before any row lands; the CL's retry re-runs it (the
-        // pruner's staged overlay is discarded and re-derived, so the retry reproduces the
-        // identical batch).
-        if (localArtifact->mptDelta)
+        if (!m_externalPayloadVerifier && localArtifact->mptDelta)
         {
             co_await scheduler_v1::prepareMPTPruneRows(*m_commitObserver,
                 cached->executionPayload.blockNumber, *localArtifact->mptDelta, prewriteStorage);
         }
-        // Land the prewritten rows together with the queued view layer, then let a
-        // later commit drain any layer a previously failed attempt left queued.
-        // mergeBackStorage throws NotExistsImmutableStorageError on an empty deque;
-        // the empty case is NOT an error — a concurrent duplicate may have drained
-        // the layer between the attempts, and its rows are identical to ours, so
-        // the prewritten rows land directly via mergeToBackends (idempotent) instead
-        // of surfacing a spurious internal error where the Engine API requires the
-        // idempotent VALID. Awaits stay OUT of the catch handlers (C++20 forbids
-        // them there) — the handler only records whether the rows still need landing.
-        bool rowsLanded = false;
-        try
+        auto const blockHash = cached->executionPayload.blockHash;
+        auto const parentHash = cached->executionPayload.parentHash;
+        if (!m_globalStateStorage.contains(parentHash))
         {
-            co_await m_globalStateStorage.mergeBackStorage(prewriteStorage);
-            rowsLanded = true;
+            auto parentView = co_await scheduler_v1::viewAtParent(m_globalStateStorage, parentHash);
+            if (!parentView)
+            {
+                co_return engine_common::makeStatus(
+                    PayloadValidationStatus::Syncing, std::nullopt, std::nullopt);
+            }
         }
-        catch (bcos::storage2::NotExistsImmutableStorageError const&)
+        if (m_globalStateStorage.finalizedTip() != blockHash)
         {
-            // Queue already empty — nothing to pair with; land the rows below.
-        }
-        if (!rowsLanded)
-        {
-            co_await m_globalStateStorage.mergeToBackends(prewriteStorage);
-        }
-        // Drain remaining queued layers. An abandoned failed merge would
-        // otherwise make every later commit merge one-behind, leaving the newest
-        // payload's state queued in-memory — lost on restart — though it answered VALID.
-        co_await engine_common::drainQueuedLayers(m_globalStateStorage);
-        // CommitObserver timing contract (CommitObserver.h): AFTER the block's WriteBatch
-        // landed. Deliberately before commitRetainedPayload below and with no co_await in
-        // between: if a retry ever re-ran the hooks for an already-counted block the
-        // double-count would degrade to leaks, while skipping onCommit for a merged block
-        // would under-count and could later delete a live node — the ordering chosen fails
-        // toward the leak side. onCommit must not throw (Noop and MPTPruner don't).
-        if (localArtifact->mptDelta)
-        {
-            m_commitObserver->onCommit(
-                cached->executionPayload.blockNumber, *localArtifact->mptDelta);
+            if (!localView && !m_globalStateStorage.contains(blockHash))
+            {
+                BOOST_THROW_EXCEPTION(std::runtime_error("payload state layer is unavailable"));
+            }
+            m_globalStateStorage.attach(blockHash, parentHash,
+                {localView ? localView->m_mutableStorage : nullptr,
+                    std::make_shared<typename GlobalStateStorageType::MutableStorage>(
+                        std::move(prewriteStorage))});
+            if (m_externalPayloadVerifier)
+            {
+                m_externalPayloadVerifier->trackPending(
+                    cached->executionPayload.blockNumber, blockHash, localArtifact->mptDelta);
+            }
+            else
+            {
+                co_await m_globalStateStorage.finalizeUpTo(blockHash);
+                if (localArtifact->mptDelta)
+                {
+                    m_commitObserver->onCommit(
+                        cached->executionPayload.blockNumber, *localArtifact->mptDelta);
+                }
+            }
         }
     }
-    else if (stateLayerQueued)
+    else if (localView && m_globalStateStorage.finalizedTip() != cached->executionPayload.blockHash)
     {
-        // A queued layer without durable work still has to reach the backends — the merge must
-        // not depend on ledger persistence (CI-found: the pushed view stayed queued in memory
-        // and every committed balance was lost).
-        co_await engine_common::drainQueuedLayers(m_globalStateStorage);
+        auto const& blockHash = cached->executionPayload.blockHash;
+        auto parentView = co_await scheduler_v1::viewAtParent(
+            m_globalStateStorage, cached->executionPayload.parentHash);
+        if (!parentView)
+        {
+            co_return engine_common::makeStatus(
+                PayloadValidationStatus::Syncing, std::nullopt, std::nullopt);
+        }
+        auto metadata = std::make_shared<typename GlobalStateStorageType::MutableStorage>();
+        if (!m_externalPayloadVerifier && commitMptDelta)
+        {
+            co_await scheduler_v1::prepareMPTPruneRows(*m_commitObserver,
+                cached->executionPayload.blockNumber, *commitMptDelta, *metadata);
+        }
+        m_globalStateStorage.attach(blockHash, cached->executionPayload.parentHash,
+            {localView->m_mutableStorage, std::move(metadata)});
+        if (m_externalPayloadVerifier)
+        {
+            m_externalPayloadVerifier->trackPending(
+                cached->executionPayload.blockNumber, blockHash, commitMptDelta);
+        }
+        else
+        {
+            co_await m_globalStateStorage.finalizeUpTo(blockHash);
+            if (commitMptDelta)
+            {
+                m_commitObserver->onCommit(cached->executionPayload.blockNumber, *commitMptDelta);
+            }
+        }
     }
 
     // Fail-closed guard: if no local artifact was available above, either
@@ -1021,11 +1054,11 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
     // former may answer VALID - a ledger row proves the persist actually happened. When
     // the ledger has no row for this blockHash, answering VALID would fabricate a
     // committed block (the retry previously skipped the merge and still returned VALID).
-    if (!localArtifact && m_ledger)
+    if (!localArtifact && !localView && m_ledger)
     {
-        auto checkView = m_globalStateStorage.fork();
-        if (!co_await bcos::ledger::getBlockNumber(
-                checkView, cached->executionPayload.blockHash, bcos::ledger::fromStorage))
+        auto checkView = m_globalStateStorage.viewAt(cached->executionPayload.blockHash);
+        if (!checkView || !co_await bcos::ledger::getBlockNumber(*checkView,
+                              cached->executionPayload.blockHash, bcos::ledger::fromStorage))
         {
             detail::warnSyncingUnlimited(
                 "newPayload has no ledger row and no retryable artifact; answering SYNCING "
@@ -1059,9 +1092,9 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
     // The block's transactions are executed now: drop them from the pool so the sender's
     // per-sender count and pending-cost budget stop charging for them before the next
     // build (which would prune them itself).
+    if (auto committed = m_globalStateStorage.viewAt(cached->executionPayload.blockHash))
     {
-        auto committed = m_globalStateStorage.fork();
-        m_memPool.remove(committed);
+        m_memPool.remove(*committed);
     }
 
     co_return engine_common::makeStatus(
@@ -1086,7 +1119,22 @@ task::Task<PayloadStatus> EthEngineService<MemPoolType, GlobalStateStorageType, 
     }
     auto external = std::move(std::get<engine_common::ExternalPayloadBlock>(converted));
 
-    auto view = m_globalStateStorage.fork();
+    if (m_globalStateStorage.contains(payload.blockHash))
+    {
+        co_return engine_common::makeStatus(
+            PayloadValidationStatus::Valid, payload.blockHash, std::nullopt);
+    }
+    auto parentView = co_await scheduler_v1::viewAtParent(m_globalStateStorage, payload.parentHash);
+    if (!parentView)
+    {
+        if (m_clSync)
+        {
+            m_clSync->requestBackfill(payload.blockHash);
+        }
+        co_return engine_common::makeStatus(
+            PayloadValidationStatus::Syncing, std::nullopt, std::nullopt);
+    }
+    auto view = std::move(*parentView);
     // Idempotent redelivery: the hash already maps to a committed number.
     auto const committedNumber =
         co_await bcos::ledger::getBlockNumber(view, payload.blockHash, bcos::ledger::fromStorage);
@@ -1179,9 +1227,9 @@ task::Task<PayloadStatus> EthEngineService<MemPoolType, GlobalStateStorageType, 
         // before, so on a node that never builds (an EL whose CL rarely elects it, a pure
         // RPC node) executed transactions stayed pooled until expiry, and the pool's
         // per-sender count and pending-cost budget kept charging the sender for them.
+        if (auto committed = m_globalStateStorage.viewAt(payload.blockHash))
         {
-            auto committed = m_globalStateStorage.fork();
-            m_memPool.remove(committed);
+            m_memPool.remove(*committed);
         }
         co_return engine_common::makeStatus(
             PayloadValidationStatus::Valid, payload.blockHash, std::nullopt);

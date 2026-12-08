@@ -33,6 +33,7 @@
 #include <bcos-framework/storage2/MultiLayerStorage.h>
 #include <bcos-framework/testutils/faker/FakeBlock.h>
 #include <bcos-framework/testutils/faker/FakeLedger.h>
+#include <bcos-ledger/LedgerMethods.h>
 #include <bcos-mempool/MemPoolImpl.h>
 #include <bcos-task/Wait.h>
 #include <evmc/evmc.h>
@@ -57,6 +58,7 @@ struct GateMergeStorage
 {
     using ViewType = RealGlobalStateStorage::ViewType;
     using MutableStorage = RealGlobalStateStorage::MutableStorage;
+    using FinalizationReport = RealGlobalStateStorage::FinalizationReport;
 
     RealGlobalStateBackendStorage backendStorage;
     RealGlobalCheckpointBackend checkpointBackend{backendStorage};
@@ -75,6 +77,60 @@ struct GateMergeStorage
     std::atomic<int> queuedDepth{0};
 
     ViewType fork() { return inner.fork(); }
+    ViewType forkCommitted() { return inner.forkCommitted(); }
+    bool contains(bcos::h256 const& id) { return inner.contains(id); }
+    bool empty() { return inner.empty(); }
+    std::size_t size() { return inner.size(); }
+    bcos::h256 finalizedTip() { return inner.finalizedTip(); }
+    void initializeFinalized(bcos::h256 const& id) { inner.initializeFinalized(id); }
+    std::optional<ViewType> viewAt(bcos::h256 const& id) { return inner.viewAt(id); }
+    ViewType finalizedView() { return inner.finalizedView(); }
+
+    void attach(bcos::h256 const& id, bcos::h256 const& parent,
+        std::vector<RealGlobalStateStorage::LayerPtr> layers,
+        std::optional<uint64_t> expectedParentGeneration = std::nullopt)
+    {
+        inner.attach(id, parent, std::move(layers), expectedParentGeneration);
+        queuedDepth.store(static_cast<int>(inner.size()));
+    }
+
+    std::vector<bcos::h256> pathTo(bcos::h256 const& target) { return inner.pathTo(target); }
+    void appendLayer(bcos::h256 const& id, RealGlobalStateStorage::LayerPtr layer)
+    {
+        inner.appendLayer(id, std::move(layer));
+    }
+
+    task::Task<RealGlobalStateStorage::FinalizationReport> finalizeUpTo(bcos::h256 const& target)
+    {
+        mergeStarted->store(true, std::memory_order_release);
+        while (!mergeGate->load(std::memory_order_acquire))
+        {
+            std::this_thread::yield();
+        }
+        if (throwOnMerge->load())
+        {
+            BOOST_THROW_EXCEPTION(std::runtime_error{"merge failed"});
+        }
+        auto report = co_await inner.finalizeUpTo(target);
+        mergeCount += static_cast<unsigned>(report.finalized.size());
+        queuedDepth.store(static_cast<int>(inner.size()));
+        co_return report;
+    }
+
+    std::vector<bcos::h256> discardLeaf(bcos::h256 const& id)
+    {
+        auto discarded = inner.discardLeaf(id);
+        queuedDepth.store(static_cast<int>(inner.size()));
+        return discarded;
+    }
+
+    std::vector<bcos::h256> discardBranch(bcos::h256 const& id)
+    {
+        auto discarded = inner.discardBranch(id);
+        queuedDepth.store(static_cast<int>(inner.size()));
+        return discarded;
+    }
+
     void pushView(ViewType view)
     {
         pushViewStarted->store(true, std::memory_order_release);
@@ -265,22 +321,37 @@ public:
 class PersistingFakeLedger : public bcos::test::FakeLedger
 {
 public:
-    using FakeLedger::FakeLedger;
+    PersistingFakeLedger(bcos::protocol::BlockFactory::Ptr blockFactory, size_t blockNumber,
+        size_t txsSize, size_t sealerSize, std::vector<bcos::bytes> sealerList = {})
+      : FakeLedger(blockFactory, blockNumber, txsSize, sealerSize, std::move(sealerList)),
+        m_blockFactory(std::move(blockFactory))
+    {}
 
+    bcos::protocol::BlockFactory::Ptr m_blockFactory;
     std::atomic<unsigned> prewriteCount{0};
 
     task::Task<std::string> prewriteBlock(bcos::storage::StorageInterface::Ptr storage,
-        bcos::protocol::ConstTransactionsPtr, bcos::protocol::Block::ConstPtr block,
+        bcos::protocol::ConstTransactionsPtr transactions, bcos::protocol::Block::ConstPtr block,
         bool writeTxsAndReceipts, std::optional<bcos::crypto::HashType> blockHashOverride,
         bool writeNonces) override
     {
         (void)writeTxsAndReceipts;
         (void)blockHashOverride;
         (void)writeNonces;
-        if (block)
+        if (block && m_blockFactory)
         {
-            // AnyBlockHeader is returned by value and cannot be null; use it directly,
-            // the way Ledger::prewriteBlock does.
+            auto const header = block->blockHeader();
+            auto rows = ledger::buildPrewriteBlockRows(block, transactions, *m_blockFactory,
+                blockHashOverride.value_or(header->hash()), writeNonces);
+            for (auto& [key, entry] : rows.rows)
+            {
+                auto const [table, rowKey] = executor_v1::StateKeyView{key}.get();
+                storage->asyncSetRow(
+                    std::string(table), std::string(rowKey), std::move(entry), [](auto&&) {});
+            }
+        }
+        else if (block)
+        {
             auto const header = block->blockHeader();
             bcos::storage::Entry hash2NumberEntry;
             hash2NumberEntry.set(std::to_string(header->number()));
@@ -706,7 +777,8 @@ BOOST_AUTO_TEST_CASE(duplicate_new_payload_does_not_drain_a_foreign_layer)
             static_cast<int>(statusM.status), static_cast<int>(PayloadValidationStatus::Valid));
         BOOST_CHECK_EQUAL(storage.queuedDepth.load(), 0);
 
-        // N: its commit fails mid-merge, leaving N's layer queued.
+        // N builds on the newly finalized M rather than reusing M's parent context.
+        forkchoice.headBlockHash = requestM.executionPayload.blockHash;
         PayloadAttributes attrsN = makeAttrs(1'700'000'001'000ULL);
         auto buildN = task::syncWait(service.updateForkchoice(forkchoice, &attrsN, 3));
         BOOST_REQUIRE(buildN.payloadId.has_value());
