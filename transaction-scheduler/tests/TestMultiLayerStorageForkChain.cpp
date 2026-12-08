@@ -17,6 +17,7 @@
  * @brief MultiLayerStorage::forkChain — explicit ancestor-chain views (unfinalized window)
  */
 
+#include "StorageTreeTestUtils.h"
 #include "TrivialCheckpointStorage.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
 #include "bcos-framework/storage2/MultiLayerStorage.h"
@@ -141,7 +142,7 @@ BOOST_FIXTURE_TEST_SUITE(TestMultiLayerStorageForkChain, ForkChainFixture)
 BOOST_AUTO_TEST_CASE(layerOrderNewestWins)
 {
     {
-        auto seed = multiLayerStorage.fork();
+        auto seed = multiLayerStorage.finalizedView();
         seed.newMutable();
         storage::Entry entry;
         entry.set(std::string("backend"));
@@ -152,7 +153,7 @@ BOOST_AUTO_TEST_CASE(layerOrderNewestWins)
         storage::Entry shadowed;
         shadowed.set(std::string("backend-x"));
         task::syncWait(storage2::writeOne(seed, StateKey{"t"sv, "x"sv}, std::move(shadowed)));
-        task::syncWait(multiLayerStorage.mergeView(std::move(seed)));
+        bcos::test::finalizeTreeLayer(multiLayerStorage, seed);
     }
     auto b1 = layerWith("k"sv, "b1"sv);
     auto b2 = layerWith("k"sv, "b2"sv);
@@ -173,22 +174,12 @@ BOOST_AUTO_TEST_CASE(layerOrderNewestWins)
 }
 
 // Two sibling chains over the same parent: each chain's view sees its own layer and the
-// shared parent, never the sibling's writes. The anonymous deque (pushView) is ignored.
-BOOST_AUTO_TEST_CASE(siblingLayerInvisibleAndDequeIgnored)
+// shared parent, never the sibling's writes.
+BOOST_AUTO_TEST_CASE(siblingLayersStayIsolated)
 {
     auto parent = layerWith("p"sv, "parent"sv);
     auto siblingA = layerWith("s"sv, "a"sv);
     auto siblingB = layerWith("s"sv, "b"sv);
-
-    // Something queued on the anonymous deque must not leak into forkChain views.
-    {
-        auto queued = multiLayerStorage.fork();
-        queued.newMutable();
-        storage::Entry entry;
-        entry.set(std::string("queued"));
-        task::syncWait(storage2::writeOne(queued, StateKey{"t"sv, "q"sv}, std::move(entry)));
-        multiLayerStorage.pushView(std::move(queued));
-    }
 
     auto viewA = multiLayerStorage.forkChain({parent, siblingA});
     auto viewB = multiLayerStorage.forkChain({parent, siblingB});
@@ -196,19 +187,11 @@ BOOST_AUTO_TEST_CASE(siblingLayerInvisibleAndDequeIgnored)
     BOOST_CHECK_EQUAL(readRow(viewB, "s"sv).value_or("<none>"), "b");
     BOOST_CHECK_EQUAL(readRow(viewA, "p"sv).value_or("<none>"), "parent");
     BOOST_CHECK_EQUAL(readRow(viewB, "p"sv).value_or("<none>"), "parent");
-    BOOST_CHECK(!readRow(viewA, "q"sv).has_value());
-    BOOST_CHECK(!readRow(viewB, "q"sv).has_value());
-    // fork() still sees the deque — forkChain is a different plane, not a replacement.
-    auto plain = multiLayerStorage.fork();
-    BOOST_CHECK_EQUAL(readRow(plain, "q"sv).value_or("<none>"), "queued");
-    multiLayerStorage.popFrontStorage();
 
-    // An empty chain is the committed plane.
     auto committed = multiLayerStorage.forkChain({});
     BOOST_CHECK(!readRow(committed, "s"sv).has_value());
     BOOST_CHECK(!readRow(committed, "p"sv).has_value());
 
-    // Writes on top of a chain view land in its own mutable, not in the chain's layers.
     auto viewC = multiLayerStorage.forkChain({parent, siblingA});
     viewC.newMutable();
     storage::Entry entry;

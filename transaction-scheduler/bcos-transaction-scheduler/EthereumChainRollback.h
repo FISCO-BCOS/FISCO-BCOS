@@ -33,7 +33,7 @@
  *    to r needs journals r+1..head, so the deepest supported target is head - reorgWindow.
  *  - Rollback: a read-only preflight (depth within the window, every journal present —
  *    refusing LOUDLY otherwise, never a partial rewind) then ONE MutableStorage batch
- *    merged straight into the backends via mergeToBackends: restore the oldest journaled
+ *    merged straight into the finalized backend via mergeFinalized: restore the oldest journaled
  *    value of every touched row (lowest block first wins), restore the counters, set
  *    current_number = r, and delete the rolled-back blocks' number-keyed ledger rows
  *    (number->hash, hash->number, header, txs metadata, nonces, withdrawals, journal).

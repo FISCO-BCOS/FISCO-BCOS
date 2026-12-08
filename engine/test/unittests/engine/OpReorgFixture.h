@@ -25,6 +25,7 @@
  */
 #pragma once
 
+#include "../../../../transaction-scheduler/tests/StorageTreeTestUtils.h"
 #include <bcos-concepts/ByteBuffer.h>
 #include <bcos-crypto/hash/Keccak256.h>
 #include <bcos-framework/dispatcher/SchedulerInterface.h>
@@ -256,7 +257,7 @@ struct ReorgFixture
 
     void seedSysTables()
     {
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         constexpr std::string_view sysTables[] = {bcos::ledger::SYS_CURRENT_STATE,
             bcos::ledger::SYS_HASH_2_TX, bcos::ledger::SYS_HASH_2_NUMBER,
@@ -270,7 +271,7 @@ struct ReorgFixture
             bcos::task::syncWait(bcos::storage2::writeOne(
                 view, StateKey{bcos::ledger::SYS_TABLES, std::string(table)}, std::move(e)));
         }
-        bcos::task::syncWait(multiLayerStorage.mergeView(std::move(view)));
+        bcos::test::finalizeTreeLayer(multiLayerStorage, view);
     }
 
     /// Genesis = block 0 with the (empty) scenario-B state trie persisted and the four ledger
@@ -279,8 +280,8 @@ struct ReorgFixture
     {
         bcos::h256 stateRoot;
         {
-            auto readView = multiLayerStorage.fork();
-            auto view = multiLayerStorage.fork();
+            auto readView = multiLayerStorage.finalizedView();
+            auto view = multiLayerStorage.finalizedView();
             view.newMutable();
             bcos::task::syncWait(copyFlatRows(readView, view));
             bcos::ledger::LedgerConfig ledgerConfig;
@@ -289,7 +290,7 @@ struct ReorgFixture
                 view, bcos::ledger::mpt::emptyRootHash(), ledgerConfig));
             bcos::ledger::mpt::ViewNodeStorage<ViewType> nodeStorage(view);
             bcos::task::syncWait(bcos::ledger::mpt::flushTrieNodes(nodeStorage, delta.newNodes));
-            bcos::task::syncWait(multiLayerStorage.mergeView(std::move(view)));
+            bcos::test::finalizeTreeLayer(multiLayerStorage, view);
             stateRoot = delta.stateRoot;
         }
         auto header = blockFactory->blockHeaderFactory()->createBlockHeader();
@@ -304,7 +305,7 @@ struct ReorgFixture
         bcos::bytes encoded;
         header->encode(encoded);
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         auto put = [&](std::string_view table, std::string key, auto value) {
             bcos::storage::Entry entry;
@@ -318,7 +319,7 @@ struct ReorgFixture
         put(bcos::ledger::SYS_NUMBER_2_HASH, "0", genesisHash.asBytes());
         put(bcos::ledger::SYS_CURRENT_STATE, std::string(bcos::ledger::SYS_KEY_CURRENT_NUMBER),
             std::string("0"));
-        bcos::task::syncWait(multiLayerStorage.mergeView(std::move(view)));
+        bcos::test::finalizeTreeLayer(multiLayerStorage, view);
     }
 
     // ---- Engine API drivers ----

@@ -118,7 +118,7 @@ BOOST_AUTO_TEST_CASE(ConstructAndSeamSurface)
     BackendMemStorage backendStorage;
     SeamCheckpointBackend checkpointBackend(backendStorage);
     SeamMLS multiLayerStorage(checkpointBackend);
-    auto view = multiLayerStorage.fork();
+    auto view = multiLayerStorage.finalizedView();
     view.newMutable();
 
     // OpEthL1BlockInfo is required (no silent default). Construction with the unset sentinel is

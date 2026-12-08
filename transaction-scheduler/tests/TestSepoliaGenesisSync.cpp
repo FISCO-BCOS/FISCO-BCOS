@@ -318,7 +318,7 @@ BOOST_FIXTURE_TEST_CASE(sepoliaBlock1PoWRewardStateRoot, ESSFixture)
         ledger::LedgerConfig ledgerConfig;
         ledgerConfig.setExecutorVersion(ledger::ETHEREUM_EXECUTOR_VERSION);
         ledgerConfig.setFeatures(features);
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         bcos::protocol::EthBlockHeaderData block1;
         block1.number = 1;

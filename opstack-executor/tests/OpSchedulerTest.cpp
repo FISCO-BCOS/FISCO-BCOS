@@ -10,6 +10,7 @@
 // 2. ConsensusRejectionClassifiedAsOpConsensusRejected: 0x03 type byte → OpConsensusRejected.
 // 3. classifyException: OpConsensusError→OpConsensusRejected / OpStorageError→OpStorageFault /
 // other→UnknownError.
+#include "../../transaction-scheduler/tests/StorageTreeTestUtils.h"
 #include <opstack-executor/OpCommon.h>          // OpConsensusError / OpStorageError
 #include <opstack-executor/OpEthBlockSteps.h>   // preBlockOpEthSteps / finalizeOpEthBlockResult
 #include <opstack-executor/OpEthCommitments.h>  // OpEthExecuteBlockResult
@@ -342,7 +343,7 @@ bcos::protocol::Transaction::Ptr buildUnsupportedTypeTx()
 /// non-zero codeHash — create() + setCode(empty); a bare setBalance would be deemed non-existent).
 void seedSender(MLS& mls, bcos::Address const& addr, bcos::crypto::Hash::Ptr const& hashImpl)
 {
-    auto view = mls.fork();
+    auto view = mls.finalizedView();
     view.newMutable();
     bcos::ledger::account::EVMAccount account(
         view, addr, bcos::ledger::account::AddressTableMode::Hex);
@@ -350,7 +351,7 @@ void seedSender(MLS& mls, bcos::Address const& addr, bcos::crypto::Hash::Ptr con
     bcos::task::syncWait(account.setCode({}, {}, hashImpl->emptyHash()));
     bcos::task::syncWait(account.setNonce("0"));
     bcos::task::syncWait(account.setBalance(bcos::u256(1) << 200));
-    bcos::task::syncWait(mls.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(mls, view);
 }
 
 /// Seed the SYS_TABLES meta-rows for the ledger SYS tables (each uses the SYS_VALUE field,
@@ -361,7 +362,7 @@ void seedSender(MLS& mls, bcos::Address const& addr, bcos::crypto::Hash::Ptr con
 /// row the open fails (Table does not exist) and the whole prewriteBlock errors out.
 void seedSysTables(auto& mls)
 {
-    auto view = mls.fork();
+    auto view = mls.finalizedView();
     view.newMutable();
     constexpr std::string_view sysTables[] = {bcos::ledger::SYS_CURRENT_STATE,
         bcos::ledger::SYS_HASH_2_TX, bcos::ledger::SYS_HASH_2_NUMBER,
@@ -375,7 +376,7 @@ void seedSysTables(auto& mls)
         bcos::task::syncWait(bcos::storage2::writeOne(
             view, StateKey{bcos::ledger::SYS_TABLES, std::string(table)}, std::move(e)));
     }
-    bcos::task::syncWait(mls.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(mls, view);
 }
 
 struct Fixture
@@ -459,7 +460,7 @@ std::shared_ptr<bcostars::protocol::BlockHeaderImpl> makeCallGenesisHeader(
 /// and the block-0 header (getBlockData(HEADER) reads SYS_NUMBER_2_BLOCK_HEADER by number).
 void seedCallGenesis(auto& mls, bcos::protocol::BlockHeader::Ptr const& genesisHeader)
 {
-    auto view = mls.fork();
+    auto view = mls.finalizedView();
     view.newMutable();
     {
         bcos::storage::Entry e;
@@ -478,7 +479,7 @@ void seedCallGenesis(auto& mls, bcos::protocol::BlockHeader::Ptr const& genesisH
                 boost::lexical_cast<std::string>(genesisHeader->number())},
             std::move(e)));
     }
-    bcos::task::syncWait(mls.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(mls, view);
 }
 
 /// EIP-1559 call fixture. Avoids compiling Web3Transaction.cpp (#5496 RLP bind is out of this
@@ -610,7 +611,7 @@ bcos::ledger::mpt::TrieBuildResult collectAccountStorageTrie(
 void fundCallAccount(MLS& mls, bcos::Address const& addr, bcos::crypto::Hash::Ptr const& hashImpl,
     bcos::u256 const& balance)
 {
-    auto view = mls.fork();
+    auto view = mls.finalizedView();
     view.newMutable();
     bcos::ledger::account::EVMAccount account(
         view, addr, bcos::ledger::account::AddressTableMode::Hex);
@@ -618,7 +619,7 @@ void fundCallAccount(MLS& mls, bcos::Address const& addr, bcos::crypto::Hash::Pt
     bcos::task::syncWait(account.setCode({}, {}, hashImpl->emptyHash()));
     bcos::task::syncWait(account.setNonce("0"));
     bcos::task::syncWait(account.setBalance(balance));
-    bcos::task::syncWait(mls.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(mls, view);
 }
 
 /// Direct execution probe (replaces the retired runOpBlockInjection, Task 5): assemble deposits +
@@ -739,8 +740,8 @@ bcos::task::Task<void> copyFlatRows(From& from, To& to)
 /// corrupt-trie fault-injection cases can withhold rows.
 bcos::ledger::mpt::MPTDeltaLayer buildGenesisTrieDelta(MLS& mls)
 {
-    auto readView = mls.fork();  // read-through to the committed backend (never merged)
-    auto view = mls.fork();
+    auto readView = mls.finalizedView();  // read-through to the committed backend (never merged)
+    auto view = mls.finalizedView();
     view.newMutable();
     bcos::task::syncWait(copyFlatRows(readView, view));
     bcos::ledger::LedgerConfig ledgerConfig;
@@ -755,11 +756,11 @@ bcos::ledger::mpt::MPTDeltaLayer buildGenesisTrieDelta(MLS& mls)
 bcos::h256 computeAndPersistGenesisTrie(MLS& mls)
 {
     auto delta = buildGenesisTrieDelta(mls);
-    auto view = mls.fork();
+    auto view = mls.finalizedView();
     view.newMutable();
     bcos::scheduler_v1::ViewNodeStorage<ViewType> nodeStorage(view);
     bcos::task::syncWait(bcos::ledger::mpt::flushTrieNodes(nodeStorage, delta.newNodes));
-    bcos::task::syncWait(mls.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(mls, view);
     return delta.stateRoot;
 }
 
@@ -774,7 +775,7 @@ bcos::h256 computeAndPersistGenesisTrie(MLS& mls)
 void seedContractWithSlot(MLS& mls, bcos::Address const& addr, bcos::h256 const& slotValue,
     bcos::crypto::Hash::Ptr const& hashImpl)
 {
-    auto view = mls.fork();
+    auto view = mls.finalizedView();
     view.newMutable();
     bcos::ledger::account::EVMAccount account(
         view, addr, bcos::ledger::account::AddressTableMode::Hex);
@@ -793,7 +794,7 @@ void seedContractWithSlot(MLS& mls, bcos::Address const& addr, bcos::h256 const&
     evmc_bytes32 value{};
     std::memcpy(value.bytes, slotValue.data(), sizeof(value.bytes));
     bcos::task::syncWait(account.setStorage(slot, value));
-    bcos::task::syncWait(mls.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(mls, view);
 }
 
 /// A deposit (0x7E — no signature needed) that CALLS the read-or-set contract with a 32-byte
@@ -874,7 +875,7 @@ void driveOpBlock(Fixture& f, std::shared_ptr<bcostars::protocol::BlockHeaderImp
     std::vector<bcos::bytes> const& rawTxBytes)
 {
     linkParent(f, *header);
-    auto viewA = f.multiLayerStorage.fork();
+    auto viewA = f.multiLayerStorage.finalizedView();
     viewA.newMutable();
     opeth::OpEthExecuteBlockResult result = runExecutionProbe(f, viewA, *header, rawTxBytes);
     BOOST_REQUIRE_EQUAL(result.receipts.size(), rawTxBytes.size());
@@ -1027,7 +1028,7 @@ BOOST_AUTO_TEST_CASE(CommitPersistsSevenLedgerTables)
     // The execution probe yields the real commitments; back-fill the announced header (so verify's
     // six-field comparison passes). Same shared path as OpScheduler::execute (preBlockOpSteps →
     // SchedulerSerialImpl → finalizeOpBlockResult), so the full executeBlock's verify passes.
-    auto viewA = f.multiLayerStorage.fork();
+    auto viewA = f.multiLayerStorage.finalizedView();
     viewA.newMutable();
     opeth::OpEthExecuteBlockResult resultA = runExecutionProbe(f, viewA, *header, rawTxBytes);
     BOOST_REQUIRE_EQUAL(resultA.receipts.size(), rawTxBytes.size());
@@ -1095,17 +1096,17 @@ BOOST_AUTO_TEST_CASE(CommitPersistsSevenLedgerTables)
     // ── 7-table persistence assertions ──
     auto const blockNumberStr = boost::lexical_cast<std::string>(header->number());
     auto& hashImpl = *f.blockFactory->cryptoSuite()->hashImpl();
-    auto view = f.multiLayerStorage.fork();
+    auto view = f.multiLayerStorage.finalizedView();
     const auto expectedBlockHash = bcos::protocol::EthBlockHeader::computeHash(*header);
 
-    auto pendingView = f.multiLayerStorage.fork();
+    auto pendingView = f.multiLayerStorage.finalizedView();
     pendingView.newMutable();
     auto const pendingNumber = header->number() + 1;
     bcos::task::syncWait(bcos::storage2::writeOne(pendingView,
         StateKey{bcos::ledger::SYS_CURRENT_STATE, bcos::ledger::SYS_KEY_CURRENT_NUMBER},
         bcos::storage::Entry{std::to_string(pendingNumber)}));
-    f.multiLayerStorage.pushView(std::move(pendingView));
-    auto uncommitted = f.multiLayerStorage.fork();
+    auto const pendingId = bcos::test::attachTreeLayer(f.multiLayerStorage, pendingView);
+    auto uncommitted = f.multiLayerStorage.viewAt(pendingId).value();
     BOOST_REQUIRE_EQUAL(bcos::task::syncWait(bcos::ledger::getCurrentBlockNumber(
                             uncommitted, bcos::ledger::fromStorage)),
         pendingNumber);
@@ -1473,6 +1474,7 @@ BOOST_AUTO_TEST_CASE(FinalizeMultiBlockPrunesPerBlockAndNotifiesUnlocked)
 
     seedSysTables(multiLayerStorage);
     seedCallGenesis(multiLayerStorage, makeCallGenesisHeader(bcos::ledger::mpt::emptyRootHash()));
+    multiLayerStorage.mergeCalls = 0;
 
     auto runBlock = [&](bcos::protocol::BlockHeader::Ptr header,
                         std::vector<bcos::bytes> const& envelopes,
@@ -1724,7 +1726,7 @@ BOOST_AUTO_TEST_CASE(GetCodeBinaryMode)
     const bcos::Address contract{"0x30000000000000000000000000000000000000aa"};
     const bcos::bytes code{0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3};
     {
-        auto view = f.multiLayerStorage.fork();
+        auto view = f.multiLayerStorage.finalizedView();
         view.newMutable();
         bcos::ledger::account::EVMAccount account(
             view, contract, bcos::ledger::account::AddressTableMode::Binary);
@@ -1732,7 +1734,7 @@ BOOST_AUTO_TEST_CASE(GetCodeBinaryMode)
         bcos::task::syncWait(account.setCode(code, {}, f.hashImpl->hash(code)));
         bcos::task::syncWait(account.setNonce("0"));
         bcos::task::syncWait(account.setBalance(bcos::u256(0)));
-        bcos::task::syncWait(f.multiLayerStorage.mergeView(std::move(view)));
+        bcos::test::finalizeTreeLayer(f.multiLayerStorage, view);
     }
 
     bool called = false;
@@ -2114,7 +2116,7 @@ BOOST_AUTO_TEST_CASE(StorageReadFaultRejectsBlockAsStorageFault)
     // OpStorageError (same ladder SenderAccountFaultRejectsAsStorageFaultNotConsensus exercises
     // through the NONCE row).
     {
-        auto view = f.multiLayerStorage.fork();
+        auto view = f.multiLayerStorage.finalizedView();
         view.newMutable();
         bcos::storage::Entry e;
         e.set(std::string("abcd"));
@@ -2122,7 +2124,7 @@ BOOST_AUTO_TEST_CASE(StorageReadFaultRejectsBlockAsStorageFault)
             StateKey{bcos::ledger::account::ethLaneAccountTableName(kSender),
                 std::string(bcos::ledger::ACCOUNT_TABLE_FIELDS::BALANCE)},
             std::move(e)));
-        bcos::task::syncWait(f.multiLayerStorage.mergeView(std::move(view)));
+        bcos::test::finalizeTreeLayer(f.multiLayerStorage, view);
     }
 
     // The minimal OP block from CommitPersistsSevenLedgerTables: L1 attributes deposit + one
@@ -2176,7 +2178,7 @@ BOOST_AUTO_TEST_CASE(SenderAccountFaultRejectsAsStorageFaultNotConsensus)
     // funds" (OpConsensusError). Before the fix, execute()'s catch(OpConsensusError) rethrew
     // without consulting the slot, so the EL would classify the fault as a consensus rejection.
     {
-        auto view = f.multiLayerStorage.fork();
+        auto view = f.multiLayerStorage.finalizedView();
         view.newMutable();
         bcos::storage::Entry e;
         e.set(std::string("abcd"));
@@ -2184,7 +2186,7 @@ BOOST_AUTO_TEST_CASE(SenderAccountFaultRejectsAsStorageFaultNotConsensus)
             StateKey{bcos::ledger::account::ethLaneAccountTableName(kSender),
                 std::string(bcos::ledger::ACCOUNT_TABLE_FIELDS::NONCE)},
             std::move(e)));
-        bcos::task::syncWait(f.multiLayerStorage.mergeView(std::move(view)));
+        bcos::test::finalizeTreeLayer(f.multiLayerStorage, view);
     }
 
     // Minimal OP block: L1 attributes deposit + one eip1559 transfer whose sender is kSender
@@ -2403,7 +2405,7 @@ bcos::protocol::BlockHeader::Ptr commitL1BlockSlotsAsHead(
     bcos::Address l1Block;
     std::memcpy(l1Block.data(), opeth::OP_L1_BLOCK.bytes, sizeof(opeth::OP_L1_BLOCK.bytes));
     {
-        auto view = f.multiLayerStorage.fork();
+        auto view = f.multiLayerStorage.finalizedView();
         view.newMutable();
         bcos::ledger::account::EVMAccount account(view, bcos::ledger::account::FromTableName{},
             bcos::ledger::account::ethLaneAccountTableName(l1Block));
@@ -2421,7 +2423,7 @@ bcos::protocol::BlockHeader::Ptr commitL1BlockSlotsAsHead(
             key.bytes[31] = slot;
             bcos::task::syncWait(account.setStorage(key, word));
         }
-        bcos::task::syncWait(f.multiLayerStorage.mergeView(std::move(view)));
+        bcos::test::finalizeTreeLayer(f.multiLayerStorage, view);
     }
     auto header = makeCallGenesisHeader(computeAndPersistGenesisTrie(f.multiLayerStorage));
     header->setNumber(number);
@@ -2538,7 +2540,7 @@ BOOST_AUTO_TEST_CASE(PendingStorageAtBinaryModeReadsThePendingLayer)
     // The fixture seeds kSender under the Hex naming; this node is binary, so seed it again
     // under the binary naming the executor reads (existence + funds for the eip1559 sender).
     {
-        auto view = f.multiLayerStorage.fork();
+        auto view = f.multiLayerStorage.finalizedView();
         view.newMutable();
         bcos::ledger::account::EVMAccount account(
             view, kSender, bcos::ledger::account::AddressTableMode::Binary);
@@ -2546,7 +2548,7 @@ BOOST_AUTO_TEST_CASE(PendingStorageAtBinaryModeReadsThePendingLayer)
         bcos::task::syncWait(account.setCode({}, {}, f.hashImpl->emptyHash()));
         bcos::task::syncWait(account.setNonce("0"));
         bcos::task::syncWait(account.setBalance(bcos::u256(1) << 200));
-        bcos::task::syncWait(f.multiLayerStorage.mergeView(std::move(view)));
+        bcos::test::finalizeTreeLayer(f.multiLayerStorage, view);
     }
     auto const genesisRoot = computeAndPersistGenesisTrie(f.multiLayerStorage);
     seedCallGenesis(f.multiLayerStorage, makeCallGenesisHeader(genesisRoot));
@@ -2606,12 +2608,12 @@ BOOST_AUTO_TEST_CASE(ExecuteBlockUnmovedByDeprecatedRawAddressFlag)
     auto const genesisRoot = computeAndPersistGenesisTrie(f.multiLayerStorage);
     seedCallGenesis(f.multiLayerStorage, makeCallGenesisHeader(genesisRoot));
     {
-        auto view = f.multiLayerStorage.fork();
+        auto view = f.multiLayerStorage.finalizedView();
         view.newMutable();
         bcos::ledger::Features features;
         features.set(bcos::ledger::Features::Flag::feature_raw_address);
         bcos::task::syncWait(bcos::ledger::writeToStorage(features, view, 1));
-        bcos::task::syncWait(f.multiLayerStorage.mergeView(std::move(view)));
+        bcos::test::finalizeTreeLayer(f.multiLayerStorage, view);
     }
 
     auto depTx = makeDeposit();
@@ -2703,11 +2705,11 @@ BOOST_AUTO_TEST_CASE(CallAtBlockInnerNodeMissingIsStorageFault)
         auto const it = delta.newNodes.find(genesisRoot);
         BOOST_REQUIRE(it != delta.newNodes.end());
         std::vector<std::pair<bcos::h256, bcos::bytes>> rootOnly{{it->first, it->second}};
-        auto view = f.multiLayerStorage.fork();
+        auto view = f.multiLayerStorage.finalizedView();
         view.newMutable();
         bcos::scheduler_v1::ViewNodeStorage<ViewType> nodeStorage(view);
         bcos::task::syncWait(bcos::ledger::mpt::flushTrieNodes(nodeStorage, rootOnly));
-        bcos::task::syncWait(f.multiLayerStorage.mergeView(std::move(view)));
+        bcos::test::finalizeTreeLayer(f.multiLayerStorage, view);
     }
     seedCallGenesis(f.multiLayerStorage, makeCallGenesisHeader(genesisRoot));
 
@@ -2755,11 +2757,11 @@ BOOST_AUTO_TEST_CASE(CallAtBlockExecutionStageNodeMissingIsStorageFault)
         contractStorage.emplace(evmc::bytes32{}, slotValue);
         auto const withheld = collectAccountStorageTrie(contractStorage).root;
         BOOST_REQUIRE_EQUAL(delta.newNodes.erase(withheld), 1);
-        auto view = f.multiLayerStorage.fork();
+        auto view = f.multiLayerStorage.finalizedView();
         view.newMutable();
         bcos::scheduler_v1::ViewNodeStorage<ViewType> nodeStorage(view);
         bcos::task::syncWait(bcos::ledger::mpt::flushTrieNodes(nodeStorage, delta.newNodes));
-        bcos::task::syncWait(f.multiLayerStorage.mergeView(std::move(view)));
+        bcos::test::finalizeTreeLayer(f.multiLayerStorage, view);
     }
     seedCallGenesis(f.multiLayerStorage, makeCallGenesisHeader(genesisRoot));
 
@@ -2792,13 +2794,13 @@ BOOST_AUTO_TEST_CASE(CallAtBlockCorruptTrieNodeIsStorageFault)
     // Overwrite the root node row with bytes that are not a valid MPT node RLP (0xde claims a
     // 30-byte (0x1e) list payload that is not there).
     {
-        auto view = f.multiLayerStorage.fork();
+        auto view = f.multiLayerStorage.finalizedView();
         view.newMutable();
         bcos::storage::Entry e;
         e.set(bcos::bytes{0xde, 0xad, 0xbe, 0xef});
         bcos::task::syncWait(bcos::storage2::writeOne(
             view, bcos::storage2::mptNodeStateKey(genesisRoot), std::move(e)));
-        bcos::task::syncWait(f.multiLayerStorage.mergeView(std::move(view)));
+        bcos::test::finalizeTreeLayer(f.multiLayerStorage, view);
     }
     seedCallGenesis(f.multiLayerStorage, makeCallGenesisHeader(genesisRoot));
 
@@ -2835,13 +2837,13 @@ BOOST_AUTO_TEST_CASE(CallLatestStorageReadFaultFailsLoudly)
     // shape as CallAtBlockCorruptTrieNodeIsStorageFault): the row EXISTS, so the M5 existence
     // probe passes and the decode fault surfaces on the first trie walk.
     {
-        auto view = f.multiLayerStorage.fork();
+        auto view = f.multiLayerStorage.finalizedView();
         view.newMutable();
         bcos::storage::Entry e;
         e.set(bcos::bytes{0xde, 0xad, 0xbe, 0xef});
         bcos::task::syncWait(bcos::storage2::writeOne(
             view, bcos::storage2::mptNodeStateKey(genesisRoot), std::move(e)));
-        bcos::task::syncWait(f.multiLayerStorage.mergeView(std::move(view)));
+        bcos::test::finalizeTreeLayer(f.multiLayerStorage, view);
     }
     seedCallGenesis(f.multiLayerStorage, makeCallGenesisHeader(genesisRoot));
 
@@ -3003,7 +3005,7 @@ BOOST_AUTO_TEST_CASE(ExecuteFailsLoudlyWhenParentTrieNodesMissing)
     // reads), but the canonical executeBlock must die at
     // ⑤ — buildAndCollect finds no persisted nodes under block 1's root.
     auto header = makeHeaderAt(2, bcos::u256(2'000'000'000));
-    auto view = f.multiLayerStorage.fork();
+    auto view = f.multiLayerStorage.finalizedView();
     view.newMutable();
     auto const result = runExecutionProbe(f, view, *header, {depEnv}, /*incrementalRoot=*/false);
     BOOST_REQUIRE_EQUAL(result.receipts.size(), 1);
@@ -3047,7 +3049,7 @@ BOOST_AUTO_TEST_CASE(finalizeOpBlockResultNormalizesReceiptIndices)
     //   PUSH1 0 (memStart) PUSH1 0 (memSize) PUSH1 0 (topic) LOG1 STOP
     const bcos::Address kLogContract{"0x3000000000000000000000000000000000000001"};
     {
-        auto view = f.multiLayerStorage.fork();
+        auto view = f.multiLayerStorage.finalizedView();
         view.newMutable();
         bcos::ledger::account::EVMAccount account(
             view, kLogContract, bcos::ledger::account::AddressTableMode::Hex);
@@ -3056,7 +3058,7 @@ BOOST_AUTO_TEST_CASE(finalizeOpBlockResultNormalizesReceiptIndices)
         bcos::task::syncWait(account.setCode(code, {}, f.hashImpl->hash(code)));
         bcos::task::syncWait(account.setNonce("0"));
         bcos::task::syncWait(account.setBalance(bcos::u256(0)));
-        bcos::task::syncWait(f.multiLayerStorage.mergeView(std::move(view)));
+        bcos::test::finalizeTreeLayer(f.multiLayerStorage, view);
     }
 
     auto makeLogDeposit = [&](evmc::bytes32 source) {
@@ -3076,7 +3078,7 @@ BOOST_AUTO_TEST_CASE(finalizeOpBlockResultNormalizesReceiptIndices)
         makeLogDeposit(0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2_bytes32);
 
     auto header = makeHeaderAt(1, bcos::u256(1'000'000'000));
-    auto view = f.multiLayerStorage.fork();
+    auto view = f.multiLayerStorage.finalizedView();
     view.newMutable();
     // Receipts-only case: the genesis header above carries the zero root and no trie nodes —
     // the incremental parent-root build would not resolve, and the root value is unused here.
@@ -3171,7 +3173,7 @@ BOOST_AUTO_TEST_CASE(IncrementalMPTRootMatchesFullRebuild)
         // Probe view: top mutable layer == exactly this block's delta, reads resolve to the
         // committed parent — the two buildAndCollect preconditions (MPTBuilder.h:380-395).
         // Discarded after the check; the chain itself advances through driveOpBlock below.
-        auto view = f.multiLayerStorage.fork();
+        auto view = f.multiLayerStorage.finalizedView();
         view.newMutable();
         auto const result = runExecutionProbe(f, view, *header, rawTxBytes);
         auto const probeRoot = result.stateRoot;
@@ -3455,7 +3457,7 @@ std::pair<bcos::protocol::BlockHeader::Ptr, bcos::h256> probeAdoptCommit(Fixture
 /// After adopt+commit, the block's root trie node must be in committed storage.
 void requireCommittedRootNodeRow(Fixture& f, bcos::h256 const& stateRoot, int number)
 {
-    auto view = f.multiLayerStorage.fork();
+    auto view = f.multiLayerStorage.finalizedView();
     auto nodeRow = bcos::task::syncWait(
         bcos::storage2::readOne(view, bcos::storage2::mptNodeStateKey(stateRoot)));
     BOOST_REQUIRE_MESSAGE(nodeRow.has_value(),
@@ -3677,7 +3679,7 @@ BOOST_AUTO_TEST_CASE(CommitAfterResetReportsOpPendingDroppedNotUnknownError)
     bcos::bytes depEnv = opeth::encodeOpEthDepositEnvelope(depTx);
     auto header = makeHeader();
 
-    auto viewA = f.multiLayerStorage.fork();
+    auto viewA = f.multiLayerStorage.finalizedView();
     viewA.newMutable();
     opeth::OpEthExecuteBlockResult resultA = runExecutionProbe(f, viewA, *header, {depEnv});
     BOOST_REQUIRE_EQUAL(resultA.receipts.size(), 1U);
@@ -3872,19 +3874,19 @@ BOOST_AUTO_TEST_CASE(WindowHardeningStopStageCapBatchNotifyAndBounds)
         // Seed only block 0's header (not SYS_KEY_CURRENT_NUMBER) so executeOpBlock can read its
         // parent header while m_finalizedNumber stays -1 until commitBlock hydrates it.
         {
-            auto view = fStale.multiLayerStorage.fork();
+            auto view = fStale.multiLayerStorage.finalizedView();
             view.newMutable();
             bcos::bytes encoded;
             makeCallGenesisHeader(staleGenesisRoot)->encode(encoded);
             bcos::task::syncWait(bcos::storage2::writeOne(view,
                 StateKey{bcos::ledger::SYS_NUMBER_2_BLOCK_HEADER, "0"},
                 bcos::storage::Entry{std::move(encoded)}));
-            bcos::task::syncWait(fStale.multiLayerStorage.mergeView(std::move(view)));
+            bcos::test::finalizeTreeLayer(fStale.multiLayerStorage, view);
         }
         auto b1 = executeOpBlock(fStale, makeHeader(), {deposit}, true);
         BOOST_REQUIRE(b1.err == nullptr);
         // Advance persisted tip to 1 before commitBlock hydrates m_finalizedNumber (still -1).
-        auto view = fStale.multiLayerStorage.fork();
+        auto view = fStale.multiLayerStorage.finalizedView();
         view.newMutable();
         bcos::storage::Entry tipEntry;
         tipEntry.set(std::string("1"));
@@ -3892,7 +3894,7 @@ BOOST_AUTO_TEST_CASE(WindowHardeningStopStageCapBatchNotifyAndBounds)
             StateKey{
                 bcos::ledger::SYS_CURRENT_STATE, std::string(bcos::ledger::SYS_KEY_CURRENT_NUMBER)},
             std::move(tipEntry)));
-        bcos::task::syncWait(fStale.multiLayerStorage.mergeView(std::move(view)));
+        bcos::task::syncWait(fStale.multiLayerStorage.mergeFinalized(*view.m_mutableStorage));
 
         bcos::Error::Ptr firstErr;
         fStale.scheduler->commitBlock(

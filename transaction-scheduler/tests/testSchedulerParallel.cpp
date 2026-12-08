@@ -1,3 +1,4 @@
+#include "StorageTreeTestUtils.h"
 #include "TrivialCheckpointStorage.h"
 #include "bcos-framework/ledger/LedgerConfig.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
@@ -88,7 +89,7 @@ BOOST_AUTO_TEST_CASE(simple)
             }) |
             std::ranges::to<std::vector<std::unique_ptr<bcostars::protocol::TransactionImpl>>>();
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         ledger::LedgerConfig ledgerConfig;
         auto receipts = co_await scheduler.executeBlock(view, executor, blockHeader,
@@ -173,10 +174,10 @@ BOOST_AUTO_TEST_CASE(conflict)
         auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testParallelGC");
         SchedulerParallelImpl<MutableStorage> scheduler(ioServicePool);
 
-        auto view1 = multiLayerStorage.fork();
+        auto view1 = multiLayerStorage.finalizedView();
         view1.newMutable();
         auto& front = mutableStorage(view1);
-        multiLayerStorage.pushView(std::move(view1));
+        auto const initialNodeId = bcos::test::attachTreeLayer(multiLayerStorage, view1);
 
         constexpr static int INITIAL_VALUE = 100000;
         for (auto i : std::ranges::views::iota(0LU, MOCK_USER_COUNT))
@@ -202,13 +203,13 @@ BOOST_AUTO_TEST_CASE(conflict)
 
         auto transactionRefs =
             transactions | std::ranges::views::transform([](auto& ptr) -> auto& { return *ptr; });
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.viewAt(initialNodeId).value();
         view.newMutable();
         ledger::LedgerConfig ledgerConfig;
         auto receipts = co_await scheduler.executeBlock(
             view, executor, blockHeader, transactionRefs, ledgerConfig);
         auto& front2 = mutableStorage(view);
-        multiLayerStorage.pushView(std::move(view));
+        bcos::test::attachTreeLayer(multiLayerStorage, view, {}, initialNodeId);
 
         for (auto i : std::ranges::views::iota(0LU, MOCK_USER_COUNT))
         {

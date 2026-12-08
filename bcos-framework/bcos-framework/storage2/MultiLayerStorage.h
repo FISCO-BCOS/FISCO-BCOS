@@ -20,12 +20,9 @@
 #pragma once
 #include "CheckpointStorage.h"
 #include "Storage.h"
-#include "bcos-task/TBBWait.h"
 #include "bcos-task/Trait.h"
 #include "bcos-utilities/Exceptions.h"
-#include "bcos-utilities/ITTAPI.h"
 #include "bcos-utilities/Overloaded.h"
-#include <oneapi/tbb/parallel_invoke.h>
 #include <boost/throw_exception.hpp>
 #include <algorithm>
 #include <concepts>
@@ -49,7 +46,6 @@ DERIVE_BCOS_EXCEPTION(DuplicateMutableStorageError);
 DERIVE_BCOS_EXCEPTION(DuplicateMutableViewError);
 DERIVE_BCOS_EXCEPTION(NonExistsKeyIteratorError);
 DERIVE_BCOS_EXCEPTION(NotExistsMutableStorageError);
-DERIVE_BCOS_EXCEPTION(NotExistsImmutableStorageError);
 DERIVE_BCOS_EXCEPTION(UnexceptNotExistsValue);
 DERIVE_BCOS_EXCEPTION(UnknownStorageNodeError);
 DERIVE_BCOS_EXCEPTION(StorageNodeConflictError);
@@ -597,8 +593,6 @@ private:
     std::mutex m_treeMutex;
 
 public:
-    std::deque<std::shared_ptr<MutableStorageType>> m_storages;
-    std::mutex m_listMutex;
     std::mutex m_mergeMutex;
 
     std::reference_wrapper<std::remove_reference_t<BackendStorage>> m_backendStorage;
@@ -1046,31 +1040,10 @@ private:
     }
 
 public:
-    // Compatibility for existing tests and benchmarks. Production block commits use the
-    // versioned tree above instead of this anonymous FIFO queue.
-    ViewType fork()
-    {
-        std::unique_lock lock(m_listMutex);
-        if constexpr (withCacheStorage)
-        {
-            ViewType view(&m_latestBackend, m_cacheStorage);
-            view.m_immutableStorages = m_storages;
-            return view;
-        }
-        else
-        {
-            ViewType view(&m_latestBackend);
-            view.m_immutableStorages = m_storages;
-            return view;
-        }
-    }
-
     /// A fresh COMMITTED view (cache -> committed backend, NO in-flight pending layers).
-    /// Unlike fork(), the uncommitted layers of in-flight blocks stay invisible — the
-    /// "latest = last committed block" plane Ethereum state-read semantics require.
+    /// The tree's mutable nodes stay invisible, matching the finalized read plane.
     ViewType forkCommitted()
     {
-        std::unique_lock lock(m_listMutex);
         if constexpr (withCacheStorage)
         {
             return ViewType(&m_latestBackend, m_cacheStorage);
@@ -1101,12 +1074,12 @@ public:
         return withLayers(forkCommittedSnapshot(pinned), std::move(layers));
     }
 
-    /// A view over the committed backend (and cache) plus an EXPLICIT ordered layer list,
-    /// ignoring the anonymous m_storages deque. @p layers is oldest first: layers.front()
-    /// sits directly on the backend, layers.back() is the newest and is read first. Null
-    /// entries are skipped. This is the read/execute view of one chain inside an unfinalized
-    /// block tree (OpScheduler's window, D1 §8.3): sibling branches keep their own layers and
-    /// are invisible to each other because only the requested ancestor chain is stacked.
+    /// A view over the committed backend (and cache) plus an EXPLICIT ordered layer list.
+    /// @p layers is oldest first: layers.front() sits directly on the backend, layers.back()
+    /// is the newest and is read first. Null entries are skipped. This is the read/execute
+    /// view of one chain inside an unfinalized block tree: sibling branches keep their own
+    /// layers and are invisible to each other because only the requested ancestor chain is
+    /// stacked.
     ViewType forkChain(std::vector<std::shared_ptr<MutableStorageType>> layers)
     {
         return withLayers(forkCommitted(), std::move(layers));
@@ -1127,112 +1100,6 @@ private:
     }
 
 public:
-    void pushView(ViewType view)
-    {
-        if (!view.m_mutableStorage)
-        {
-            return;
-        }
-        std::unique_lock lock(m_listMutex);
-        m_storages.push_front(std::move(view.m_mutableStorage));
-    }
-
-    /// mergeView = pushView + mergeBackStorage combined: push first, then merge the oldest layer
-    /// (m_storages.back(), FIFO). If mergeBackStorage throws, the pushed layer stays queued for
-    /// retry (degraded semantics, exception propagation decided by caller). No-op on empty mutable.
-    ///
-    /// ⚠️ WARNING — FIFO merge target, NOT the pushed layer:
-    /// The push adds the view to the FRONT of the deque, but mergeBackStorage merges the BACK
-    /// (oldest pending). So the layer just pushed is NOT the one that gets merged this call —
-    /// it will be merged by a FUTURE mergeView/mergeBackStorage call when it becomes the oldest.
-    /// If the deque already has N pending layers, this call merges the Nth-oldest, not the (N+1)th
-    /// just pushed. Callers that need the pushed layer's writes to reach the backend immediately
-    /// must drain the deque first (call mergeBackStorage in a loop until empty).
-    ///
-    /// Caveats:
-    /// 1. NOT atomic: pushView and mergeBackStorage are independent critical sections.
-    /// 2. Empty-mutable no-op: a view with no writes does NOT advance the merge pipeline.
-    task::Task<void> mergeView(ViewType view)
-    {
-        if (!view.m_mutableStorage)
-            co_return;
-        pushView(std::move(view));
-        co_await mergeBackStorage();
-    }
-
-    void popFrontStorage()
-    {
-        std::unique_lock lock(m_listMutex);
-        if (!m_storages.empty())
-        {
-            m_storages.pop_front();
-        }
-    }
-
-private:
-    /// Shared merge body of mergeBackStorage / mergeToBackends — the only difference
-    /// between the two is whether a queued layer participates in the merge.
-    /// Private on purpose: every other public mutator on this class
-    /// self-locks; this body performs an unlocked storage2::merge into the backends,
-    /// so exposing it would let a caller race mergeBackStorage on m_latestBackend.
-    /// mergeBackStorage/mergeToBackends hold m_mergeMutex around the call.
-    task::Task<void> mergeIntoBackends(auto&... storages)
-    {
-        if constexpr (withCacheStorage)
-        {
-            tbb::parallel_invoke(
-                [&]() {
-                    ittapi::Report report(ittapi::ITT_DOMAINS::instance().STORAGE2,
-                        ittapi::ITT_DOMAINS::instance().MERGE_BACKEND);
-                    task::tbb::syncWait(storage2::merge(m_latestBackend, storages...));
-                },
-                [&]() {
-                    ittapi::Report report(ittapi::ITT_DOMAINS::instance().STORAGE2,
-                        ittapi::ITT_DOMAINS::instance().MERGE_CACHE);
-                    task::tbb::syncWait(storage2::merge(m_cacheStorage.get(), storages...));
-                });
-        }
-        else
-        {
-            ittapi::Report report(ittapi::ITT_DOMAINS::instance().STORAGE2,
-                ittapi::ITT_DOMAINS::instance().MERGE_BACKEND);
-            co_await storage2::merge(m_latestBackend, storages...);
-        }
-        co_return;
-    }
-
-public:
-    task::Task<std::shared_ptr<MutableStorage>> mergeBackStorage(auto&... extraStorages)
-    {
-        std::unique_lock mergeLock(m_mergeMutex);
-        std::unique_lock listLock(m_listMutex);
-        if (m_storages.empty())
-        {
-            BOOST_THROW_EXCEPTION(NotExistsImmutableStorageError{});
-        }
-        auto backStoragePtr = m_storages.back();
-        auto& backStorage = *backStoragePtr;
-        listLock.unlock();
-
-        co_await mergeIntoBackends(backStorage, extraStorages...);
-
-        listLock.lock();
-        m_storages.pop_back();
-
-        co_return backStoragePtr;
-    }
-
-    /// Merge the given storages into the latest backend (and the cache storage when
-    /// enabled) WITHOUT taking a queued layer — mergeBackStorage's counterpart for a
-    /// committer whose queued layer was already drained by someone else (mergeBackStorage
-    /// throws NotExistsImmutableStorageError on an empty deque; this helper never touches
-    /// the deque).
-    task::Task<void> mergeToBackends(auto&... fromStorage)
-    {
-        std::unique_lock mergeLock(m_mergeMutex);
-        co_await mergeIntoBackends(fromStorage...);
-    }
-
     /// Publish the durable block before touching the cache. If cache refresh fails, drop it
     /// so future non-snapshot reads fall through to disk.
     task::Task<void> mergeFinalized(auto&... fromStorage)
@@ -1255,9 +1122,9 @@ public:
     /// Cache-layer read (nullopt when this composition has no cache layer — a caller
     /// cannot distinguish that from "key absent"; the intended consumer, the engine's
     /// canonicalize undo journal, is a follow-up (OpScheduler.h marks it so) and will
-    /// pair this with writeCacheLayer: mergeToBackends merges into backend AND cache,
+    /// pair this with writeCacheLayer: mergeFinalized merges into backend AND cache,
     /// so a failed batch must restore BOTH or the cache keeps half-applied canonical
-    /// state that fork()/forkCommitted() read first).
+    /// state that forkCommitted()/finalizedView() read first).
     task::Task<std::optional<Value>> readCacheLayer(Key key)
     {
         if constexpr (withCacheStorage)

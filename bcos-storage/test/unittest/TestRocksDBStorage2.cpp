@@ -239,7 +239,7 @@ BOOST_AUTO_TEST_CASE(merge)
 }
 
 // merge() folds its sources into ONE WriteBatch in ARGUMENT ORDER, so when two sources carry
-// the same key the LAST one wins on disk. MultiLayerStorage::mergeBackStorage leans on exactly
+// the same key the LAST one wins on disk. MultiLayerStorage::mergeFinalized leans on exactly
 // this: it passes the committing block's own layer first and commit's prewrite storage second,
 // so a row both of them hold — SYS_NUMBER_2_BLOCK_HEADER, written unsigned at execute time and
 // signed at commit time — persists in the prewrite (signed) version. The MultiLayerStorage-level

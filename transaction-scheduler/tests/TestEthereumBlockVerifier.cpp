@@ -622,7 +622,7 @@ BOOST_FIXTURE_TEST_CASE(verifyAndCommitValidExternalBlock, EEBVFixture)
         prodHeader.setGasLimit(u256(kGasLimit));
         prodHeader.calculateHash(*cryptoSuite->hashImpl());
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         std::vector<protocol::Transaction::Ptr> txs{tx};
         auto receipts = co_await scheduler.executeBlock(
@@ -868,7 +868,7 @@ BOOST_FIXTURE_TEST_CASE(powBlockRewardFollowsTheEra, EEBVFixture)
         header.number = 1;
         header.difficulty = 1;
         std::copy(std::begin(coinbase.bytes), std::end(coinbase.bytes), header.coinbase.begin());
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         co_await scheduler_v1::accumulatePoWBlockRewards(
             view, header, std::vector<bcos::bytes>{}, config, EVMC_FRONTIER);
@@ -889,7 +889,7 @@ BOOST_FIXTURE_TEST_CASE(mptStateRootKeepsEmptyAccountOnlyBeforeSpuriousDragon, E
             // The builder reads the block's delta layer, so the touch is written into each
             // build's own view: the rows EthereumState::applyToStorage writes for a
             // pre-Spurious-Dragon touch of a fresh address.
-            auto view = multiLayerStorage.fork();
+            auto view = multiLayerStorage.finalizedView();
             view.newMutable();
             using namespace bcos::ledger::account;
             EVMAccount<decltype(view)> acc(view, touched, AddressTableMode::Hex);
@@ -953,7 +953,7 @@ BOOST_FIXTURE_TEST_CASE(verifyRejectsTamperedTxsRoot, EEBVFixture)
         prodHeader.setGasLimit(u256(kGasLimit));
         prodHeader.calculateHash(*cryptoSuite->hashImpl());
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         std::vector<protocol::Transaction::Ptr> txs{tx};
         auto receipts = co_await scheduler.executeBlock(
@@ -1084,7 +1084,7 @@ BOOST_FIXTURE_TEST_CASE(verifyRejectsStaleOrGapBlock, EEBVFixture)
         prodHeader.setGasLimit(u256(kGasLimit));
         prodHeader.calculateHash(*cryptoSuite->hashImpl());
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         std::vector<protocol::Transaction::Ptr> txs{tx};
         auto receipts = co_await scheduler.executeBlock(
@@ -1202,7 +1202,7 @@ BOOST_FIXTURE_TEST_CASE(verifyRejectsStaleOrGapBlock, EEBVFixture)
         // Read the head through a freshly forked view (the tag-based
         // ledger::getCurrentBlockNumber overload takes a view, not the
         // MultiLayerStorage itself — same idiom as BaselineScheduler).
-        auto headView = multiLayerStorage.fork();
+        auto headView = multiLayerStorage.finalizedView();
         auto head = co_await ledger::getCurrentBlockNumber(headView, ledger::fromStorage);
         BOOST_CHECK_EQUAL(head, 1);
         auto recipientBalance =
@@ -1371,7 +1371,7 @@ BOOST_FIXTURE_TEST_CASE(cancunBeaconRootsSystemCallVerifies, EEBVFixture)
         prodHeader.setGasLimit(u256(kGasLimit));
         prodHeader.calculateHash(*cryptoSuite->hashImpl());
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         std::vector<protocol::Transaction::Ptr> txs{tx};
         auto receipts = co_await scheduler.executeBlock(
@@ -1511,7 +1511,7 @@ BOOST_FIXTURE_TEST_CASE(cancunBeaconRootsMissingCodeSkipsSilently, EEBVFixture)
         prodHeader.setGasLimit(u256(kGasLimit));
         prodHeader.calculateHash(*cryptoSuite->hashImpl());
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         std::vector<protocol::Transaction::Ptr> txs{tx};
         auto receipts = co_await scheduler.executeBlock(
@@ -1718,7 +1718,7 @@ BOOST_FIXTURE_TEST_CASE(pragueSystemCallsVerify, EEBVFixture)
         prodHeader.setGasLimit(u256(kGasLimit));
         prodHeader.calculateHash(*cryptoSuite->hashImpl());
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         std::vector<protocol::Transaction::Ptr> txs{tx};
         auto receipts = co_await scheduler.executeBlock(
@@ -1790,7 +1790,7 @@ BOOST_FIXTURE_TEST_CASE(pragueSystemCallsVerify, EEBVFixture)
         // verifyAndCommit: probe the block-end path directly on a throwaway fork (the
         // requests depend only on the seeded queue state, untouched by the transfer tx),
         // then pin the header's requestsHash to the assembled value so the block verifies.
-        auto probeView = multiLayerStorage.fork();
+        auto probeView = multiLayerStorage.finalizedView();
         probeView.newMutable();
         evmc::VM vm{evmc_create_evmone()};
         auto blockEnd = co_await applyBlockEndSystemCalls(probeView, vm, ethHeader, EVMC_PRAGUE);

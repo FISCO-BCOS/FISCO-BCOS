@@ -340,6 +340,8 @@ task::Task<void> RBDriveChain(RBFixture& fixture, SchedulerSerialImpl& scheduler
 
     RBCheckpointBackend prodCheckpoint{fixture.backendStorage};
     RBMultiLayerStorage prodStorage{prodCheckpoint};
+    prodStorage.initializeFinalized(chain.genesisHash);
+    auto prodParent = chain.genesisHash;
 
     auto prevEthHeader = chain.genesisHeader;
     for (protocol::BlockNumber number = 1; number <= count; ++number)
@@ -368,7 +370,7 @@ task::Task<void> RBDriveChain(RBFixture& fixture, SchedulerSerialImpl& scheduler
         prodHeader.setGasLimit(u256(kGasLimit));
         prodHeader.calculateHash(*fixture.cryptoSuite->hashImpl());
 
-        auto view = prodStorage.fork();
+        auto view = prodStorage.viewAt(prodParent).value();
         view.newMutable();
         std::vector<protocol::Transaction::Ptr> txs{tx};
         auto receipts = co_await scheduler.executeBlock(
@@ -379,7 +381,6 @@ task::Task<void> RBDriveChain(RBFixture& fixture, SchedulerSerialImpl& scheduler
             receipts, txs | ::ranges::views::indirect, std::vector<bcos::bytes>{raw});
         auto stateRoot = co_await std::remove_reference_t<decltype(verifier)>::computeMptStateRoot(
             view, prevEthHeader.stateRoot, prodConfig);
-        prodStorage.pushView(std::move(view));
 
         auto ethHeader = RBBaseHeader(
             number, timestamp, bcos::protocol::ethHeaderHash(prevEthHeader), kGasLimit, baseFee);
@@ -388,6 +389,9 @@ task::Task<void> RBDriveChain(RBFixture& fixture, SchedulerSerialImpl& scheduler
         ethHeader.receiptsRoot = comp.receiptsRoot;
         ethHeader.gasUsed = comp.gasUsed;
         ethHeader.logsBloom = comp.logsBloom;
+        auto const producedHash = bcos::protocol::ethHeaderHash(ethHeader);
+        prodStorage.attach(producedHash, prodParent, {view.m_mutableStorage});
+        prodParent = producedHash;
 
         auto result = co_await verifier.verifyAndCommit(fixture.multiLayerStorage, fakeLedger,
             ethHeader, prevEthHeader, std::vector<bcos::bytes>{raw}, std::vector<bcos::bytes>{},

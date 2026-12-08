@@ -1152,7 +1152,7 @@ private:
                                 if (m_memPool)
                                 {
                                     auto committed =
-                                        m_globalStateStorageInitializer->storage().fork();
+                                        m_globalStateStorageInitializer->storage().forkCommitted();
                                     m_memPool->remove(committed);
                                 }
                                 prevHeader = block.header;

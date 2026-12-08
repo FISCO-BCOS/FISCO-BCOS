@@ -625,14 +625,14 @@ public:
                     // lambda above takes Data const&), so innerValue deduces const and
                     // this line was ALREADY a copy when it read std::move(innerValue) —
                     // a const rvalue selects the copy constructor. Keep it explicit so
-                    // nobody "optimizes" it into a real move: mergeIntoBackends merges
+                    // nobody "optimizes" it into a real move: mergeFinalized merges
                     // the SAME source storage into the backend and the cache in
                     // parallel (tbb::parallel_invoke), so two mergeConcurrent passes
                     // read this source concurrently, and a real move here would let the
                     // second pass write a moved-from (gutted) Entry — one layer silently
                     // corrupted. Recovering the move needs an explicit move-and-erase
                     // contract on the source, agreed with every caller of
-                    // mergeBackStorage/mergeToBackends — not a silent move here.
+                    // mergeFinalized — not a silent move here.
                     std::visit(
                         [&](auto& innerValue) {
                             toStorage.writeOne(bucket, key, innerValue, false);

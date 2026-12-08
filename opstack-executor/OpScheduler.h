@@ -1992,7 +1992,7 @@ private:
                         bcos::h256 fullRoot;
                         try
                         {
-                            auto scratch = m_multiLayerStorage->fork();
+                            auto scratch = m_multiLayerStorage->finalizedView();
                             scratch.newMutable();
                             auto it = co_await storage2::range(view);
                             while (auto keyValue = co_await it.next())

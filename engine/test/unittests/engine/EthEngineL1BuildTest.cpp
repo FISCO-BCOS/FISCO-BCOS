@@ -528,7 +528,7 @@ public:
 
 /// El1bPersistingLedger whose prewriteBlock can be armed to fail (counted down, so
 /// a test can arm exactly one failure): a throw INSIDE the commit section, after
-/// pushView has consumed the executed view — the round-4 F1 path. Same injection shape
+/// the executed state layer has been attached — the round-4 F1 path. Same injection shape
 /// as EngineServiceTest's FlakyLedger.
 class El1bFailingPrewriteLedger : public El1bPersistingLedger
 {
@@ -1141,7 +1141,7 @@ BOOST_FIXTURE_TEST_CASE(selfBuiltCommitJournalsForShallowReorg, EL1BReorgFixture
     // hash the SAME EthBlockHeader(tars).data() reconstruction the verifier performs.
     h256 genesisHash;
     {
-        auto view = nodeA.storage.fork();
+        auto view = nodeA.storage.finalizedView();
         auto parentBlock =
             task::syncWait(ledger::getBlockData(view, 0, ledger::HEADER, *nodeA.blockFactory));
         genesisHash =
@@ -1228,7 +1228,7 @@ BOOST_FIXTURE_TEST_CASE(selfBuiltCommitJournalsForShallowReorg, EL1BReorgFixture
     // the canonical row at 1 names B'.
     BOOST_CHECK_EQUAL(
         task::syncWait(el1bBalance(nodeA.storage.latestBackend(), recipient)), u256(5000000000));
-    auto view = nodeA.storage.fork();
+    auto view = nodeA.storage.finalizedView();
     auto const head = task::syncWait(ledger::getCurrentBlockNumber(view, ledger::fromStorage));
     BOOST_CHECK_EQUAL(head, 1);
     auto canonical = task::syncWait(ledger::getBlockHash(view, 1, ledger::fromStorage));
@@ -1258,7 +1258,7 @@ BOOST_FIXTURE_TEST_CASE(reorgRollbackRefusedAnswersSyncing, EL1BReorgFixture)
     // Real genesis hash, same derivation as selfBuiltCommitJournalsForShallowReorg.
     h256 genesisHash;
     {
-        auto view = nodeA.storage.fork();
+        auto view = nodeA.storage.finalizedView();
         auto parentBlock =
             task::syncWait(ledger::getBlockData(view, 0, ledger::HEADER, *nodeA.blockFactory));
         genesisHash =
@@ -1319,7 +1319,7 @@ BOOST_FIXTURE_TEST_CASE(reorgRollbackRefusedAnswersSyncing, EL1BReorgFixture)
     // The committed chain is untouched: still B's world state at head 1.
     BOOST_CHECK_EQUAL(
         task::syncWait(el1bBalance(nodeA.storage.latestBackend(), recipient)), u256(2000000000));
-    auto view = nodeA.storage.fork();
+    auto view = nodeA.storage.finalizedView();
     auto const head = task::syncWait(ledger::getCurrentBlockNumber(view, ledger::fromStorage));
     BOOST_CHECK_EQUAL(head, 1);
     auto canonical = task::syncWait(ledger::getBlockHash(view, 1, ledger::fromStorage));
@@ -1361,11 +1361,10 @@ BOOST_FIXTURE_TEST_CASE(captureFaultRetryCommitsWithStateAndJournal, EL1BFaultFi
     BOOST_CHECK(journalEntry.has_value());
 }
 
-// Round-4 F1 regression (commit lane, reorgWindow > 0): a fault AFTER pushView — here
-// the ledger prewrite — consumes the executed view, so the CL's retry cannot recapture
-// the rollback journal (captureRollbackJournal iterates the view's dirty rows). The
-// journal is stashed in the artifact before pushView, and the retry must commit the
-// block WITH its SYS_ROLLBACK_JOURNAL row: a journal-less committed block would refuse
+// Round-4 F1 regression (commit lane, reorgWindow > 0): a ledger prewrite fault must not
+// lose the rollback journal (captureRollbackJournal iterates the view's dirty rows). The
+// journal is stashed in the artifact before the durable commit, and the retry must commit
+// the block WITH its SYS_ROLLBACK_JOURNAL row: a journal-less committed block would refuse
 // every later reorg reaching it (rollbackCommittedChain) and force a full resync.
 BOOST_FIXTURE_TEST_CASE(prewriteFaultRetryCommitsWithJournal, EL1BFaultFixture)
 {
@@ -1375,9 +1374,9 @@ BOOST_FIXTURE_TEST_CASE(prewriteFaultRetryCommitsWithJournal, EL1BFaultFixture)
     auto request = el1bBuildWithdrawalPayload(*this, recipientAddress);
 
     // First attempt: the capture runs (reorgWindow > 0) and the journal is stashed in
-    // the artifact; the injected prewrite failure then throws out of the commit
-    // section, AFTER pushView consumed the view. Nothing is durable yet: no state, no
-    // prewrite, no journal row.
+    // the artifact; the injected prewrite failure then throws out of the commit section
+    // before attaching the state node. Nothing is durable yet: no state, no prewrite,
+    // no journal row.
     ledgerA->prewriteFailRemaining->store(1);
     BOOST_CHECK_THROW(task::syncWait(serviceA.newPayload(request, 3)), bcos::Error);
     BOOST_CHECK_EQUAL(task::syncWait(el1bBalance(nodeA.backendStorage, recipient)), u256(0));
@@ -1386,9 +1385,8 @@ BOOST_FIXTURE_TEST_CASE(prewriteFaultRetryCommitsWithJournal, EL1BFaultFixture)
         executor_v1::StateKey{ledger::SYS_ROLLBACK_JOURNAL, std::string("1")}));
     BOOST_CHECK(!journalBefore.has_value());
 
-    // The CL's retry: the view is gone (its layer is queued from the first attempt's
-    // pushView), so the journal comes from the artifact — the block must land WITH its
-    // state and its journal row.
+    // The CL's retry reuses the view and journal retained by the artifact — the block
+    // must land WITH its state and its journal row.
     auto committed = task::syncWait(serviceA.newPayload(request, 3));
     BOOST_CHECK(committed.status == PayloadValidationStatus::Valid);
     el1bFinalize(nodeA, serviceA, request);
@@ -1495,7 +1493,7 @@ BOOST_FIXTURE_TEST_CASE(buildLaneStorageFaultFailsBuildWithoutCommit, EL1BFaultF
     nodeA.backendStorage.accountReadThrowRemaining->store(0);
 
     // Nothing committed: the head stays at genesis and the withdrawal never landed.
-    auto view = nodeA.storage.fork();
+    auto view = nodeA.storage.finalizedView();
     auto const head = task::syncWait(ledger::getCurrentBlockNumber(view, ledger::fromStorage));
     BOOST_CHECK_EQUAL(head, 0);
     BOOST_CHECK_EQUAL(task::syncWait(el1bBalance(nodeA.backendStorage, recipient)), u256(0));

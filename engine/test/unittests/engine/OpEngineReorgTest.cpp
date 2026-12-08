@@ -919,7 +919,7 @@ BOOST_AUTO_TEST_CASE(fcu_finalize_failure_keeps_tracker_and_serializes_concurren
             bcos::task::syncWait(bcos::storage2::writeOne(view,
                 bcos::executor_v1::StateKey{bcos::ledger::SYS_NUMBER_2_BLOCK_HEADER, "8"},
                 std::move(corrupt)));
-            bcos::task::syncWait(f.multiLayerStorage.mergeView(std::move(view)));
+            bcos::task::syncWait(f.multiLayerStorage.mergeFinalized(*view.m_mutableStorage));
             auto attrs9 = f.attrs(9, 3);
             BOOST_CHECK_THROW(
                 f.fcu(f.fc(h8a, h8a, h8a), &attrs9), bcos::engine::OpExecutionInternalError);

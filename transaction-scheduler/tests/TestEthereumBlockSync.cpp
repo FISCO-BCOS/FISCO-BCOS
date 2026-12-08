@@ -295,11 +295,12 @@ BOOST_FIXTURE_TEST_CASE(downloadVerifyCommitChain, EBSFixture)
             std::string(magic_enum::enum_name(ledger::SystemConfig::tx_gas_limit)), "30000000");
 
         // ---- Production side: build the 2-block chain with real executed values. ----
-        // A SEPARATE MultiLayerStorage over the same backend: its layer stack (block 1
-        // pushed for block 2's fork) must not leak into the verification side, which
-        // starts from the untouched backend (genesis).
+        // A SEPARATE MultiLayerStorage over the same backend: its candidate tree must not
+        // leak into the verification side, which starts from the untouched backend (genesis).
         EBSCheckpointBackend prodCheckpoint{backendStorage};
         EBSMultiLayerStorage prodStorage{prodCheckpoint};
+        prodStorage.initializeFinalized(genesisHash);
+        auto prodParent = genesisHash;
 
         auto tx1 = EBSMakeWeb3TransferTx(sender, recipient1, 100, "0", 1000000000);
         auto tx2 = EBSMakeWeb3TransferTx(sender, recipient2, 50, "1", 1000000000);
@@ -329,7 +330,7 @@ BOOST_FIXTURE_TEST_CASE(downloadVerifyCommitChain, EBSFixture)
         prodHeader1.setGasLimit(u256(kGasLimit));
         prodHeader1.calculateHash(*cryptoSuite->hashImpl());
 
-        auto view1 = prodStorage.fork();
+        auto view1 = prodStorage.finalizedView();
         view1.newMutable();
         std::vector<protocol::Transaction::Ptr> txs1{tx1};
         auto receipts1 = co_await scheduler.executeBlock(
@@ -342,7 +343,6 @@ BOOST_FIXTURE_TEST_CASE(downloadVerifyCommitChain, EBSFixture)
         // MPT state root from the (empty) genesis trie — world state only.
         auto stateRoot1 = co_await EthereumBlockVerifier<SchedulerSerialImpl,
             EthereumExecutor>::computeMptStateRoot(view1, genesisHeader.stateRoot, prodConfig1);
-        prodStorage.pushView(std::move(view1));
 
         auto ethHeader1 = EBSBaseHeader(1, kTs1, genesisHash, kGasLimit, baseFee1);
         ethHeader1.stateRoot = stateRoot1;
@@ -358,6 +358,8 @@ BOOST_FIXTURE_TEST_CASE(downloadVerifyCommitChain, EBSFixture)
         block1.transactions = {raw1};
         block1.uncles = {};
         block1.withdrawals = std::vector<bcos::bytes>{};
+        prodStorage.attach(block1.hash, prodParent, {view1.m_mutableStorage});
+        prodParent = block1.hash;
 
         // Block 2 — base fee recomputed per EIP-1559 from block 1 (gasUsed 21000 < target).
         auto baseFee2 = bcos::devp2p::sync::computeNextBaseFee(ethHeader1);
@@ -375,7 +377,7 @@ BOOST_FIXTURE_TEST_CASE(downloadVerifyCommitChain, EBSFixture)
         prodHeader2.setGasLimit(u256(kGasLimit));
         prodHeader2.calculateHash(*cryptoSuite->hashImpl());
 
-        auto view2 = prodStorage.fork();
+        auto view2 = prodStorage.viewAt(prodParent).value();
         view2.newMutable();
         std::vector<protocol::Transaction::Ptr> txs2{tx2};
         auto receipts2 = co_await scheduler.executeBlock(
@@ -386,7 +388,7 @@ BOOST_FIXTURE_TEST_CASE(downloadVerifyCommitChain, EBSFixture)
             EthereumExecutor>::computeEthereumRoots(receipts2, txs2 | ::ranges::views::indirect,
             std::vector<bcos::bytes>{raw2});
         // MPT state root from block 1's root; the trie nodes written by block 1's build
-        // are reachable through view2 (block 1's layer was pushed above).
+        // are reachable through view2 (block 1's candidate node is its parent).
         auto stateRoot2 = co_await EthereumBlockVerifier<SchedulerSerialImpl,
             EthereumExecutor>::computeMptStateRoot(view2, ethHeader1.stateRoot, prodConfig2);
 
@@ -404,6 +406,7 @@ BOOST_FIXTURE_TEST_CASE(downloadVerifyCommitChain, EBSFixture)
         block2.transactions = {raw2};
         block2.uncles = {};
         block2.withdrawals = std::vector<bcos::bytes>{};
+        prodStorage.attach(block2.hash, prodParent, {view2.m_mutableStorage});
 
         // The fake peer serves a full chain indexed by block number: genesis at [0], then
         // the two real blocks.
@@ -564,10 +567,10 @@ BOOST_FIXTURE_TEST_CASE(downloadRejectsTamperedCommitment, EBSFixture)
             std::string(magic_enum::enum_name(ledger::SystemConfig::tx_gas_limit)), "30000000");
 
         // Production side on a SEPARATE MultiLayerStorage over the same backend, so its
-        // layer stack cannot leak into the verification side.
+        // candidate tree cannot leak into the verification side.
         EBSCheckpointBackend prodCheckpoint{backendStorage};
         EBSMultiLayerStorage prodStorage{prodCheckpoint};
-        auto view1 = prodStorage.fork();
+        auto view1 = prodStorage.finalizedView();
         view1.newMutable();
         auto tx1 = EBSMakeWeb3TransferTx(sender, recipient1, 100, "0", 1000000000);
         auto raw1 = bcostars::protocol::reassembleWeb3RawTransaction(
@@ -771,10 +774,12 @@ BOOST_FIXTURE_TEST_CASE(secondPeerReplayRejectedByHeadGuard, EBSFixture)
             std::string(magic_enum::enum_name(ledger::SystemConfig::tx_gas_limit)), "30000000");
 
         // ---- Production side: build the 2-block chain with real executed values (a
-        //      SEPARATE MultiLayerStorage over the same backend, so its layer stack
+        //      SEPARATE MultiLayerStorage over the same backend, so its candidate tree
         //      cannot leak into the verification side). ----
         EBSCheckpointBackend prodCheckpoint{backendStorage};
         EBSMultiLayerStorage prodStorage{prodCheckpoint};
+        prodStorage.initializeFinalized(genesisHash);
+        auto prodParent = genesisHash;
 
         auto tx1 = EBSMakeWeb3TransferTx(sender, recipient1, 100, "0", 1000000000);
         auto tx2 = EBSMakeWeb3TransferTx(sender, recipient2, 50, "1", 1000000000);
@@ -804,7 +809,7 @@ BOOST_FIXTURE_TEST_CASE(secondPeerReplayRejectedByHeadGuard, EBSFixture)
         prodHeader1.setGasLimit(u256(kGasLimit));
         prodHeader1.calculateHash(*cryptoSuite->hashImpl());
 
-        auto view1 = prodStorage.fork();
+        auto view1 = prodStorage.finalizedView();
         view1.newMutable();
         std::vector<protocol::Transaction::Ptr> txs1{tx1};
         auto receipts1 = co_await scheduler.executeBlock(
@@ -816,7 +821,6 @@ BOOST_FIXTURE_TEST_CASE(secondPeerReplayRejectedByHeadGuard, EBSFixture)
             std::vector<bcos::bytes>{raw1});
         auto stateRoot1 = co_await EthereumBlockVerifier<SchedulerSerialImpl,
             EthereumExecutor>::computeMptStateRoot(view1, genesisHeader.stateRoot, prodConfig1);
-        prodStorage.pushView(std::move(view1));
 
         auto ethHeader1 = EBSBaseHeader(1, kTs1, genesisHash, kGasLimit, baseFee1);
         ethHeader1.stateRoot = stateRoot1;
@@ -832,6 +836,8 @@ BOOST_FIXTURE_TEST_CASE(secondPeerReplayRejectedByHeadGuard, EBSFixture)
         block1.transactions = {raw1};
         block1.uncles = {};
         block1.withdrawals = std::vector<bcos::bytes>{};
+        prodStorage.attach(block1.hash, prodParent, {view1.m_mutableStorage});
+        prodParent = block1.hash;
 
         // Block 2 — base fee recomputed per EIP-1559 from block 1.
         auto baseFee2 = bcos::devp2p::sync::computeNextBaseFee(ethHeader1);
@@ -849,7 +855,7 @@ BOOST_FIXTURE_TEST_CASE(secondPeerReplayRejectedByHeadGuard, EBSFixture)
         prodHeader2.setGasLimit(u256(kGasLimit));
         prodHeader2.calculateHash(*cryptoSuite->hashImpl());
 
-        auto view2 = prodStorage.fork();
+        auto view2 = prodStorage.viewAt(prodParent).value();
         view2.newMutable();
         std::vector<protocol::Transaction::Ptr> txs2{tx2};
         auto receipts2 = co_await scheduler.executeBlock(
@@ -860,7 +866,7 @@ BOOST_FIXTURE_TEST_CASE(secondPeerReplayRejectedByHeadGuard, EBSFixture)
             EthereumExecutor>::computeEthereumRoots(receipts2, txs2 | ::ranges::views::indirect,
             std::vector<bcos::bytes>{raw2});
         // MPT state root from block 1's root; the trie nodes written by block 1's
-        // build are reachable through view2 (block 1's layer was pushed above).
+        // build are reachable through view2 (block 1's candidate node is its parent).
         auto stateRoot2 = co_await EthereumBlockVerifier<SchedulerSerialImpl,
             EthereumExecutor>::computeMptStateRoot(view2, ethHeader1.stateRoot, prodConfig2);
 
@@ -878,6 +884,7 @@ BOOST_FIXTURE_TEST_CASE(secondPeerReplayRejectedByHeadGuard, EBSFixture)
         block2.transactions = {raw2};
         block2.uncles = {};
         block2.withdrawals = std::vector<bcos::bytes>{};
+        prodStorage.attach(block2.hash, prodParent, {view2.m_mutableStorage});
 
         // Both fake peers serve the SAME full chain: genesis at [0], then the two
         // real blocks.
@@ -1022,7 +1029,7 @@ BOOST_FIXTURE_TEST_CASE(secondPeerReplayRejectedByHeadGuard, EBSFixture)
         // Read the head through a freshly forked view (the tag-based
         // ledger::getCurrentBlockNumber overload takes a view, not the
         // MultiLayerStorage itself — same idiom as BaselineScheduler).
-        auto headView = multiLayerStorage.fork();
+        auto headView = multiLayerStorage.finalizedView();
         auto head = co_await ledger::getCurrentBlockNumber(headView, ledger::fromStorage);
         BOOST_CHECK_EQUAL(head, 2);
         auto balanceR1 = co_await EBSReadBalance(multiLayerStorage.latestBackend(), recipient1);

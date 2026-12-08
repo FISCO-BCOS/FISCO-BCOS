@@ -1,3 +1,4 @@
+#include "StorageTreeTestUtils.h"
 #include "TrivialCheckpointStorage.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
 #include "bcos-framework/storage2/MultiLayerStorage.h"
@@ -41,12 +42,11 @@ BOOST_FIXTURE_TEST_SUITE(TestMultiLayerStorage, TestMultiLayerStorageFixture)
 BOOST_AUTO_TEST_CASE(noMutable)
 {
     task::syncWait([this]() -> task::Task<void> {
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         storage::Entry entry;
         BOOST_CHECK_THROW(co_await storage2::writeOne(
                               view, StateKey{"test_table"sv, "test_key"sv}, std::move(entry)),
             NotExistsMutableStorageError);
-
         co_return;
     }());
 }
@@ -54,25 +54,25 @@ BOOST_AUTO_TEST_CASE(noMutable)
 BOOST_AUTO_TEST_CASE(readWriteMutable)
 {
     task::syncWait([this]() -> task::Task<void> {
-        auto view = std::make_optional(multiLayerStorage.fork());
-        view->newMutable();
+        auto view = multiLayerStorage.finalizedView();
+        view.newMutable();
         StateKey key{"test_table"sv, "test_key"sv};
 
         storage::Entry entry;
         entry.set("Hello world!");
-        co_await storage2::writeOne(*view, key, entry);
-
-        std::ranges::single_view keyViews(key);
-        auto values = co_await storage2::readSome(*view, keyViews);
-
+        co_await storage2::writeOne(view, key, entry);
+        auto values = co_await storage2::readSome(view, std::ranges::views::single(key));
         BOOST_REQUIRE(values[0].has_value());
         BOOST_CHECK_EQUAL(values[0]->get(), entry.get());
-        BOOST_CHECK_NO_THROW(multiLayerStorage.pushView(std::move(*view)));
 
-        auto view2 = multiLayerStorage.fork();
+        auto const nodeId = bcos::test::attachTreeLayer(multiLayerStorage, view);
+        auto attached = multiLayerStorage.viewAt(nodeId).value();
+        auto attachedValues =
+            co_await storage2::readSome(attached, std::ranges::views::single(key));
+        BOOST_REQUIRE(attachedValues[0].has_value());
+        BOOST_CHECK_EQUAL(attachedValues[0]->get(), entry.get());
         BOOST_CHECK_THROW(
-            co_await storage2::writeOne(view2, key, entry), NotExistsMutableStorageError);
-
+            co_await storage2::writeOne(attached, key, entry), NotExistsMutableStorageError);
         co_return;
     }());
 }
@@ -80,8 +80,8 @@ BOOST_AUTO_TEST_CASE(readWriteMutable)
 BOOST_AUTO_TEST_CASE(merge)
 {
     task::syncWait([this]() -> task::Task<void> {
-        auto view = std::make_optional(multiLayerStorage.fork());
-        view->newMutable();
+        auto view = multiLayerStorage.finalizedView();
+        view.newMutable();
         auto toKey = std::ranges::views::transform(
             [](int num) { return StateKey{"test_table"sv, fmt::format("key: {}", num)}; });
         auto toValue = std::ranges::views::transform([](int num) {
@@ -91,19 +91,13 @@ BOOST_AUTO_TEST_CASE(merge)
         });
 
         co_await storage2::writeSome(
-            *view, std::ranges::views::zip(std::ranges::iota_view<int, int>(0, 100) | toKey,
-                       std::ranges::iota_view<int, int>(0, 100) | toValue));
+            view, std::ranges::views::zip(std::ranges::iota_view<int, int>(0, 100) | toKey,
+                      std::ranges::iota_view<int, int>(0, 100) | toValue));
+        bcos::test::finalizeTreeLayer(multiLayerStorage, view);
 
-        BOOST_CHECK_THROW(
-            co_await multiLayerStorage.mergeBackStorage(), NotExistsImmutableStorageError);
-
-        multiLayerStorage.pushView(std::move(*view));
-        co_await multiLayerStorage.mergeBackStorage();
-
-        auto view2 = multiLayerStorage.fork();
+        auto committed = multiLayerStorage.finalizedView();
         auto keys = std::ranges::iota_view<int, int>(0, 100) | toKey;
-        auto values = co_await storage2::readSome(view2, keys);
-
+        auto values = co_await storage2::readSome(committed, keys);
         for (auto&& [index, value] : ::ranges::views::enumerate(values))
         {
             BOOST_REQUIRE(value.has_value());
@@ -111,13 +105,12 @@ BOOST_AUTO_TEST_CASE(merge)
         }
         BOOST_CHECK_EQUAL(std::ranges::size(values), 100);
 
-        auto view3 = multiLayerStorage.fork();
-        view3.newMutable();
-        co_await storage2::removeSome(view3, std::ranges::iota_view<int, int>(20, 30) | toKey);
-        multiLayerStorage.pushView(std::move(view3));
-        co_await multiLayerStorage.mergeBackStorage();
+        auto removal = multiLayerStorage.finalizedView();
+        removal.newMutable();
+        co_await storage2::removeSome(removal, std::ranges::iota_view<int, int>(20, 30) | toKey);
+        bcos::test::finalizeTreeLayer(multiLayerStorage, removal);
 
-        auto values2 = co_await storage2::readSome(view3, keys);
+        auto values2 = co_await storage2::readSome(removal, keys);
         for (auto&& [index, value] : ::ranges::views::enumerate(values2))
         {
             if (index >= 20 && index < 30)
@@ -129,76 +122,24 @@ BOOST_AUTO_TEST_CASE(merge)
                 BOOST_CHECK(value);
             }
         }
-
         co_return;
     }());
 }
 
-BOOST_AUTO_TEST_CASE(mergeViewPersistsToBackend)
+BOOST_AUTO_TEST_CASE(finalizePersistsToBackend)
 {
     task::syncWait([this]() -> task::Task<void> {
-        auto view = std::make_optional(multiLayerStorage.fork());
-        view->newMutable();
+        auto view = multiLayerStorage.finalizedView();
+        view.newMutable();
         StateKey key{"test_table"sv, "test_key"sv};
         storage::Entry entry;
-        entry.set("Hello mergeView!");
-        co_await storage2::writeOne(*view, key, entry);
+        entry.set("Hello finalized storage!");
+        co_await storage2::writeOne(view, key, entry);
+        bcos::test::finalizeTreeLayer(multiLayerStorage, view);
 
-        // mergeView 落盘：先入栈再合并最旧层 → backend（m_latestBackend）
-        co_await multiLayerStorage.mergeView(std::move(*view));
-
-        // 数据经 backend 层读到——证明已落盘,非仅内存层栈
-        // （merge 后栈空,fork() 读等价 backend 读;直接 latestBackend() 最严格）
         auto backendRead = co_await storage2::readOne(multiLayerStorage.latestBackend(), key);
         BOOST_REQUIRE(backendRead.has_value());
         BOOST_CHECK_EQUAL(backendRead->get(), entry.get());
-
-        co_return;
-    }());
-}
-
-BOOST_AUTO_TEST_CASE(mergeViewNoMutableIsNoop)
-{
-    task::syncWait([this]() -> task::Task<void> {
-        auto view = multiLayerStorage.fork();  // 未 newMutable → m_mutableStorage 为空
-        BOOST_CHECK_NO_THROW(co_await multiLayerStorage.mergeView(std::move(view)));
-        co_return;
-    }());
-}
-
-BOOST_AUTO_TEST_CASE(mergeViewMergesOldestLayer)
-{
-    // 审查修正（spec §4）：mergeBackStorage 合并最旧层（FIFO,MultiLayerStorage.h:570）。
-    // 验证前置条件"push 前栈空才立即落盘"与栈积压时最近层留存的 one-block lag 语义。
-    // ⚠️ 相对 brief 补一行：fork() 只把当前栈拷贝进 view 的 immutable storages，
-    //    写 mutable 不会入栈——须先 pushView(v1) 使栈为 [v1]，mergeView(v2) 后才
-    //    有「最旧层 v1 落 backend、最近层 v2 留内存」的 one-block lag 可断言。
-    task::syncWait([this]() -> task::Task<void> {
-        auto v1 = std::make_optional(multiLayerStorage.fork());
-        v1->newMutable();
-        StateKey k1{"test_table"sv, "k1"sv};
-        storage::Entry e1;
-        e1.set("v1");
-        co_await storage2::writeOne(*v1, k1, e1);
-        multiLayerStorage.pushView(std::move(*v1));  // 入栈 → 栈 [v1]
-
-        auto v2 = std::make_optional(multiLayerStorage.fork());
-        v2->newMutable();
-        StateKey k2{"test_table"sv, "k2"sv};
-        storage::Entry e2;
-        e2.set("v2");
-        co_await storage2::writeOne(*v2, k2, e2);
-
-        // 栈为 [v2, v1]（push_front 次序）。mergeView(v2) → push v2 后 merge 最旧层 v1。
-        co_await multiLayerStorage.mergeView(std::move(*v2));
-
-        // 最旧层 v1 落 backend；v2 仍在内存前端,未落（one-block lag）
-        auto r1 = co_await storage2::readOne(multiLayerStorage.latestBackend(), k1);
-        BOOST_REQUIRE(r1.has_value());
-        BOOST_CHECK_EQUAL(r1->get(), e1.get());
-        auto r2 = co_await storage2::readOne(multiLayerStorage.latestBackend(), k2);
-        BOOST_CHECK(!r2.has_value());  // v2 未落
-
         co_return;
     }());
 }
@@ -219,15 +160,14 @@ BOOST_AUTO_TEST_CASE(rangeMulti)
 
         MultiLayerStorage<MutableStorage, void, CheckpointBackend> myMultiLayerStorage(
             checkpointBackend);
-
-        auto view1 = myMultiLayerStorage.fork();
+        auto view1 = myMultiLayerStorage.finalizedView();
         view1.newMutable();
         co_await storage2::writeSome(view1,
             std::ranges::views::zip(std::ranges::views::iota(2, 6), std::ranges::views::repeat(1)));
         co_await storage2::removeOne(view1, 2);
-        myMultiLayerStorage.pushView(std::move(view1));
+        auto const nodeId = bcos::test::attachTreeLayer(myMultiLayerStorage, view1);
 
-        auto view2 = myMultiLayerStorage.fork();
+        auto view2 = myMultiLayerStorage.viewAt(nodeId).value();
         view2.newMutable();
         co_await storage2::writeSome(view2,
             std::ranges::views::zip(std::ranges::views::iota(4, 8), std::ranges::views::repeat(2)));
@@ -270,7 +210,7 @@ BOOST_AUTO_TEST_CASE(rangeMulti)
 BOOST_AUTO_TEST_CASE(deletedEntry)
 {
     task::syncWait([this]() -> task::Task<void> {
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         StateKey key{"test_table"sv, "test_key"sv};
 
@@ -279,15 +219,13 @@ BOOST_AUTO_TEST_CASE(deletedEntry)
         co_await storage2::writeOne(view, key, entry);
         StateKey key2{"test_table"sv, "test_key2"sv};
         co_await storage2::writeOne(view, key2, entry);
+        auto const nodeId = bcos::test::attachTreeLayer(multiLayerStorage, view);
 
-        multiLayerStorage.pushView(std::move(view));
-
-        auto view2 = multiLayerStorage.fork();
+        auto view2 = multiLayerStorage.viewAt(nodeId).value();
         view2.newMutable();
         co_await storage2::removeOne(view2, key);
 
         BOOST_CHECK(!co_await storage2::existsOne(view2, key));
-
         auto values = co_await storage2::readSome(view2, std::ranges::views::single(key));
         BOOST_CHECK(!values[0]);
 
@@ -316,7 +254,7 @@ BOOST_AUTO_TEST_CASE(bypassMultiLayerReadOneRaw)
         co_await storage2::writeOne(backendStorage, backendKey, backendEntry);
 
         // Fork a view with a mutable layer holding a different key
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         StateKey mutableKey{"test_table"sv, "mutable_key"sv};
         storage::Entry mutableEntry;
@@ -355,7 +293,7 @@ BOOST_AUTO_TEST_CASE(bypassMultiLayerReadSomeRaw)
         backendEntry.set("backend_value");
         co_await storage2::writeOne(backendStorage, backendKey, backendEntry);
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         StateKey mutableKey{"test_table"sv, "mutable_key"sv};
         storage::Entry mutableEntry;
@@ -390,7 +328,7 @@ BOOST_AUTO_TEST_CASE(composedTagsReadOneRaw)
         backendEntry.set("backend_value");
         co_await storage2::writeOne(backendStorage, backendKey, backendEntry);
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
 
         // Both tags together: BYPASS_MULTILAYER determines layer resolution
@@ -433,7 +371,7 @@ BOOST_AUTO_TEST_CASE(preImageCaptureBypassMultiLayerRegression)
 
         // Fork a new view with a mutable layer (new transaction frame).
         // The key has NOT been written in this frame yet.
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
 
         // Pre-image capture with BYPASS_READ_SET | BYPASS_MULTILAYER:

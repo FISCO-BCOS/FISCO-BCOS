@@ -491,7 +491,7 @@ OpEngineService<MemPoolType, GlobalStateStorageType, SchedulerType>::buildOpPayl
         {
             chainView = co_await m_chainViewProvider(forkchoiceState.headBlockHash);
         }
-        auto sealView = chainView ? std::move(*chainView) : m_globalStateStorage.fork();
+        auto sealView = chainView ? std::move(*chainView) : m_globalStateStorage.forkCommitted();
         // The pool fills what the forced transactions leave of the attributes' gasLimit
         // (the header field); see engine_common::poolGasBudget for the op-geth gasPool
         // rule and the system-deposit exemption. Undecodable forced envelopes take

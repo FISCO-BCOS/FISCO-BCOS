@@ -1151,7 +1151,7 @@ BOOST_AUTO_TEST_CASE(new_payload_honest_retry_does_not_recommit)
     // Pins the no-op leg: after a successful commit the entry survives with
     // view==null and header==null (artifacts consumed post-I/O), so a repeat newPayload
     // must skip the commit branch entirely and answer VALID WITHOUT touching storage —
-    // never a mergeBackStorage() on the drained/foreign queue.
+    // never a finalizeUpTo() on an already-consumed or foreign tree node.
     MemPoolImpl memPool;
     RealGlobalStateStorageFixture globalStateStorageFixture;
     auto forkchoiceState = makeForkchoiceState();

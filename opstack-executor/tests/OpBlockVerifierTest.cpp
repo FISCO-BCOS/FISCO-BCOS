@@ -20,6 +20,7 @@
 //  5. BlobAnd0x7dTypeBytesRejected — 0x03 / 0x7d envelope type bytes are deterministic
 //     OpConsensusError rejections naming the byte (op-geth admits neither on OP chains).
 
+#include "../../transaction-scheduler/tests/StorageTreeTestUtils.h"
 #include <opstack-executor/OpBlockVerifier.h>
 #include <opstack-executor/OpEthBlockSteps.h>    // preBlockOpEthSteps / finalizeOpEthBlockResult
 #include <opstack-executor/OpEthCommitments.h>   // OpEthBlockCommitments / opEthCommitmentsOf
@@ -161,7 +162,7 @@ std::vector<bcos::bytes> corpusTxs()
 
 void seedSender(MLS& mls, bcos::Address const& addr, bcos::crypto::Hash::Ptr const& hashImpl)
 {
-    auto view = mls.fork();
+    auto view = mls.finalizedView();
     view.newMutable();
     bcos::ledger::account::EVMAccount account(
         view, addr, bcos::ledger::account::AddressTableMode::Hex);
@@ -169,12 +170,12 @@ void seedSender(MLS& mls, bcos::Address const& addr, bcos::crypto::Hash::Ptr con
     bcos::task::syncWait(account.setCode({}, {}, hashImpl->emptyHash()));
     bcos::task::syncWait(account.setNonce("0"));
     bcos::task::syncWait(account.setBalance(bcos::u256(1) << 200));
-    bcos::task::syncWait(mls.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(mls, view);
 }
 
 void seedSysTables(MLS& mls)
 {
-    auto view = mls.fork();
+    auto view = mls.finalizedView();
     view.newMutable();
     constexpr std::string_view sysTables[] = {bcos::ledger::SYS_CURRENT_STATE,
         bcos::ledger::SYS_HASH_2_TX, bcos::ledger::SYS_HASH_2_NUMBER,
@@ -188,7 +189,7 @@ void seedSysTables(MLS& mls)
         bcos::task::syncWait(bcos::storage2::writeOne(
             view, StateKey{bcos::ledger::SYS_TABLES, std::string(table)}, std::move(e)));
     }
-    bcos::task::syncWait(mls.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(mls, view);
 }
 
 std::shared_ptr<bcostars::protocol::BlockHeaderImpl> makeGenesisHeader(bcos::h256 stateRoot)
@@ -216,7 +217,7 @@ std::shared_ptr<bcostars::protocol::BlockHeaderImpl> makeGenesisHeader(bcos::h25
 
 void seedHeadAndGenesisHeader(MLS& mls, bcos::protocol::BlockHeader::Ptr const& genesisHeader)
 {
-    auto view = mls.fork();
+    auto view = mls.finalizedView();
     view.newMutable();
     {
         bcos::storage::Entry e;
@@ -235,7 +236,7 @@ void seedHeadAndGenesisHeader(MLS& mls, bcos::protocol::BlockHeader::Ptr const& 
                 boost::lexical_cast<std::string>(genesisHeader->number())},
             std::move(e)));
     }
-    bcos::task::syncWait(mls.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(mls, view);
 }
 
 // ── genesis MPT trie (the scenario-B import, verbatim from OpSchedulerTest) ──
@@ -262,8 +263,8 @@ bcos::task::Task<void> copyFlatRows(From& from, To& to)
 /// Returns the root to stamp on the genesis header.
 bcos::h256 computeAndPersistGenesisTrie(MLS& mls)
 {
-    auto readView = mls.fork();  // read-through to the committed backend (never merged)
-    auto view = mls.fork();
+    auto readView = mls.finalizedView();  // read-through to the committed backend (never merged)
+    auto view = mls.finalizedView();
     view.newMutable();
     bcos::task::syncWait(copyFlatRows(readView, view));
     bcos::ledger::LedgerConfig ledgerConfig;
@@ -272,7 +273,7 @@ bcos::h256 computeAndPersistGenesisTrie(MLS& mls)
         view, bcos::ledger::mpt::emptyRootHash(), ledgerConfig));
     bcos::ledger::mpt::ViewNodeStorage<ViewType> nodeStorage(view);
     bcos::task::syncWait(bcos::ledger::mpt::flushTrieNodes(nodeStorage, delta.newNodes));
-    bcos::task::syncWait(mls.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(mls, view);
     return delta.stateRoot;
 }
 
@@ -476,7 +477,7 @@ void checkCommitted(VerifierFixture& f, bcos::protocol::BlockNumber number,
     bcos::h256 const& blockHash, std::vector<bcos::bytes> const& rawTxs)
 {
     auto const numberStr = boost::lexical_cast<std::string>(number);
-    auto view = f.multiLayerStorage.fork();
+    auto view = f.multiLayerStorage.finalizedView();
 
     auto currentState = bcos::task::syncWait(bcos::storage2::readOne(
         view, StateKey{bcos::ledger::SYS_CURRENT_STATE, bcos::ledger::SYS_KEY_CURRENT_NUMBER}));
@@ -574,7 +575,7 @@ BOOST_AUTO_TEST_CASE(StateRootMismatchRejected)
     BOOST_CHECK_EXCEPTION(bcos::task::syncWait(f.verifier->verifyAndCommit(block)),
         bcos::evm::OpConsensusError, [](bcos::evm::OpConsensusError const&) { return true; });
     // Nothing committed: the head stays at genesis.
-    auto view = f.multiLayerStorage.fork();
+    auto view = f.multiLayerStorage.finalizedView();
     auto currentState = bcos::task::syncWait(bcos::storage2::readOne(
         view, StateKey{bcos::ledger::SYS_CURRENT_STATE, bcos::ledger::SYS_KEY_CURRENT_NUMBER}));
     BOOST_REQUIRE(currentState.has_value());

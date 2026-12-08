@@ -84,7 +84,7 @@ using MutableLayer =
     storage2::memory_storage::MemoryStorage<executor_v1::StateKey, executor_v1::StateValue,
         storage2::memory_storage::Attribute(
             storage2::memory_storage::ORDERED | storage2::memory_storage::LOGICAL_DELETION)>;
-/// CONCURRENT because MultiLayerStorage::mergeIntoBackends only merges into that form, but
+/// CONCURRENT because MultiLayerStorage::mergeFinalized only merges into that form, but
 /// constructed with ONE bucket (see Chain::m_backend): a concurrent MemoryStorage hashes keys
 /// into buckets and its RANGE_SEEK iterator only seeks the first one (MemoryStorage.h
 /// Iterator::seek, "need !withConcurrent"), so a multi-bucket seek yields keys below the
@@ -498,7 +498,7 @@ public:
         uint64_t chainId, Verifier::BlockExecutionOptions options)
     {
         ExecutionOutcome outcome;
-        outcome.view.emplace(m_storage.fork());
+        outcome.view.emplace(m_storage.finalizedView());
         outcome.view->newMutable();
         try
         {
@@ -516,7 +516,7 @@ public:
     }
 
     /// A read view over the committed chain state.
-    ViewType committedView() { return m_storage.fork(); }
+    ViewType committedView() { return m_storage.finalizedView(); }
 
 private:
     Verifier::TransactionDecoder decoder()
