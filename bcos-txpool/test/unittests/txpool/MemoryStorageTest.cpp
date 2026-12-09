@@ -129,6 +129,24 @@ struct MemoryStorageFixture
 
 BOOST_FIXTURE_TEST_SUITE(TxpoolMemoryStorageTest, MemoryStorageFixture)
 
+BOOST_AUTO_TEST_CASE(ProposalImportHonorsBlockLimitValidation)
+{
+    const auto tx = makeTx("proposal-nonce", false);
+    const auto proposal = std::make_shared<Transactions>();
+    proposal->push_back(tx);
+
+    fakeit::When(Method(mockValidator, checkTransaction))
+        .AlwaysReturn(TransactionStatus::BlockLimitCheckFail);
+    BOOST_CHECK(!storage.batchVerifyAndSubmitTransaction(nullptr, proposal));
+    BOOST_CHECK(!storage.exists(tx->hash()));
+    BOOST_CHECK(!tx->sealed());
+
+    fakeit::When(Method(mockValidator, checkTransaction)).AlwaysReturn(TransactionStatus::None);
+    BOOST_CHECK(storage.batchVerifyAndSubmitTransaction(nullptr, proposal));
+    BOOST_CHECK(storage.exists(tx->hash()));
+    BOOST_CHECK(tx->sealed());
+}
+
 BOOST_AUTO_TEST_CASE(InsertExistsAndSize)
 {
     auto tx1 = makeTx("n1", /*sealed*/ false);

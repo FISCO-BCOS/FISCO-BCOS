@@ -54,6 +54,7 @@ GatewayNodeManager::GatewayNodeManager(std::string const& _uuid,
     std::shared_ptr<bcos::crypto::KeyFactory> _keyFactory, P2PInterface::Ptr _p2pInterface)
   : m_uuid(_uuid),
     m_keyFactory(_keyFactory),
+    m_p2pInterface(_p2pInterface),
     m_localRouterTable(std::make_shared<LocalRouterTable>(_keyFactory)),
     m_peersRouterTable(std::make_shared<PeersRouterTable>(_uuid, _keyFactory, _p2pInterface)),
     m_gatewayNodeStatusFactory(std::make_shared<GatewayNodeStatusFactory>())
@@ -72,15 +73,9 @@ uint32_t GatewayNodeManager::statusSeq()
 
 GatewayNodeManager::GatewayNodeManager(std::string const& _uuid, P2pID const& _nodeID,
     std::shared_ptr<bcos::crypto::KeyFactory> _keyFactory, P2PInterface::Ptr _p2pInterface)
-  : GatewayNodeManager(_uuid, _keyFactory, _p2pInterface)
+  : GatewayNodeManager(_uuid.empty() ? _nodeID : _uuid, _keyFactory, _p2pInterface)
 {
-    m_uuid = _uuid;
-    if (_uuid.empty())
-    {
-        m_uuid = _nodeID;
-    }
     m_p2pNodeID = _nodeID;
-    m_p2pInterface = _p2pInterface;
     // SyncNodeSeq
     m_p2pInterface->registerHandlerByMsgType(GatewayMessageType::SyncNodeSeq,
         boost::bind(&GatewayNodeManager::onReceiveStatusSeq, this, boost::placeholders::_1,
@@ -215,23 +210,45 @@ void GatewayNodeManager::onReceiveNodeStatus(
     NODE_MANAGER_LOG(INFO) << LOG_DESC("onReceiveNodeStatus")
                            << LOG_KV("from", printShortP2pID(from))
                            << LOG_KV("seq", gatewayNodeStatus->seq())
-                           << LOG_KV("uuid", gatewayNodeStatus->uuid());
+                           << LOG_KV("uuidSize", gatewayNodeStatus->uuid().size());
     updatePeerStatus(from, gatewayNodeStatus);
 }
 
 void GatewayNodeManager::updatePeerStatus(std::string const& _p2pID, GatewayNodeStatus::Ptr _status)
 {
+    if (_status->uuid().empty() || _status->uuid().size() > MAX_GATEWAY_UUID_LENGTH)
+    {
+        NODE_MANAGER_LOG(WARNING) << LOG_DESC("invalid gateway UUID length")
+                                  << LOG_KV("from", printShortP2pID(_p2pID))
+                                  << LOG_KV("uuidSize", _status->uuid().size());
+        return;
+    }
     auto seq = _status->seq();
     decltype(m_p2pID2Seq)::accessor accessor;
-    if (!m_p2pID2Seq.insert(accessor, _p2pID) && (accessor->second >= seq))
+    const bool newPeer = m_p2pID2Seq.insert(accessor, _p2pID);
+    if (!newPeer && accessor->second >= seq)
     {
         return;
     }
+    if (newPeer && m_p2pInterface && !m_p2pInterface->isReachable(_p2pID))
+    {
+        m_p2pID2Seq.erase(accessor);
+        return;
+    }
+    try
+    {
+        m_peersRouterTable->updatePeerStatus(_p2pID, _status);
+    }
+    catch (...)
+    {
+        if (newPeer)
+        {
+            m_p2pID2Seq.erase(accessor);
+        }
+        throw;
+    }
     accessor->second = seq;
     accessor.release();
-    // remove peers info
-    // insert the latest peers info
-    m_peersRouterTable->updatePeerStatus(_p2pID, _status);
     // notify nodeIDs to front service
     syncLatestNodeIDList();
 }
@@ -329,11 +346,11 @@ void GatewayNodeManager::onRemoveNodeIDs(const P2pID& _p2pID)
 {
     NODE_MANAGER_LOG(INFO) << LOG_DESC("onRemoveNodeIDs")
                            << LOG_KV("p2pid", printShortP2pID(_p2pID));
+    if (decltype(m_p2pID2Seq)::accessor accessor; m_p2pID2Seq.find(accessor, _p2pID))
     {
-        // remove statusSeq info
-        m_p2pID2Seq.erase(_p2pID);
+        m_peersRouterTable->removeP2PID(_p2pID);
+        m_p2pID2Seq.erase(accessor);
     }
-    m_peersRouterTable->removeP2PID(_p2pID);
     // FIB-186 (vector D): notify the local front promptly without re-introducing the per-disconnect
     // sync flood. removeP2PID above updates the gateway's own routing table immediately; the
     // front's cached node-list is refreshed by syncLatestNodeIDList. Sync inline only on the first

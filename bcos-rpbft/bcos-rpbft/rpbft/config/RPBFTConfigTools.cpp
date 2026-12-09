@@ -120,8 +120,10 @@ void RPBFTConfigTools::updateShouldRotateSealers(
 
     // After the last batch of working consensus agreed on m_rotateInterval,
     // set m_shouldRotateConsensus to true to notify create rotate transaction
+    const auto epochBlockNum = m_epochBlockNum.load();
     if (isEpochSealerNumChanged ||
-        0 == (_ledgerConfig->blockNumber() + 1 - m_epochBlockNumEnableNumber) % m_epochBlockNum)
+        (epochBlockNum != 0 &&
+            (_ledgerConfig->blockNumber() + 1 - m_epochBlockNumEnableNumber) % epochBlockNum == 0))
     {
         setShouldRotateSealers(true);
     }
@@ -171,12 +173,13 @@ bool RPBFTConfigTools::shouldRotateSealers(protocol::BlockNumber _number) const
         return false;
     }
     // Cannot rotate if epoch configuration is invalid
-    if (m_epochBlockNum == 0)
+    const auto epochBlockNum = m_epochBlockNum.load();
+    if (epochBlockNum == 0)
     {
         return false;
     }
     // Check if current block is at rotation boundary
-    return (_number - m_epochBlockNumEnableNumber) % m_epochBlockNum == 0;
+    return (_number - m_epochBlockNumEnableNumber) % epochBlockNum == 0;
 }
 
 void RPBFTConfigTools::setShouldRotateSealers(bool _shouldRotateSealers)

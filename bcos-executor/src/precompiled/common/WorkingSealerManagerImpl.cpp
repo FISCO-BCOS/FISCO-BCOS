@@ -320,7 +320,8 @@ bool WorkingSealerManagerImpl::shouldRotate(const executor::TransactionExecutive
 
     auto epochBlockNumEntry = epochBlockInfo->getObject<ledger::SystemConfigEntry>();
     auto epochBlockNum = boost::lexical_cast<uint32_t>(std::get<0>(epochBlockNumEntry));
-    if ((blockContext.number() - std::get<1>(epochBlockNumEntry)) % epochBlockNum == 0)
+    if (epochBlockNum != 0 &&
+        (blockContext.number() - std::get<1>(epochBlockNumEntry)) % epochBlockNum == 0)
     {
         return true;
     }

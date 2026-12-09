@@ -2291,7 +2291,7 @@ generate_template_package()
 
     #local connected_nodes="[#P2P_CONNECTED_NODES]"
     # generate config for node
-    generate_config "${sm_mode}" "${node_dir}/config.ini" "${p2p_listen_ip}" "${p2p_listen_port}" "${rpc_listen_ip}" "${rpc_listen_port}" "true" "true" "false" "true"
+    generate_config "${sm_mode}" "${node_dir}/config.ini" "${p2p_listen_ip}" "${p2p_listen_port}" "${rpc_listen_ip}" "${rpc_listen_port}" "true" "true" "true" "true"
     # copy the p2p files
     LOG_INFO "* Generate the bootstrap file from ${connection_file_path}"
     cp ${connection_file_path} ${node_dir}

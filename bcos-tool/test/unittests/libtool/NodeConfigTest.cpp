@@ -42,7 +42,6 @@ BOOST_AUTO_TEST_CASE(defaultsAreReadableWithoutLoad)
     BOOST_CHECK_NO_THROW(cfg.txpoolLimit());
     BOOST_CHECK_NO_THROW(cfg.notifyWorkerNum());
     BOOST_CHECK_NO_THROW(cfg.verifierWorkerNum());
-    BOOST_CHECK_NO_THROW(cfg.checkBlockLimit());
     BOOST_CHECK_NO_THROW(cfg.blockLimit());
     BOOST_CHECK_NO_THROW(cfg.privateKeyPath());
     BOOST_CHECK_NO_THROW(cfg.hsmLibPath());
@@ -160,7 +159,6 @@ BOOST_AUTO_TEST_CASE(readOnlyAccessorsQueryableOnDefault)
     BOOST_CHECK_NO_THROW(cfg.checkTransactionSignature());
     BOOST_CHECK_NO_THROW(cfg.checkParallelConflict());
     BOOST_CHECK_NO_THROW(cfg.executorVersion());
-    BOOST_CHECK_NO_THROW(cfg.singlePointConsensus());
     BOOST_CHECK_NO_THROW(cfg.forceSender());
 }
 

@@ -66,6 +66,61 @@ BOOST_AUTO_TEST_CASE(ledgerConfigRejectsNonPositiveConsensusCounts)
 }
 
 
+BOOST_AUTO_TEST_CASE(rpbftGenesisRequiresAPositiveEpochBlockCount)
+{
+    const auto keyFactory = std::make_shared<bcos::crypto::KeyFactoryImpl>();
+    auto config =
+        fromIni("[consensus]\nconsensus_type=rpbft\nnode.0=" + std::string(128, 'a') + "\n");
+    LoaderProbe probe(keyFactory);
+    BOOST_CHECK_NO_THROW(probe.loadLedgerConfig(config));
+    BOOST_CHECK_EQUAL(probe.epochBlockNum(), bcos::ledger::DEFAULT_EPOCH_BLOCK_NUM);
+    for (const auto value : {"0", "-1", "4294967296", "invalid"})
+    {
+        config.put("consensus.epoch_block_num", value);
+        BOOST_CHECK_THROW(probe.loadLedgerConfig(config), InvalidConfig);
+    }
+    config.put("consensus.epoch_block_num", 1);
+    BOOST_CHECK_NO_THROW(probe.loadLedgerConfig(config));
+    BOOST_CHECK_EQUAL(probe.epochBlockNum(), 1);
+}
+
+BOOST_AUTO_TEST_CASE(genesisRequiresTheTotalConsensusVoteWeightToFit)
+{
+    const auto keyFactory = std::make_shared<bcos::crypto::KeyFactoryImpl>();
+    for (const auto consensusType : {"pbft", "rpbft"})
+    {
+        LoaderProbe probe(keyFactory);
+        auto config = fromIni(std::string("[consensus]\nconsensus_type=") + consensusType +
+                              "\nnode.0=" + std::string(128, 'a') + ":9223372036854775807" +
+                              "\nnode.1=" + std::string(128, 'b') + ":9223372036854775807" +
+                              "\nnode.2=" + std::string(128, 'c') + ":1\n");
+        BOOST_CHECK_NO_THROW(probe.loadLedgerConfig(config));
+        config.get_child("consensus")
+            .put(boost::property_tree::ptree::path_type("node.2", '/'),
+                std::string(128, 'c') + ":2");
+        BOOST_CHECK_THROW(probe.loadLedgerConfig(config), InvalidConfig);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(txPoolRequiresBlockLimitValidation)
+{
+    LoaderProbe probe;
+    BOOST_CHECK_NO_THROW(probe.loadTxPoolConfig(fromIni("[txpool]\ncheck_block_limit=true\n")));
+    BOOST_CHECK_THROW(
+        probe.loadTxPoolConfig(fromIni("[txpool]\ncheck_block_limit=false\n")), InvalidConfig);
+}
+
+BOOST_AUTO_TEST_CASE(experimentalConsensusCannotOverrideChainMembership)
+{
+    LoaderProbe probe;
+    BOOST_CHECK_NO_THROW(
+        probe.loadOthersConfig(fromIni("[experimental]\nsingle_point_consensus=false\n")));
+    BOOST_CHECK_THROW(
+        probe.loadOthersConfig(fromIni("[experimental]\nsingle_point_consensus=true\n")),
+        InvalidConfig);
+}
+
+
 BOOST_AUTO_TEST_CASE(txPoolConfigValidAndInvalid)
 {
     LoaderProbe a;

@@ -38,6 +38,7 @@ namespace gateway
 /// compressible messages (the sender checks the configured bound on the uncompressed size,
 /// while the wire-level decode bound only sees the compressed bytes).
 constexpr uint64_t MAX_MESSAGE_LENGTH = 32 * 1024 * 1024;
+inline constexpr size_t MAX_GATEWAY_UUID_LENGTH = 256;
 enum GroupType : uint16_t
 {
     // group with at-least one consensus node

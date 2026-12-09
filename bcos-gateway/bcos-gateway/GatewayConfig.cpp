@@ -199,6 +199,12 @@ std::string const& GatewayConfig::uuid() const
 
 void GatewayConfig::setUUID(std::string const& _uuid)
 {
+    if (_uuid.size() > MAX_GATEWAY_UUID_LENGTH)
+    {
+        BOOST_THROW_EXCEPTION(InvalidParameter() << errinfo_comment(
+                                  "p2p.uuid exceeds the maximum length of " +
+                                  std::to_string(MAX_GATEWAY_UUID_LENGTH) + " bytes"));
+    }
     m_uuid = _uuid;
 }
 
@@ -275,11 +281,6 @@ uint32_t GatewayConfig::maxMsgCountSendOneTime() const
 void GatewayConfig::setMaxSendMsgCount(uint32_t _maxSendMsgCount)
 {
     m_maxSendMsgCount = _maxSendMsgCount;
-}
-
-bool GatewayConfig::enableSSLVerify() const
-{
-    return m_enableSSLVerify;
 }
 
 bcos::crypto::Hash::Ptr const& GatewayConfig::hashImpl() const
@@ -539,22 +540,18 @@ void GatewayConfig::initP2PConfig(const boost::property_tree::ptree& _pt, bool _
       session_max_send_msg_count=
       thread_count=
       */
-    m_uuid = _pt.get<std::string>("p2p.uuid", "");
+    setUUID(_pt.get<std::string>("p2p.uuid", ""));
     if (_uuidRequired && m_uuid.empty())
     {
         BOOST_THROW_EXCEPTION(InvalidParameter() << errinfo_comment(
                                   "initP2PConfig: invalid uuid! Must be non-empty!"));
     }
     bool smSSL = _pt.get<bool>("p2p.sm_ssl", false);
-    auto defaultSslMode =
-        boost::asio::ssl::context_base::verify_peer | boost::asio::ssl::verify_fail_if_no_peer_cert;
-    // Note: currently not useful, use p2p.enable_ssl_verify to control whether to verify the
-    // certificate
-    // m_ssl_server_mode = _pt.get<int>("p2p.ssl_server_verify_mode", defaultSslMode);
-    // m_ssl_client_mode = _pt.get<int>("p2p.ssl_client_verify_mode", defaultSslMode);
-
-    // enable p2p ssl verify or not
-    m_enableSSLVerify = _pt.get<bool>("p2p.enable_ssl_verify", true);
+    if (!_pt.get<bool>("p2p.enable_ssl_verify", true))
+    {
+        BOOST_THROW_EXCEPTION(
+            InvalidParameter() << errinfo_comment("p2p.enable_ssl_verify must be enabled"));
+    }
     std::string listenIP = _pt.get<std::string>("p2p.listen_ip", "0.0.0.0");
 
     int listenPort = _pt.get<int>("p2p.listen_port", 30300);
@@ -651,8 +648,7 @@ void GatewayConfig::initP2PConfig(const boost::property_tree::ptree& _pt, bool _
                              << LOG_KV("p2p.max_connections_per_second", m_maxConnectionsPerSecond)
                              << LOG_KV("p2p.nodes_path", m_nodePath)
                              << LOG_KV("p2p.nodes_file", m_nodeFileName)
-                             << LOG_KV("p2p.readonly", m_readonly)
-                             << LOG_KV("p2p.enable_ssl_verify", m_enableSSLVerify);
+                             << LOG_KV("p2p.readonly", m_readonly);
 }
 
 // load p2p connected peers
