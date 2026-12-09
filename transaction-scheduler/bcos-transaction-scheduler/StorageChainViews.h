@@ -31,7 +31,7 @@ task::Task<std::optional<typename GlobalStateStorage::ViewType>> viewAtParent(
         co_return view;
     }
 
-    auto committed = storage.forkCommitted();
+    auto committed = storage.finalizedView();
     auto const parentNumber =
         co_await ledger::getBlockNumber(committed, parentHash, ledger::fromStorage);
     if (!parentNumber)

@@ -144,6 +144,36 @@ BOOST_AUTO_TEST_CASE(finalizePersistsToBackend)
     }());
 }
 
+BOOST_AUTO_TEST_CASE(finalizedViewIsPointInTime)
+{
+    task::syncWait([this]() -> task::Task<void> {
+        StateKey key{"test_table"sv, "snapshot_key"sv};
+        auto initial = multiLayerStorage.finalizedView();
+        initial.newMutable();
+        storage::Entry oldEntry;
+        oldEntry.set("old");
+        co_await storage2::writeOne(initial, key, oldEntry);
+        bcos::test::finalizeTreeLayer(multiLayerStorage, initial);
+
+        auto before = multiLayerStorage.finalizedView();
+        auto update = multiLayerStorage.finalizedView();
+        update.newMutable();
+        storage::Entry newEntry;
+        newEntry.set("new");
+        co_await storage2::writeOne(update, key, newEntry);
+        bcos::test::finalizeTreeLayer(multiLayerStorage, update);
+
+        auto oldValue = co_await storage2::readOne(before, key);
+        BOOST_REQUIRE(oldValue.has_value());
+        BOOST_CHECK_EQUAL(oldValue->get(), "old");
+        auto current = multiLayerStorage.finalizedView();
+        auto newValue = co_await storage2::readOne(current, key);
+        BOOST_REQUIRE(newValue.has_value());
+        BOOST_CHECK_EQUAL(newValue->get(), "new");
+        co_return;
+    }());
+}
+
 BOOST_AUTO_TEST_CASE(rangeMulti)
 {
     using MutableStorage = memory_storage::MemoryStorage<int, int,

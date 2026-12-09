@@ -52,11 +52,10 @@ private:
     GlobalStateStorage m_storage;
 };
 
-/// Fork a fresh LATEST view of a GlobalStateStorage and type-erase it into an AnyStorage
-/// handle that OWNS the view: the AnyStorage's erased reference points into the view, so the
-/// view must outlive the handle — the aliasing shared_ptr ties both to the same owner.
-/// eth_getStorageAt's latest-state path (NodeService::StateStorageProvider) uses this to get
-/// a consistent point-in-time snapshot per request (pending layers -> cache -> backend).
+/// Type-erase a state view into an AnyStorage handle that OWNS it: the erased reference
+/// points into the view, so the view must outlive the handle — the aliasing shared_ptr ties
+/// both to the same owner. eth_getStorageAt's latest-state path uses this to get a consistent
+/// point-in-time snapshot per request.
 template <class ViewType>
 std::shared_ptr<bcos::storage2::AnyStorage<executor_v1::StateKey, executor_v1::StateValue>>
 forkLatestStateView(ViewType view)
@@ -65,15 +64,13 @@ forkLatestStateView(ViewType view)
         std::move(view));
 }
 
-/// Fork a fresh COMMITTED view of a GlobalStateStorage (cache -> committed backend, NO
-/// in-flight pending layers) and type-erase it into an owning AnyStorage handle. The
-/// "latest" plane Ethereum semantics require: a state read tagged "latest" must not observe
-/// uncommitted block state, and must agree with the committed plane the ledger / scheduler
-/// serve. Operators who want the pending window visible can wire a fork() view instead.
+/// Return a finalized snapshot as an owning AnyStorage handle. A state read tagged
+/// "latest" must not observe unfinalized block state, and must agree with the finalized
+/// plane the ledger / scheduler serve.
 template <class Storage>
 std::shared_ptr<bcos::storage2::AnyStorage<executor_v1::StateKey, executor_v1::StateValue>>
-forkCommittedStateView(Storage& storage)
+finalizedStateView(Storage& storage)
 {
-    return forkLatestStateView(storage.forkCommitted());
+    return forkLatestStateView(storage.finalizedView());
 }
 }  // namespace bcos::initializer

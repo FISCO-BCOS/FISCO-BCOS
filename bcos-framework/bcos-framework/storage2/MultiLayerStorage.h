@@ -50,7 +50,6 @@ DERIVE_BCOS_EXCEPTION(UnexceptNotExistsValue);
 DERIVE_BCOS_EXCEPTION(UnknownStorageNodeError);
 DERIVE_BCOS_EXCEPTION(StorageNodeConflictError);
 DERIVE_BCOS_EXCEPTION(StaleStorageParentError);
-DERIVE_BCOS_EXCEPTION(PinnedStorageNodeError);
 DERIVE_BCOS_EXCEPTION(InvalidStorageFinalizationError);
 DERIVE_BCOS_EXCEPTION(StorageTreeInitializedError);
 
@@ -525,47 +524,10 @@ public:
     using NodeId = CheckpointName;
     using LayerPtr = std::shared_ptr<MutableStorageType>;
 
-    class NodeLease
-    {
-    public:
-        NodeLease() = default;
-        NodeLease(MultiLayerStorage* owner, NodeId id) : m_owner(owner), m_id(std::move(id)) {}
-        NodeLease(const NodeLease&) = delete;
-        NodeLease& operator=(const NodeLease&) = delete;
-        NodeLease(NodeLease&& other) noexcept
-          : m_owner(std::exchange(other.m_owner, nullptr)), m_id(std::move(other.m_id))
-        {}
-        NodeLease& operator=(NodeLease&& other) noexcept
-        {
-            if (this != &other)
-            {
-                reset();
-                m_owner = std::exchange(other.m_owner, nullptr);
-                m_id = std::move(other.m_id);
-            }
-            return *this;
-        }
-        ~NodeLease() { reset(); }
-
-        void reset() noexcept
-        {
-            if (m_owner)
-            {
-                m_owner->unpin(m_id);
-                m_owner = nullptr;
-            }
-        }
-
-    private:
-        MultiLayerStorage* m_owner = nullptr;
-        NodeId m_id{};
-    };
-
     struct ExecutionView
     {
         NodeId parent;
         uint64_t parentGeneration;
-        NodeLease lease;
         ViewType view;
     };
 
@@ -587,8 +549,11 @@ private:
     uint64_t m_generation = 0;
     std::unordered_map<NodeId, TreeNode> m_nodes;
     std::unordered_map<NodeId, std::unordered_set<NodeId>> m_children;
-    std::unordered_map<NodeId, std::size_t> m_pins;
     std::optional<ViewType> m_preFinalizeView;
+    // Keep the last pruned branch readable during the scheduler's publication window.
+    std::optional<ViewType> m_retiredView;
+    NodeId m_retiredRoot{};
+    std::unordered_map<NodeId, TreeNode> m_retiredNodes;
     std::mutex m_finalizeMutex;
     std::mutex m_treeMutex;
 
@@ -627,7 +592,12 @@ public:
     MultiLayerStorage(MultiLayerStorage&&) noexcept = default;
     MultiLayerStorage& operator=(const MultiLayerStorage&) = delete;
     MultiLayerStorage& operator=(MultiLayerStorage&&) noexcept = default;
-    ~MultiLayerStorage() noexcept = default;
+    ~MultiLayerStorage() noexcept
+    {
+        // Snapshot deleters reference the live backend, so views must be released first.
+        m_retiredView.reset();
+        m_preFinalizeView.reset();
+    }
 
     void initializeFinalized(const NodeId& id)
     {
@@ -637,12 +607,14 @@ public:
         {
             return;
         }
-        if (!m_nodes.empty() || !m_pins.empty())
+        if (!m_nodes.empty())
         {
             BOOST_THROW_EXCEPTION(StorageTreeInitializedError{});
         }
         m_finalized = id;
         m_children.clear();
+        m_retiredNodes.clear();
+        m_retiredView.reset();
         ++m_generation;
     }
 
@@ -676,14 +648,6 @@ public:
         return m_nodes.size();
     }
 
-    NodeLease pin(const NodeId& id)
-    {
-        std::unique_lock finalizeLock(m_finalizeMutex);
-        std::unique_lock treeLock(m_treeMutex);
-        pinLocked(id);
-        return NodeLease(this, id);
-    }
-
     ExecutionView forkMutable(const NodeId& parent)
     {
         std::unique_lock finalizeLock(m_finalizeMutex);
@@ -694,8 +658,7 @@ public:
             BOOST_THROW_EXCEPTION(UnknownStorageNodeError{});
         }
         view->newMutable();
-        pinLocked(parent);
-        return ExecutionView{parent, m_generation, NodeLease(this, parent), std::move(*view)};
+        return ExecutionView{parent, m_generation, std::move(*view)};
     }
 
     std::optional<ViewType> viewAt(const NodeId& id)
@@ -801,15 +764,21 @@ public:
         for (auto const& id : path)
         {
             std::vector<LayerPtr> layers;
+            std::unordered_map<NodeId, TreeNode> previousNodes;
+            NodeId previousFinalized;
             {
                 std::unique_lock treeLock(m_treeMutex);
+                m_retiredNodes.clear();
+                m_retiredView.reset();
+                previousNodes = m_nodes;
+                previousFinalized = m_finalized;
                 auto it = m_nodes.find(id);
                 if (it == m_nodes.end())
                 {
                     BOOST_THROW_EXCEPTION(InvalidStorageFinalizationError{});
                 }
                 layers = it->second.layers;
-                auto snapshot = forkCommittedSnapshot();
+                auto snapshot = backendSnapshot();
                 m_preFinalizeView.emplace(std::move(snapshot));
             }
 
@@ -871,6 +840,15 @@ public:
                 }
             }
             rebuildChildrenLocked();
+            for (auto const& pruned : report.pruned)
+            {
+                if (auto it = previousNodes.find(pruned); it != previousNodes.end())
+                {
+                    m_retiredNodes.emplace(pruned, std::move(it->second));
+                }
+            }
+            m_retiredRoot = previousFinalized;
+            m_retiredView = std::move(m_preFinalizeView);
             m_preFinalizeView.reset();
             ++m_generation;
         }
@@ -891,10 +869,6 @@ public:
         {
             BOOST_THROW_EXCEPTION(StorageNodeConflictError{});
         }
-        if (isPinnedLocked(id))
-        {
-            BOOST_THROW_EXCEPTION(PinnedStorageNodeError{});
-        }
         auto parent = it->second.parent;
         m_nodes.erase(it);
         eraseChildLocked(parent, id);
@@ -912,13 +886,6 @@ public:
             BOOST_THROW_EXCEPTION(UnknownStorageNodeError{});
         }
         auto discarded = descendantsLocked(id);
-        for (auto const& nodeId : discarded)
-        {
-            if (isPinnedLocked(nodeId))
-            {
-                BOOST_THROW_EXCEPTION(PinnedStorageNodeError{});
-            }
-        }
         auto parent = it->second.parent;
         std::vector<NodeId> result;
         result.reserve(discarded.size());
@@ -938,40 +905,11 @@ private:
         return id == m_finalized || m_nodes.contains(id);
     }
 
-    void pinLocked(const NodeId& id)
-    {
-        if (!containsLocked(id))
-        {
-            BOOST_THROW_EXCEPTION(UnknownStorageNodeError{});
-        }
-        ++m_pins[id];
-    }
-
-    bool isPinnedLocked(const NodeId& id) const
-    {
-        auto it = m_pins.find(id);
-        return it != m_pins.end() && it->second > 0;
-    }
-
-    void unpin(const NodeId& id)
-    {
-        std::unique_lock treeLock(m_treeMutex);
-        auto it = m_pins.find(id);
-        if (it == m_pins.end())
-        {
-            return;
-        }
-        if (--it->second == 0)
-        {
-            m_pins.erase(it);
-        }
-    }
-
     std::optional<ViewType> viewAtLocked(const NodeId& id)
     {
         if (!containsLocked(id))
         {
-            return std::nullopt;
+            return retiredViewAtLocked(id);
         }
         std::vector<TreeNode const*> chain;
         auto cursor = id;
@@ -992,8 +930,36 @@ private:
             auto const& nodeLayers = (*it)->layers;
             layers.insert(layers.end(), nodeLayers.begin(), nodeLayers.end());
         }
-        return forkChainSnapshot(
+        return makeLayeredView(
             std::move(layers), m_preFinalizeView ? std::addressof(*m_preFinalizeView) : nullptr);
+    }
+
+    std::optional<ViewType> retiredViewAtLocked(const NodeId& id)
+    {
+        if (!m_retiredView || !m_retiredNodes.contains(id))
+        {
+            return std::nullopt;
+        }
+        std::vector<TreeNode const*> chain;
+        auto cursor = id;
+        while (cursor != m_retiredRoot)
+        {
+            auto it = m_retiredNodes.find(cursor);
+            if (it == m_retiredNodes.end())
+            {
+                return std::nullopt;
+            }
+            chain.push_back(std::addressof(it->second));
+            cursor = it->second.parent;
+        }
+
+        std::vector<LayerPtr> layers;
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+        {
+            auto const& nodeLayers = (*it)->layers;
+            layers.insert(layers.end(), nodeLayers.begin(), nodeLayers.end());
+        }
+        return makeLayeredView(std::move(layers), std::addressof(*m_retiredView));
     }
 
     std::unordered_set<NodeId> descendantsLocked(const NodeId& id) const
@@ -1039,53 +1005,33 @@ private:
         }
     }
 
-public:
-    /// A fresh COMMITTED view (cache -> committed backend, NO in-flight pending layers).
-    /// The tree's mutable nodes stay invisible, matching the finalized read plane.
-    ViewType forkCommitted()
-    {
-        if constexpr (withCacheStorage)
-        {
-            return ViewType(&m_latestBackend, m_cacheStorage);
-        }
-        else
-        {
-            return ViewType(&m_latestBackend);
-        }
-    }
+private:
+    static_assert(
+        requires(std::remove_reference_t<OpenedStorage>& storage) { storage.readSnapshot(); },
+        "MultiLayerStorage requires point-in-time backend snapshots");
 
-    /// Borrow the same pinned backend as @p pinned, or capture the currently committed version.
-    ViewType forkCommittedSnapshot(ViewType* pinned = nullptr)
+    /// Borrow the same pinned backend as @p pinned, or capture the current backend version.
+    ViewType backendSnapshot(ViewType* pinned = nullptr)
     {
-        if constexpr (requires { m_latestBackend.readSnapshot(); })
+        auto& backend = pinned ? pinned->backendStorageRef() : m_latestBackend;
+        using SnapshotBackend = std::remove_reference_t<OpenedStorage>;
+        if constexpr (std::same_as<decltype(backend.readSnapshot()), SnapshotBackend>)
         {
-            auto& backend = pinned ? pinned->backendStorageRef() : m_latestBackend;
             return ViewType(backend.readSnapshot());
         }
         else
         {
-            return forkCommitted();
+            // A derived memory backend keeps its concrete type through its snapshot copy.
+            return ViewType(backend);
         }
     }
 
-    ViewType forkChainSnapshot(
+    ViewType makeLayeredView(
         std::vector<std::shared_ptr<MutableStorageType>> layers, ViewType* pinned = nullptr)
     {
-        return withLayers(forkCommittedSnapshot(pinned), std::move(layers));
+        return withLayers(backendSnapshot(pinned), std::move(layers));
     }
 
-    /// A view over the committed backend (and cache) plus an EXPLICIT ordered layer list.
-    /// @p layers is oldest first: layers.front() sits directly on the backend, layers.back()
-    /// is the newest and is read first. Null entries are skipped. This is the read/execute
-    /// view of one chain inside an unfinalized block tree: sibling branches keep their own
-    /// layers and are invisible to each other because only the requested ancestor chain is
-    /// stacked.
-    ViewType forkChain(std::vector<std::shared_ptr<MutableStorageType>> layers)
-    {
-        return withLayers(forkCommitted(), std::move(layers));
-    }
-
-private:
     static ViewType withLayers(
         ViewType view, std::vector<std::shared_ptr<MutableStorageType>> layers)
     {
@@ -1124,7 +1070,7 @@ public:
     /// canonicalize undo journal, is a follow-up (OpScheduler.h marks it so) and will
     /// pair this with writeCacheLayer: mergeFinalized merges into backend AND cache,
     /// so a failed batch must restore BOTH or the cache keeps half-applied canonical
-    /// state that forkCommitted()/finalizedView() read first).
+    /// state visible through the live backend/cache plane).
     task::Task<std::optional<Value>> readCacheLayer(Key key)
     {
         if constexpr (withCacheStorage)

@@ -16,7 +16,7 @@ BOOST_AUTO_TEST_SUITE(OpAdmissionStateTest)
 BOOST_AUTO_TEST_CASE(admissionReadsSelectedWindowHeadAndRewinds)
 {
     auto fixture = std::make_shared<op_engine_reorg::ReorgFixture>();
-    auto view = fixture->multiLayerStorage.forkCommitted();
+    auto view = fixture->multiLayerStorage.finalizedView();
     view.newMutable();
     auto putConfig = [&](std::string key, std::string value) {
         task::syncWait(
@@ -126,7 +126,7 @@ BOOST_AUTO_TEST_CASE(admissionReadsSelectedWindowHeadAndRewinds)
     }
 
     // Model a restored header whose identity disagrees with the height index.
-    auto committed = fixture->multiLayerStorage.forkCommitted();
+    auto committed = fixture->multiLayerStorage.finalizedView();
     auto block =
         task::syncWait(ledger::getBlockData(committed, 1, ledger::HEADER, *fixture->blockFactory));
     BOOST_REQUIRE(block && block->blockHeader());

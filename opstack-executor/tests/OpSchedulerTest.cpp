@@ -964,7 +964,7 @@ ViewType probeViewFor(Fixture& f, bcos::protocol::BlockHeader const& header)
         chain->newMutable();
         return std::move(*chain);
     }
-    auto view = f.multiLayerStorage.forkCommitted();
+    auto view = f.multiLayerStorage.finalizedView();
     view.newMutable();
     return view;
 }
@@ -1083,7 +1083,7 @@ BOOST_AUTO_TEST_CASE(CommitPersistsSevenLedgerTables)
     BOOST_CHECK_EQUAL(notifyCount, 0);
     // Admitted, not yet on disk: the rows live in the block's window layers only.
     {
-        auto pending = f.multiLayerStorage.forkCommitted();
+        auto pending = f.multiLayerStorage.finalizedView();
         auto row = bcos::task::syncWait(bcos::storage2::readOne(
             pending, StateKey{bcos::ledger::SYS_NUMBER_2_HASH,
                          boost::lexical_cast<std::string>(header->number())}));
@@ -1356,7 +1356,7 @@ BOOST_AUTO_TEST_CASE(WindowStateMachine)
     BOOST_CHECK(!f.scheduler->unfinalizedBlock(h2b).has_value());
     BOOST_CHECK(f.scheduler->unfinalizedBlock(h3).has_value());
     {
-        auto view = f.multiLayerStorage.forkCommitted();
+        auto view = f.multiLayerStorage.finalizedView();
         auto hashAt2 =
             bcos::task::syncWait(bcos::ledger::getBlockHash(view, 2, bcos::ledger::fromStorage));
         BOOST_REQUIRE(hashAt2.has_value());
@@ -2317,7 +2317,7 @@ BOOST_AUTO_TEST_CASE(PendingStorageAtReadsTheCanonicalHeadChain)
     BOOST_CHECK_EQUAL(pendingNonce(), "0");
     // Still nothing on disk.
     {
-        auto committed = f.multiLayerStorage.forkCommitted();
+        auto committed = f.multiLayerStorage.finalizedView();
         bcos::ledger::account::EVMAccount account(
             committed, kSender, bcos::ledger::account::AddressTableMode::Hex);
         auto nonce = bcos::task::syncWait(account.nonce());
@@ -2451,7 +2451,7 @@ bcos::u512 expectedRollupCost(L1BlockSlots const& slots, evmc::bytes_view envelo
 bcos::u512 priceAtHeader(Fixture& fixture, opeth::OpAdmissionRollupCost& rollupCost,
     bcos::protocol::BlockHeader const& header, bcos::bytesConstRef envelope, uint64_t gasLimit)
 {
-    auto view = fixture.multiLayerStorage.forkCommitted();
+    auto view = fixture.multiLayerStorage.finalizedView();
     using HistoricalBackend = bcos::scheduler_v1::HistoricalStateBackend<decltype(view)>;
     HistoricalBackend backend(
         view, header.stateRoot(), bcos::ledger::account::nodeAddressTableMode(), true);
@@ -3331,7 +3331,7 @@ BOOST_AUTO_TEST_CASE(VerifyRejectsMismatchedAnnouncedCommitments)
         // Every execute below fails by construction, so nothing ever pushes a view or commits:
         // the committed parent state stays stable across iterations and the probe stays valid.
         auto announced = makeHeader();
-        auto view = f.multiLayerStorage.forkCommitted();
+        auto view = f.multiLayerStorage.finalizedView();
         view.newMutable();
         auto const result = runExecutionProbe(f, view, *announced, rawTxBytes);
         BOOST_REQUIRE_EQUAL(result.receipts.size(), rawTxBytes.size());
@@ -3581,7 +3581,7 @@ BOOST_AUTO_TEST_CASE(adoptRejectsCommitmentMismatch)
 
     auto header = makeHeaderAt(1, bcos::u256(1'000'000'000));
     {
-        auto view = f.multiLayerStorage.forkCommitted();
+        auto view = f.multiLayerStorage.finalizedView();
         view.newMutable();
         auto const result = runExecutionProbe(f, view, *header, rawTxBytes);
         BOOST_REQUIRE_EQUAL(result.receipts.size(), rawTxBytes.size());
@@ -3627,7 +3627,7 @@ BOOST_AUTO_TEST_CASE(adoptRejectsHashMismatchWhenCommitmentsMatch)
 
     auto header = makeHeaderAt(1, bcos::u256(1'000'000'000));
     {
-        auto view = f.multiLayerStorage.forkCommitted();
+        auto view = f.multiLayerStorage.finalizedView();
         view.newMutable();
         auto const result = runExecutionProbe(f, view, *header, rawTxBytes);
         BOOST_REQUIRE_EQUAL(result.receipts.size(), rawTxBytes.size());

@@ -213,13 +213,13 @@ struct RollbackResult
 /// the apply is ONE MutableStorage batch merged via mergeFinalized. The caller must
 /// guarantee that no candidate nodes remain in the storage tree.
 ///
-/// @tparam GlobalStateStorage MultiLayerStorage-like: forkCommitted()/mergeFinalized()/
+/// @tparam GlobalStateStorage MultiLayerStorage-like: finalizedView()/mergeFinalized()/
 ///         MutableStorage
 template <class GlobalStateStorage>
 task::Task<RollbackResult> rollbackCommittedChain(
     GlobalStateStorage& globalStateStorage, protocol::BlockNumber targetNumber, int64_t reorgWindow)
 {
-    auto committed = globalStateStorage.forkCommitted();
+    auto committed = globalStateStorage.finalizedView();
     auto const head = co_await ledger::getCurrentBlockNumber(committed, ledger::fromStorage);
     if (targetNumber < 0 || targetNumber >= head)
     {

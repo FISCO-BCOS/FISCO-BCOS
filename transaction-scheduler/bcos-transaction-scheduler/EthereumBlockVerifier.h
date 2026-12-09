@@ -1485,7 +1485,7 @@ private:
         typename ledger::mpt::CommitObserver::StateRootLookup stateRootAt =
             [&globalStateStorage, this](
                 protocol::BlockNumber number) -> task::Task<std::optional<bcos::h256>> {
-            auto committed = globalStateStorage.forkCommitted();
+            auto committed = globalStateStorage.finalizedView();
             auto block = co_await ledger::getBlockData(
                 committed, number, ledger::HEADER, m_blockFactory.get());
             if (!block || !block->blockHeader())
@@ -1495,7 +1495,7 @@ private:
             co_return std::make_optional(block->blockHeader()->stateRoot());
         };
         co_await m_commitObserver->coOnRollback(result.newHead, std::move(stateRootAt));
-        auto committed = globalStateStorage.forkCommitted();
+        auto committed = globalStateStorage.finalizedView();
         auto const finalizedHash =
             co_await ledger::getBlockHash(committed, result.newHead, ledger::fromStorage);
         if (finalizedHash)

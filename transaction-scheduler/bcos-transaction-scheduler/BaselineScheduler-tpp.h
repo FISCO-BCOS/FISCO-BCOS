@@ -253,23 +253,33 @@ template <class MultiLayerStorage, class Executor, class SchedulerImpl, class Le
 typename MultiLayerStorage::ViewType
 BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::pendingView(bool makeMutable)
 {
-    std::vector<std::shared_ptr<typename MultiLayerStorage::MutableStorage>> layers;
+    std::optional<typename MultiLayerStorage::NodeId> parent;
     {
         std::unique_lock resultsLock(m_resultsMutex);
-        for (auto it = m_results.rbegin(); it != m_results.rend(); ++it)
+        if (!m_results.empty())
         {
-            if ((*it)->m_state)
-            {
-                layers.push_back((*it)->m_state);
-            }
+            parent = m_results.front()->m_executedBlockHeader->hash();
         }
     }
-    auto view = m_multiLayerStorage.get().forkChainSnapshot(std::move(layers));
+
+    std::optional<typename MultiLayerStorage::ViewType> view;
+    if (parent)
+    {
+        view = m_multiLayerStorage.get().viewAt(*parent);
+        if (!view)
+        {
+            BOOST_THROW_EXCEPTION(storage2::UnknownStorageNodeError{});
+        }
+    }
+    else
+    {
+        view.emplace(m_multiLayerStorage.get().finalizedView());
+    }
     if (makeMutable)
     {
-        view.newMutable();
+        view->newMutable();
     }
-    return view;
+    return std::move(*view);
 }
 
 template <class MultiLayerStorage, class Executor, class SchedulerImpl, class Ledger>
@@ -455,6 +465,13 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coExecute
                 .m_state = view.m_mutableStorage,
                 .m_executeMs = static_cast<int64_t>(current() - now)});
 
+        auto const parentHash = executeResult->m_block->blockHeader()->parentInfo().blockHash;
+        if (!m_multiLayerStorage.get().contains(parentHash))
+        {
+            m_multiLayerStorage.get().initializeFinalized(parentHash);
+        }
+        m_multiLayerStorage.get().attach(
+            executeResult->m_executedBlockHeader->hash(), parentHash, {executeResult->m_state});
         {
             std::unique_lock resultsLock(m_resultsMutex);
             assert(m_results.size() < MAX_PENDING_RESULTS);
@@ -645,8 +662,20 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
             {
                 m_multiLayerStorage.get().initializeFinalized(parentHash);
             }
-            m_multiLayerStorage.get().attach(
-                header->hash(), parentHash, {result->m_state, prewriteStorage});
+            if (m_multiLayerStorage.get().contains(header->hash()))
+            {
+                if (!result->m_prewriteAttached)
+                {
+                    m_multiLayerStorage.get().appendLayer(header->hash(), prewriteStorage);
+                    result->m_prewriteAttached = true;
+                }
+            }
+            else
+            {
+                m_multiLayerStorage.get().attach(
+                    header->hash(), parentHash, {result->m_state, prewriteStorage});
+                result->m_prewriteAttached = true;
+            }
             co_await m_multiLayerStorage.get().finalizeUpTo(header->hash());
         }
 
@@ -987,7 +1016,7 @@ void BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::trac
                 // traced dispatch performs cancellation before every opcode.
                 static_cast<evmone::VM*>(vm.get_raw_pointer())->add_tracer(std::move(collector));
 
-                auto view = self->m_multiLayerStorage.get().forkCommitted();
+                auto view = self->m_multiLayerStorage.get().finalizedView();
                 auto receipt = co_await ledger::getReceipt(view, hash, self->m_blockFactory.get());
                 if (!receipt)
                 {
@@ -1017,7 +1046,8 @@ void BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::trac
                 if (calculateEthereumTransactionRoot(*block) != ethHeader.txsRoot)
                     throw std::runtime_error(
                         "transaction body does not match target block commitment; retry");
-                auto canonical = co_await ledger::getBlockHash(view, number, ledger::fromStorage);
+                auto canonical = co_await ledger::getBlockHash(
+                    self->m_multiLayerStorage.get().latestBackend(), number, ledger::fromStorage);
                 if (!canonical || *canonical != targetBlockHash)
                     throw std::runtime_error(
                         "canonical chain changed during transaction tracing; retry");
@@ -1100,9 +1130,8 @@ void BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::trac
                 }
                 if (!found || !tracer->result())
                     throw std::runtime_error("transaction body unavailable in canonical block");
-                auto finalView = self->m_multiLayerStorage.get().forkCommitted();
-                auto finalCanonical =
-                    co_await ledger::getBlockHash(finalView, number, ledger::fromStorage);
+                auto finalCanonical = co_await ledger::getBlockHash(
+                    self->m_multiLayerStorage.get().latestBackend(), number, ledger::fromStorage);
                 if (!finalCanonical || *finalCanonical != targetBlockHash)
                     throw std::runtime_error(
                         "canonical chain changed during transaction tracing; retry");

@@ -14,7 +14,7 @@
  *  limitations under the License.
  *
  * @file TestMultiLayerStorageForkChain.cpp
- * @brief MultiLayerStorage::forkChain — explicit ancestor-chain views (unfinalized window)
+ * @brief MultiLayerStorage::viewAt — versioned tree-node views
  */
 
 #include "StorageTreeTestUtils.h"
@@ -141,6 +141,11 @@ BOOST_FIXTURE_TEST_SUITE(TestMultiLayerStorageForkChain, ForkChainFixture)
 // is read through where the newer one is silent, and the backend sits under both.
 BOOST_AUTO_TEST_CASE(layerOrderNewestWins)
 {
+    auto const finalized = h256(10);
+    auto const ordered = h256(11);
+    auto const reversed = h256(12);
+    auto const withNull = h256(13);
+    multiLayerStorage.initializeFinalized(finalized);
     {
         auto seed = multiLayerStorage.finalizedView();
         seed.newMutable();
@@ -155,44 +160,49 @@ BOOST_AUTO_TEST_CASE(layerOrderNewestWins)
         task::syncWait(storage2::writeOne(seed, StateKey{"t"sv, "x"sv}, std::move(shadowed)));
         bcos::test::finalizeTreeLayer(multiLayerStorage, seed);
     }
+    auto const backendTip = multiLayerStorage.finalizedTip();
     auto b1 = layerWith("k"sv, "b1"sv);
     auto b2 = layerWith("k"sv, "b2"sv);
     auto b1Only = layerWith("x"sv, "b1x"sv);
 
-    auto view = multiLayerStorage.forkChain({b1Only, b1, b2});
+    multiLayerStorage.attach(ordered, backendTip, {b1Only, b1, b2});
+    auto view = multiLayerStorage.viewAt(ordered).value();
     BOOST_CHECK_EQUAL(readRow(view, "k"sv).value_or("<none>"), "b2");
     BOOST_CHECK_EQUAL(readRow(view, "x"sv).value_or("<none>"), "b1x");
     BOOST_CHECK_EQUAL(readRow(view, "b"sv).value_or("<none>"), "backend-only");
 
-    // Reversed order flips the winner: the caller owns the ordering.
-    auto reversed = multiLayerStorage.forkChain({b2, b1});
-    BOOST_CHECK_EQUAL(readRow(reversed, "k"sv).value_or("<none>"), "b1");
+    multiLayerStorage.attach(reversed, backendTip, {b2, b1});
+    auto reversedView = multiLayerStorage.viewAt(reversed).value();
+    BOOST_CHECK_EQUAL(readRow(reversedView, "k"sv).value_or("<none>"), "b1");
 
-    // A null entry is skipped rather than dereferenced.
-    auto withNull = multiLayerStorage.forkChain({b1, nullptr, b2});
-    BOOST_CHECK_EQUAL(readRow(withNull, "k"sv).value_or("<none>"), "b2");
+    multiLayerStorage.attach(withNull, backendTip, {b1, nullptr, b2});
+    auto nullView = multiLayerStorage.viewAt(withNull).value();
+    BOOST_CHECK_EQUAL(readRow(nullView, "k"sv).value_or("<none>"), "b2");
 }
 
-// Two sibling chains over the same parent: each chain's view sees its own layer and the
-// shared parent, never the sibling's writes.
 BOOST_AUTO_TEST_CASE(siblingLayersStayIsolated)
 {
-    auto parent = layerWith("p"sv, "parent"sv);
-    auto siblingA = layerWith("s"sv, "a"sv);
-    auto siblingB = layerWith("s"sv, "b"sv);
+    auto const finalized = h256(20);
+    auto const parentId = h256(21);
+    auto const a = h256(22);
+    auto const b = h256(23);
+    multiLayerStorage.initializeFinalized(finalized);
+    multiLayerStorage.attach(parentId, finalized, {layerWith("p"sv, "parent"sv)});
+    multiLayerStorage.attach(a, parentId, {layerWith("s"sv, "a"sv)});
+    multiLayerStorage.attach(b, parentId, {layerWith("s"sv, "b"sv)});
 
-    auto viewA = multiLayerStorage.forkChain({parent, siblingA});
-    auto viewB = multiLayerStorage.forkChain({parent, siblingB});
+    auto viewA = multiLayerStorage.viewAt(a).value();
+    auto viewB = multiLayerStorage.viewAt(b).value();
     BOOST_CHECK_EQUAL(readRow(viewA, "s"sv).value_or("<none>"), "a");
     BOOST_CHECK_EQUAL(readRow(viewB, "s"sv).value_or("<none>"), "b");
     BOOST_CHECK_EQUAL(readRow(viewA, "p"sv).value_or("<none>"), "parent");
     BOOST_CHECK_EQUAL(readRow(viewB, "p"sv).value_or("<none>"), "parent");
 
-    auto committed = multiLayerStorage.forkChain({});
+    auto committed = multiLayerStorage.finalizedView();
     BOOST_CHECK(!readRow(committed, "s"sv).has_value());
     BOOST_CHECK(!readRow(committed, "p"sv).has_value());
 
-    auto viewC = multiLayerStorage.forkChain({parent, siblingA});
+    auto viewC = multiLayerStorage.viewAt(a).value();
     viewC.newMutable();
     storage::Entry entry;
     entry.set(std::string("c"));
@@ -303,7 +313,7 @@ BOOST_AUTO_TEST_CASE(treeAppendLayerAffectsOnlyNewViews)
         readRow(multiLayerStorage.latestBackend(), "shared").value(), "finalized-metadata");
 }
 
-BOOST_AUTO_TEST_CASE(treeDiscardHonoursPins)
+BOOST_AUTO_TEST_CASE(treeDiscardKeepsExistingViewsUsable)
 {
     auto const finalized = h256(130);
     auto const a = h256(131);
@@ -315,20 +325,19 @@ BOOST_AUTO_TEST_CASE(treeDiscardHonoursPins)
     multiLayerStorage.attach(b, finalized, {layerWith("b", "1")});
 
     BOOST_CHECK_THROW(multiLayerStorage.discardLeaf(a), StorageNodeConflictError);
-    auto lease = multiLayerStorage.pin(b);
-    BOOST_CHECK_THROW(multiLayerStorage.discardBranch(b), PinnedStorageNodeError);
-    lease.reset();
     auto discarded = multiLayerStorage.discardBranch(b);
     BOOST_REQUIRE_EQUAL(discarded.size(), 1U);
     BOOST_CHECK_EQUAL(discarded.front(), b);
     BOOST_CHECK(!multiLayerStorage.viewAt(b).has_value());
 
     auto execution = multiLayerStorage.forkMutable(a);
-    BOOST_CHECK_THROW(multiLayerStorage.discardBranch(a), PinnedStorageNodeError);
-    execution.lease.reset();
-    execution.view = multiLayerStorage.viewAt(a).value();
+    auto descendant = multiLayerStorage.viewAt(a2).value();
     discarded = multiLayerStorage.discardBranch(a);
     BOOST_CHECK_EQUAL(discarded.size(), 2U);
+    BOOST_CHECK(!multiLayerStorage.viewAt(a).has_value());
+    BOOST_CHECK_EQUAL(readRow(execution.view, "a").value(), "1");
+    BOOST_CHECK_EQUAL(readRow(descendant, "a").value(), "1");
+    BOOST_CHECK_EQUAL(readRow(descendant, "a2").value(), "1");
 }
 
 BOOST_AUTO_TEST_CASE(treeRejectsStaleExecutionParent)

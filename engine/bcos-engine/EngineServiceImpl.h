@@ -616,7 +616,7 @@ private:
             // Hash the reconstructed header under the chain's per-block fork, not the
             // Engine API method version: V4 on a CANCUN block must not stamp
             // requestsHash (that answers INVALID_BLOCK_HASH for an honest payload).
-            auto view = m_globalStateStorage.get().forkCommitted();
+            auto view = m_globalStateStorage.get().finalizedView();
             ledger::LedgerConfig missLedgerConfig;
             auto const blockNumber = request.executionPayload.blockNumber;
             auto const parentNumber = blockNumber > 0 ? blockNumber - 1 : 0;
@@ -860,7 +860,7 @@ private:
         // The block's transactions are executed now: drop them from the pool so the sender's
         // pending-cost budget stops charging for them before the next build prunes.
         {
-            auto committed = m_globalStateStorage.get().forkCommitted();
+            auto committed = m_globalStateStorage.get().finalizedView();
             m_memPool.get().remove(committed);
         }
 

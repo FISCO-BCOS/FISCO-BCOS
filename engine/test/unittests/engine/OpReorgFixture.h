@@ -422,20 +422,20 @@ struct ReorgFixture
 
     bcos::u256 backendBalance()
     {
-        auto view = multiLayerStorage.forkCommitted();
+        auto view = multiLayerStorage.finalizedView();
         return balanceIn(view);
     }
 
     bcos::protocol::BlockNumber backendNumber()
     {
-        auto view = multiLayerStorage.forkCommitted();
+        auto view = multiLayerStorage.finalizedView();
         return bcos::task::syncWait(
             bcos::ledger::getCurrentBlockNumber(view, bcos::ledger::fromStorage));
     }
 
     bool backendHasTx(bcos::h256 const& txHash)
     {
-        auto view = multiLayerStorage.forkCommitted();
+        auto view = multiLayerStorage.finalizedView();
         auto entry = bcos::task::syncWait(bcos::storage2::readOne(
             view, StateKey{bcos::ledger::SYS_HASH_2_TX,
                       std::string(bcos::concepts::bytebuffer::toView(txHash))}));

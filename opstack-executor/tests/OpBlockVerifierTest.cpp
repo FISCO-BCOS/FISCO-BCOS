@@ -5,7 +5,7 @@
 // OpBlockVerifier.h). Every case assembles a devp2p::sync::Block whose announced header
 // commitments come from a probe that runs the verifier's OWN shared stages
 // (preBlockOpEthSteps → SchedulerSerialImpl(serial=true) → finalizeOpEthBlockResult +
-// ledger::mpt::computeMptStateDelta) on a forkCommitted view, so a valid block is equal by
+// ledger::mpt::computeMptStateDelta) on a finalizedView, so a valid block is equal by
 // construction and the mismatch cases flip exactly one announced field.
 //
 //  1. IsthmusBlockVerifiesAndCommits — deposit + eip1559; six-way + seal-output commitments
@@ -372,13 +372,13 @@ void fillCommitments(bcos::protocol::EthBlockHeaderData& d, opeth::OpEthBlockCom
     }
 }
 
-/// Drive the verifier's OWN shared stages on a discarded forkCommitted view and return the
+/// Drive the verifier's OWN shared stages on a discarded finalizedView and return the
 /// executed commitments. A valid block's announced header is back-filled from this probe, so the
 /// verifier's comparison is equal by construction; the mismatch cases flip one field afterwards.
 opeth::OpEthBlockCommitments probeCommitments(VerifierFixture& f,
     bcos::protocol::EthBlockHeaderData const& ethHeader, std::vector<bcos::bytes> const& rawTxBytes)
 {
-    auto view = f.multiLayerStorage.forkCommitted();
+    auto view = f.multiLayerStorage.finalizedView();
     view.newMutable();
     auto const number = ethHeader.number;
     // The p2p header timestamp is SECONDS (EthBlockHeaderData keeps the Ethereum RLP domain) —

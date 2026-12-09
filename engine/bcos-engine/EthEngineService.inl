@@ -81,7 +81,7 @@ task::Task<ForkchoiceUpdatedResult> EthEngineService<MemPoolType, GlobalStateSto
         co_await scheduler_v1::viewAtParent(m_globalStateStorage, forkchoiceState.headBlockHash);
     if (!headView && m_externalPayloadVerifier && m_globalStateStorage.empty())
     {
-        auto committed = m_globalStateStorage.forkCommitted();
+        auto committed = m_globalStateStorage.finalizedView();
         if (co_await bcos::ledger::getBlockNumber(
                 committed, forkchoiceState.headBlockHash, bcos::ledger::fromStorage))
         {
@@ -701,7 +701,7 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
     }
     if (miss != NewPayloadMiss::None)
     {
-        auto view = m_globalStateStorage.forkCommitted();
+        auto view = m_globalStateStorage.finalizedView();
         ledger::LedgerConfig missLedgerConfig;
         auto const blockNumber = request.executionPayload.blockNumber;
         auto const parentNumber = blockNumber > 0 ? blockNumber - 1 : 0;
@@ -825,7 +825,7 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
     // window, so there is nothing to capture.
     auto const reorgWindow =
         m_externalPayloadVerifier ? m_externalPayloadVerifier->reorgWindow() : 0;
-    if constexpr (requires { m_globalStateStorage.forkCommitted(); })
+    if constexpr (requires { m_globalStateStorage.finalizedView(); })
     {
         if (localArtifact && localView && reorgWindow > 0)
         {

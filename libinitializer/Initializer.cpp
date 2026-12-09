@@ -2111,7 +2111,7 @@ Initializer::stateStorageProvider()
         // scheduler) — Ethereum's "latest = last committed block". A fork() view (which
         // exposes in-flight uncommitted layers) stays available as an explicit opt-in for
         // operators who want the pending window visible.
-        return forkCommittedStateView(storageInitializer->storage());
+        return finalizedStateView(storageInitializer->storage());
     };
 }
 

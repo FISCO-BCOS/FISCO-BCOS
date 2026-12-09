@@ -34,6 +34,7 @@
 #include <boost/multi_index_container.hpp>
 #include <boost/throw_exception.hpp>
 #include <concepts>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <type_traits>
@@ -104,7 +105,27 @@ public:
             m_maxCapacity = capacity;
         }
     }
-    MemoryStorage(const MemoryStorage&) = default;
+    MemoryStorage(const MemoryStorage& other)
+      : MemoryStorage(static_cast<unsigned>(other.m_buckets.size()))
+    {
+        std::vector<std::unique_ptr<Lock>> locks;
+        locks.reserve(other.m_buckets.size());
+        for (auto& bucket : const_cast<MemoryStorage&>(other).m_buckets)
+        {
+            locks.emplace_back(std::make_unique<Lock>(bucket.mutex, false));
+        }
+
+        if constexpr (withLRU)
+        {
+            m_maxCapacity = other.m_maxCapacity;
+        }
+        for (auto index = 0U; index < other.m_buckets.size(); ++index)
+        {
+            auto& bucket = other.m_buckets[index];
+            m_buckets[index].container = bucket.container;
+            m_buckets[index].capacity = bucket.capacity;
+        }
+    }
     MemoryStorage(MemoryStorage&&) noexcept = default;
     MemoryStorage& operator=(const MemoryStorage&) = default;
     MemoryStorage& operator=(MemoryStorage&&) noexcept = default;
@@ -169,6 +190,9 @@ public:
     {
         m_maxCapacity = capacity;
     }
+
+    // The copy constructor locks every source bucket, producing one point-in-time view.
+    MemoryStorage readSnapshot() { return MemoryStorage(*this); }
 
     void clear()
     {

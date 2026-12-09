@@ -71,7 +71,6 @@ struct GateMergeStorage
     // Mirror of the inner tree's candidate-node count for commit retry assertions.
     std::atomic<int> candidateCount{0};
 
-    ViewType forkCommitted() { return inner.forkCommitted(); }
     bool contains(bcos::h256 const& id) { return inner.contains(id); }
     bool empty() { return inner.empty(); }
     std::size_t size() { return inner.size(); }

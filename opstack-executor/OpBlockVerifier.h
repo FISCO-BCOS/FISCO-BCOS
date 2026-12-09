@@ -412,7 +412,7 @@ public:
         //    direct child
         //    of the ledger head this call commits on top of. The view is purely local until
         //    step 8's attach, so throwing here discards it with zero state pollution.
-        auto view = m_multiLayerStorage->forkCommitted();
+        auto view = m_multiLayerStorage->finalizedView();
         view.newMutable();
         auto const currentNumber =
             co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
