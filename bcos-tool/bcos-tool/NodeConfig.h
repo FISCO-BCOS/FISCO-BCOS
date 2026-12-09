@@ -123,7 +123,6 @@ public:
     // the txpool configurations
     size_t txpoolLimit() const;
     int64_t txsExpirationTime() const;
-    bool checkBlockLimit() const;
 
     bool smCryptoType() const;
     std::string const& chainId() const;
@@ -454,7 +453,6 @@ public:
     /// [executor] eest_replay_mode. Node-local and NOT part of the genesis config: it changes
     /// which checks admission runs on this node, never what the chain agrees on.
     bool eestReplayMode() const { return m_eestReplayMode; }
-    bool singlePointConsensus() const;
     const bytes& forceSender() const;
 
     ledger::GenesisConfig const& genesisConfig() const;
@@ -541,7 +539,6 @@ private:
     // txpool related configuration
     size_t m_txpoolLimit{};
     int64_t m_txsExpirationTime{};
-    bool m_checkBlockLimit = true;
     // permit txs from free node or not
     bool m_enableTxsFromFreeNode = false;
     // pre-store backpressure tunables
@@ -768,7 +765,6 @@ private:
     // experimental
     bool m_checkTransactionSignature = true;
     bool m_eestReplayMode = false;
-    bool m_singlePointConsensus = false;
     bytes m_forceSender;
 
     std::vector<std::string> m_deadConfigKeys;

@@ -41,7 +41,6 @@ BOOST_AUTO_TEST_CASE(defaultsAreReadableWithoutLoad)
     BOOST_CHECK_NO_THROW(cfg.txpoolLimit());
     // notifyWorkerNum() / verifierWorkerNum() were removed with the per-module worker-pool knobs
     // (thread_pool.io_thread_count now sizes the shared pool), so there is nothing to probe here.
-    BOOST_CHECK_NO_THROW(cfg.checkBlockLimit());
     BOOST_CHECK_NO_THROW(cfg.blockLimit());
     BOOST_CHECK_NO_THROW(cfg.privateKeyPath());
     BOOST_CHECK_NO_THROW(cfg.hsmLibPath());
@@ -150,7 +149,6 @@ BOOST_AUTO_TEST_CASE(readOnlyAccessorsQueryableOnDefault)
     BOOST_CHECK_NO_THROW(cfg.genesisConfig());
     BOOST_CHECK_NO_THROW(cfg.checkTransactionSignature());
     BOOST_CHECK_NO_THROW(cfg.executorVersion());
-    BOOST_CHECK_NO_THROW(cfg.singlePointConsensus());
     BOOST_CHECK_NO_THROW(cfg.forceSender());
     BOOST_CHECK(!cfg.enableLegacySmCertChain());
 }
