@@ -257,6 +257,10 @@ public:
         auto blockHeader = block->blockHeader();
         blockHeader->setNumber(number);
         blockHeader->setVersion(blockVersion);
+        if (lastExecutedHeader)
+        {
+            blockHeader->setParentInfo({lastExecutedHeader->number(), lastExecutedHeader->hash()});
+        }
         blockHeader->calculateHash(*hashImpl);
         // Ethereum-lane blocks must carry an EIP-2718 transaction: finishExecute commits the
         // txsRoot over the wire bytes (calculateEthereumTransactionRoot), which throws on a
@@ -280,6 +284,10 @@ public:
                 execError = std::move(error);
                 executedHeader = std::move(header);
             });
+        if (!execError && executedHeader)
+        {
+            lastExecutedHeader = executedHeader;
+        }
         return {std::move(execError), std::move(executedHeader)};
     }
 
@@ -409,6 +417,7 @@ public:
     crypto::Hash::Ptr hashImpl = std::make_shared<crypto::Keccak256>();
 
     std::map<protocol::BlockNumber, std::vector<MWRowOp>> plan;
+    protocol::BlockHeader::Ptr lastExecutedHeader;
     bcos::test::sharedmock::SharedMockScheduler mockScheduler;
     fakeit::Mock<ledger::LedgerInterface> mockLedger;
     fakeit::Mock<txpool::TxPoolInterface> mockTxPool;

@@ -26,9 +26,12 @@ template <class GlobalStateStorage>
 task::Task<std::optional<typename GlobalStateStorage::ViewType>> viewAtParent(
     GlobalStateStorage& storage, bcos::crypto::HashType const& parentHash)
 {
-    if (auto view = storage.viewAt(parentHash))
+    if (storage.contains(parentHash))
     {
-        co_return view;
+        if (auto view = storage.viewAt(parentHash))
+        {
+            co_return view;
+        }
     }
 
     auto committed = storage.finalizedView();

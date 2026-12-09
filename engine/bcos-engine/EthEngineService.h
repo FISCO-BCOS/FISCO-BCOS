@@ -232,6 +232,13 @@ public:
     /// branch below keeps its historical behavior.
     task::Task<PayloadStatus> newPayloadExternal(const NewPayloadRequest& request);
 
+    std::optional<TrackedHeadBlock> trackedHead() const { return m_tracker.trackedHead(); }
+    std::pair<std::optional<TrackedHeadBlock>, std::optional<TrackedHeadBlock>> trackedHeadAndSafe()
+        const
+    {
+        return m_tracker.headAndSafe();
+    }
+
     std::optional<bcos::protocol::BlockNumber> getSafeBlockNumber() const
     {
         return m_tracker.safeBlockNumber();

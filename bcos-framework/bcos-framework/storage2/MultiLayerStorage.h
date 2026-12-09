@@ -667,6 +667,20 @@ public:
         return viewAtLocked(id);
     }
 
+    std::optional<std::vector<LayerPtr>> layersAt(const NodeId& id)
+    {
+        std::unique_lock treeLock(m_treeMutex);
+        if (auto it = m_nodes.find(id); it != m_nodes.end())
+        {
+            return it->second.layers;
+        }
+        if (auto it = m_retiredNodes.find(id); it != m_retiredNodes.end())
+        {
+            return it->second.layers;
+        }
+        return std::nullopt;
+    }
+
     ViewType finalizedView()
     {
         std::unique_lock treeLock(m_treeMutex);
@@ -768,8 +782,6 @@ public:
             NodeId previousFinalized;
             {
                 std::unique_lock treeLock(m_treeMutex);
-                m_retiredNodes.clear();
-                m_retiredView.reset();
                 previousNodes = m_nodes;
                 previousFinalized = m_finalized;
                 auto it = m_nodes.find(id);
@@ -823,6 +835,7 @@ public:
             report.finalizedTip = id;
             auto survivors = descendantsLocked(id);
             survivors.erase(id);
+            std::vector<NodeId> pruned;
             for (auto it = m_nodes.begin(); it != m_nodes.end();)
             {
                 auto nodeId = it->first;
@@ -830,7 +843,7 @@ public:
                 {
                     if (nodeId != id)
                     {
-                        report.pruned.push_back(std::move(nodeId));
+                        pruned.push_back(std::move(nodeId));
                     }
                     it = m_nodes.erase(it);
                 }
@@ -840,16 +853,21 @@ public:
                 }
             }
             rebuildChildrenLocked();
-            for (auto const& pruned : report.pruned)
+            if (!pruned.empty())
             {
-                if (auto it = previousNodes.find(pruned); it != previousNodes.end())
+                m_retiredNodes.clear();
+                for (auto const& prunedId : pruned)
                 {
-                    m_retiredNodes.emplace(pruned, std::move(it->second));
+                    if (auto it = previousNodes.find(prunedId); it != previousNodes.end())
+                    {
+                        m_retiredNodes.emplace(prunedId, std::move(it->second));
+                    }
                 }
+                m_retiredRoot = previousFinalized;
+                m_retiredView = std::move(m_preFinalizeView);
             }
-            m_retiredRoot = previousFinalized;
-            m_retiredView = std::move(m_preFinalizeView);
             m_preFinalizeView.reset();
+            report.pruned.insert(report.pruned.end(), pruned.begin(), pruned.end());
             ++m_generation;
         }
         co_return report;

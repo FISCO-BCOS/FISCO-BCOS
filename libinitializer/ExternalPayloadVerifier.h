@@ -112,6 +112,15 @@ public:
         co_return co_await m_verifier->finalizeUpTo(storage, target);
     }
 
+    void attachPending(GlobalStateStorage& storage, bcos::protocol::BlockNumber number,
+        bcos::crypto::HashType const& blockHash, bcos::crypto::HashType const& parentHash,
+        std::vector<typename GlobalStateStorage::LayerPtr> layers,
+        std::shared_ptr<const ledger::mpt::MPTDeltaLayer> delta) override
+    {
+        m_verifier->attachPending(
+            storage, number, blockHash, parentHash, std::move(layers), std::move(delta));
+    }
+
     void trackPending(bcos::protocol::BlockNumber number, bcos::crypto::HashType const& blockHash,
         std::shared_ptr<const ledger::mpt::MPTDeltaLayer> delta) override
     {

@@ -234,16 +234,8 @@ task::Task<ForkchoiceUpdatedResult> EthEngineService<MemPoolType, GlobalStateSto
         .allowCanonicalHeadJump = m_externalPayloadVerifier != nullptr,
         .headKnown = m_externalPayloadVerifier != nullptr,
     };
-    if (m_tracker.applyForkchoice(resolved) == ForkchoiceApplyResult::Rewind &&
-        !m_externalPayloadVerifier)
-    {
-        co_return ForkchoiceUpdatedResult{
-            .payloadStatus = engine_common::makeStatus(
-                PayloadValidationStatus::Valid, forkchoiceState.headBlockHash, std::nullopt),
-            .payloadId = std::nullopt,
-        };
-    }
-
+    EngineTracker::validateForkchoice(resolved);
+    std::unique_lock commitLock(m_commitMutex);
     if (finalizedSet && m_externalPayloadVerifier &&
         m_globalStateStorage.finalizedTip() != forkchoiceState.finalizedBlockHash &&
         m_globalStateStorage.contains(forkchoiceState.finalizedBlockHash))
@@ -256,6 +248,17 @@ task::Task<ForkchoiceUpdatedResult> EthEngineService<MemPoolType, GlobalStateSto
             m_ledgerConfigState->set(
                 std::make_shared<const bcos::ledger::LedgerConfig>(*ledgerConfig));
         }
+        auto committed = m_globalStateStorage.finalizedView();
+        m_memPool.remove(committed);
+    }
+    if (m_tracker.applyForkchoice(resolved) == ForkchoiceApplyResult::Rewind &&
+        !m_externalPayloadVerifier)
+    {
+        co_return ForkchoiceUpdatedResult{
+            .payloadStatus = engine_common::makeStatus(
+                PayloadValidationStatus::Valid, forkchoiceState.headBlockHash, std::nullopt),
+            .payloadId = std::nullopt,
+        };
     }
 
     ForkchoiceUpdatedResult result{
@@ -305,7 +308,8 @@ task::Task<ForkchoiceUpdatedResult> EthEngineService<MemPoolType, GlobalStateSto
     view.newMutable();
     if (!payloadAttributes->noTxPool.value_or(false))
     {
-        m_memPool.remove(view);
+        // The seal filters transactions against the selected head without evicting them from
+        // the pool; only finalized state may drive destructive pool cleanup.
         // The seal fills what the forced envelopes leave of the gas limit the header will
         // carry (buildPayload prepends them to the sealed list): the derived L1 limit, or
         // on the v1 lane the tx_gas_limit row buildPayload stamps. allowDeposit=false as
@@ -667,11 +671,6 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
         NotBuiltHere,
         CacheMiss,
     };
-    if (m_globalStateStorage.finalizedTip() == request.executionPayload.blockHash)
-    {
-        co_return engine_common::makeStatus(
-            PayloadValidationStatus::Valid, request.executionPayload.blockHash, std::nullopt);
-    }
     auto miss = NewPayloadMiss::None;
     {
         auto guard = m_tracker.lockExclusive();
@@ -741,6 +740,19 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
             co_return engine_common::makeStatus(
                 PayloadValidationStatus::InvalidBlockHash, std::nullopt, hashError);
         }
+        auto const persistedNumber = co_await bcos::ledger::getBlockNumber(
+            view, request.executionPayload.blockHash, bcos::ledger::fromStorage);
+        if (persistedNumber)
+        {
+            if (*persistedNumber != blockNumber)
+            {
+                co_return engine_common::makeStatus(PayloadValidationStatus::Invalid,
+                    request.executionPayload.parentHash,
+                    "blockHash already maps to a different block number");
+            }
+            co_return engine_common::makeStatus(
+                PayloadValidationStatus::Valid, request.executionPayload.blockHash, std::nullopt);
+        }
         if (miss == NewPayloadMiss::ParentUnknown)
         {
             detail::warnSyncingRateLimited<detail::c_newPayloadParentUnknown>(
@@ -773,6 +785,11 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
     {
         co_return engine_common::makeStatus(
             PayloadValidationStatus::InvalidBlockHash, std::nullopt, mismatch);
+    }
+    if (m_globalStateStorage.finalizedTip() == request.executionPayload.blockHash)
+    {
+        co_return engine_common::makeStatus(
+            PayloadValidationStatus::Valid, request.executionPayload.blockHash, std::nullopt);
     }
     // MPT pruning (CommitObserver) serialization: m_commitMutex guards the whole commit
     // section — the pruning hooks stage the block's counting work on one shared overlay
@@ -901,7 +918,18 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
             std::ranges::views::transform(
                 [](auto const& tx) { return protocol::Transaction::ConstPtr(tx.decoded); }) |
             std::ranges::to<std::vector>());
-        co_await ledger::prewriteBlockToBuffer(*m_ledger, blockTxs, block, prewriteStorage);
+        auto const blockHash = cached->executionPayload.blockHash;
+        auto const parentHash = cached->executionPayload.parentHash;
+        auto parentView = co_await scheduler_v1::viewAtParent(m_globalStateStorage, parentHash);
+        if (!parentView)
+        {
+            co_return engine_common::makeStatus(
+                PayloadValidationStatus::Syncing, std::nullopt, std::nullopt);
+        }
+        auto const parentTotals =
+            co_await ledger::getTransactionCount(*parentView, ledger::fromStorage);
+        co_await ledger::prewriteBlockToBuffer(*m_ledger, blockTxs, block, prewriteStorage,
+            std::nullopt, true, std::pair{parentTotals.total, parentTotals.failed});
         // EL mode: persist the EIP-4895 withdrawals sidecar exactly like the external
         // verifier's commit (EthereumBlockVerifier step 8 — one number-keyed row holding
         // the RLP LIST of the per-item encodings), so engine_getPayloadBodies* can serve
@@ -978,34 +1006,27 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
             co_await scheduler_v1::prepareMPTPruneRows(*m_commitObserver,
                 cached->executionPayload.blockNumber, *localArtifact->mptDelta, prewriteStorage);
         }
-        auto const blockHash = cached->executionPayload.blockHash;
-        auto const parentHash = cached->executionPayload.parentHash;
-        if (!m_globalStateStorage.contains(parentHash))
-        {
-            auto parentView = co_await scheduler_v1::viewAtParent(m_globalStateStorage, parentHash);
-            if (!parentView)
-            {
-                co_return engine_common::makeStatus(
-                    PayloadValidationStatus::Syncing, std::nullopt, std::nullopt);
-            }
-        }
         if (m_globalStateStorage.finalizedTip() != blockHash)
         {
             if (!localView && !m_globalStateStorage.contains(blockHash))
             {
                 BOOST_THROW_EXCEPTION(std::runtime_error("payload state layer is unavailable"));
             }
-            m_globalStateStorage.attach(blockHash, parentHash,
-                {localView ? localView->m_mutableStorage : nullptr,
-                    std::make_shared<typename GlobalStateStorageType::MutableStorage>(
-                        std::move(prewriteStorage))});
             if (m_externalPayloadVerifier)
             {
-                m_externalPayloadVerifier->trackPending(
-                    cached->executionPayload.blockNumber, blockHash, localArtifact->mptDelta);
+                m_externalPayloadVerifier->attachPending(m_globalStateStorage,
+                    cached->executionPayload.blockNumber, blockHash, parentHash,
+                    {localView ? localView->m_mutableStorage : nullptr,
+                        std::make_shared<typename GlobalStateStorageType::MutableStorage>(
+                            std::move(prewriteStorage))},
+                    localArtifact->mptDelta);
             }
             else
             {
+                m_globalStateStorage.attach(blockHash, parentHash,
+                    {localView ? localView->m_mutableStorage : nullptr,
+                        std::make_shared<typename GlobalStateStorageType::MutableStorage>(
+                            std::move(prewriteStorage))});
                 co_await m_globalStateStorage.finalizeUpTo(blockHash);
                 if (localArtifact->mptDelta)
                 {
@@ -1031,15 +1052,17 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
             co_await scheduler_v1::prepareMPTPruneRows(*m_commitObserver,
                 cached->executionPayload.blockNumber, *commitMptDelta, *metadata);
         }
-        m_globalStateStorage.attach(blockHash, cached->executionPayload.parentHash,
-            {localView->m_mutableStorage, std::move(metadata)});
         if (m_externalPayloadVerifier)
         {
-            m_externalPayloadVerifier->trackPending(
-                cached->executionPayload.blockNumber, blockHash, commitMptDelta);
+            m_externalPayloadVerifier->attachPending(m_globalStateStorage,
+                cached->executionPayload.blockNumber, blockHash,
+                cached->executionPayload.parentHash,
+                {localView->m_mutableStorage, std::move(metadata)}, commitMptDelta);
         }
         else
         {
+            m_globalStateStorage.attach(blockHash, cached->executionPayload.parentHash,
+                {localView->m_mutableStorage, std::move(metadata)});
             co_await m_globalStateStorage.finalizeUpTo(blockHash);
             if (commitMptDelta)
             {
@@ -1056,9 +1079,17 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
     // committed block (the retry previously skipped the merge and still returned VALID).
     if (!localArtifact && !localView && m_ledger)
     {
-        auto checkView = m_globalStateStorage.viewAt(cached->executionPayload.blockHash);
-        if (!checkView || !co_await bcos::ledger::getBlockNumber(*checkView,
-                              cached->executionPayload.blockHash, bcos::ledger::fromStorage))
+        std::optional<ViewType> checkView;
+        if (m_globalStateStorage.contains(cached->executionPayload.blockHash))
+        {
+            checkView = m_globalStateStorage.viewAt(cached->executionPayload.blockHash);
+        }
+        if (!checkView)
+        {
+            checkView.emplace(m_globalStateStorage.finalizedView());
+        }
+        if (!co_await bcos::ledger::getBlockNumber(
+                *checkView, cached->executionPayload.blockHash, bcos::ledger::fromStorage))
         {
             detail::warnSyncingUnlimited(
                 "newPayload has no ledger row and no retryable artifact; answering SYNCING "
@@ -1089,12 +1120,12 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
         auto ledgerConfig = co_await ledger::getLedgerConfig(*m_ledger);
         m_ledgerConfigState->set(std::make_shared<const bcos::ledger::LedgerConfig>(*ledgerConfig));
     }
-    // The block's transactions are executed now: drop them from the pool so the sender's
-    // per-sender count and pending-cost budget stop charging for them before the next
-    // build (which would prune them itself).
-    if (auto committed = m_globalStateStorage.viewAt(cached->executionPayload.blockHash))
+    // Only a finalized block may prune the pool. A losing candidate keeps its transactions
+    // and blob sidecars available for the selected branch.
+    if (m_globalStateStorage.finalizedTip() == cached->executionPayload.blockHash)
     {
-        m_memPool.remove(*committed);
+        auto committed = m_globalStateStorage.finalizedView();
+        m_memPool.remove(committed);
     }
 
     co_return engine_common::makeStatus(
@@ -1119,8 +1150,16 @@ task::Task<PayloadStatus> EthEngineService<MemPoolType, GlobalStateStorageType, 
     }
     auto external = std::move(std::get<engine_common::ExternalPayloadBlock>(converted));
 
-    if (m_globalStateStorage.contains(payload.blockHash))
+    auto committedView = m_globalStateStorage.finalizedView();
+    auto committedNumber = co_await bcos::ledger::getBlockNumber(
+        committedView, payload.blockHash, bcos::ledger::fromStorage);
+    if (committedNumber)
     {
+        if (*committedNumber != payload.blockNumber)
+        {
+            co_return engine_common::makeStatus(PayloadValidationStatus::Invalid,
+                payload.parentHash, "blockHash already maps to a different block number");
+        }
         co_return engine_common::makeStatus(
             PayloadValidationStatus::Valid, payload.blockHash, std::nullopt);
     }
@@ -1135,20 +1174,6 @@ task::Task<PayloadStatus> EthEngineService<MemPoolType, GlobalStateStorageType, 
             PayloadValidationStatus::Syncing, std::nullopt, std::nullopt);
     }
     auto view = std::move(*parentView);
-    // Idempotent redelivery: the hash already maps to a committed number.
-    auto const committedNumber =
-        co_await bcos::ledger::getBlockNumber(view, payload.blockHash, bcos::ledger::fromStorage);
-    if (committedNumber.has_value())
-    {
-        if (*committedNumber != payload.blockNumber)
-        {
-            co_return engine_common::makeStatus(PayloadValidationStatus::Invalid,
-                payload.parentHash,
-                std::string("blockHash already maps to a different block number"));
-        }
-        co_return engine_common::makeStatus(
-            PayloadValidationStatus::Valid, payload.blockHash, std::nullopt);
-    }
     auto const head = co_await bcos::ledger::getCurrentBlockNumber(view, bcos::ledger::fromStorage);
     // The parent height this payload commits on: the tip for the common head+1 case; the
     // resolved canonical parent for the shallow-reorg route below.
@@ -1223,13 +1248,12 @@ task::Task<PayloadStatus> EthEngineService<MemPoolType, GlobalStateStorageType, 
             m_ledgerConfigState->set(
                 std::make_shared<const bcos::ledger::LedgerConfig>(*ledgerConfig));
         }
-        // ...and drops the block's transactions from the pool. Only buildPayload pruned
-        // before, so on a node that never builds (an EL whose CL rarely elects it, a pure
-        // RPC node) executed transactions stayed pooled until expiry, and the pool's
-        // per-sender count and pending-cost budget kept charging the sender for them.
-        if (auto committed = m_globalStateStorage.viewAt(payload.blockHash))
+        // A redelivered payload may already be finalized; only then is its state a safe
+        // basis for pruning the pool. Unfinalized candidates retain their transactions.
+        if (m_globalStateStorage.finalizedTip() == payload.blockHash)
         {
-            m_memPool.remove(*committed);
+            auto committed = m_globalStateStorage.finalizedView();
+            m_memPool.remove(committed);
         }
         co_return engine_common::makeStatus(
             PayloadValidationStatus::Valid, payload.blockHash, std::nullopt);
@@ -1726,21 +1750,20 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
                 << OpPayloadUndecodable{true}
                 << OpPayloadInvalidReason{"forced payload transaction is invalid: " + built.error});
         }
-        std::vector<bcos::crypto::HashType> evicted;
         std::unordered_set<std::string> failedSenders;
         for (auto const index : built.invalidTransactions)
         {
             auto const& decoded = engineTransactions[index].decoded;
             if (failedSenders.emplace(decoded->sender()).second)
             {
-                evicted.push_back(decoded->hash());
                 BCOS_LOG(WARNING) << LOG_BADGE("EthEngineService")
-                                  << LOG_DESC("buildL1Payload: evicting invalid pooled transaction")
+                                  << LOG_DESC("buildL1Payload: excluding invalid candidate")
                                   << LOG_KV("hash", decoded->hash().hexPrefixed())
                                   << LOG_KV("firstFailure", built.error);
             }
         }
-        m_memPool.removeByHash(std::span<bcos::crypto::HashType const>(evicted));
+        // Invalid candidates are excluded from this payload, not from the pool. A different
+        // selected branch may still accept them, so destructive eviction waits for finalization.
         // Back to front: the positions are ascending and stay valid while erasing.
         for (auto const index : built.invalidTransactions | std::ranges::views::reverse)
         {

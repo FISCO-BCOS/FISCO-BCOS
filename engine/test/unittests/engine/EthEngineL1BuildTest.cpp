@@ -23,6 +23,7 @@
  */
 
 #include "engine/bcos-engine/EthEngineService.h"
+#include "engine/bcos-engine/L1StorageChainViews.h"
 #include "engine/test/unittests/engine/EthServiceStubs.h"
 
 #include "libinitializer/EthereumBlockHashLookup.h"
@@ -354,6 +355,19 @@ struct FaultyBackendStorage : RealGlobalStateBackendStorage
         std::make_shared<std::atomic<bool>>(true);
     std::shared_ptr<std::atomic<bool>> accountReadParked =
         std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<unsigned>> mergeCalls = std::make_shared<std::atomic<unsigned>>(0);
+    std::shared_ptr<std::atomic<unsigned>> failOnMergeCall =
+        std::make_shared<std::atomic<unsigned>>(0);
+
+    task::Task<void> merge(auto&... fromStorage)
+    {
+        auto const call = mergeCalls->fetch_add(1) + 1;
+        if (call == failOnMergeCall->load())
+        {
+            BOOST_THROW_EXCEPTION(std::runtime_error{"injected storage merge fault"});
+        }
+        co_await RealGlobalStateBackendStorage::merge(fromStorage...);
+    }
 
     static bool isAccountKey(auto const& key)
     {
@@ -494,32 +508,36 @@ struct EL1BFaultNode
     }
 };
 
-/// A ledger stub whose prewrite persists the SYS_HASH_2_NUMBER row the self-built
-/// commit lane's fail-closed guard reads (the way the real Ledger::prewriteBlock
-/// writes it); prewriteCount pins how often the commit section ran.
+/// A ledger stub whose prewrite persists the metadata rows the self-built commit lane and
+/// selected-head reader consume; prewriteCount pins how often the commit section ran.
 class El1bPersistingLedger : public bcos::test::FakeLedger
 {
 public:
-    using FakeLedger::FakeLedger;
+    explicit El1bPersistingLedger(bcos::protocol::BlockFactory::Ptr blockFactory)
+      : FakeLedger(blockFactory, 0, 0, 0, std::vector<bcos::bytes>{}),
+        m_blockFactory(std::move(blockFactory))
+    {}
 
+    bcos::protocol::BlockFactory::Ptr m_blockFactory;
     std::atomic<unsigned> prewriteCount{0};
 
     task::Task<std::string> prewriteBlock(bcos::storage::StorageInterface::Ptr storage,
-        bcos::protocol::ConstTransactionsPtr, bcos::protocol::Block::ConstPtr block,
+        bcos::protocol::ConstTransactionsPtr transactions, bcos::protocol::Block::ConstPtr block,
         bool writeTxsAndReceipts, std::optional<bcos::crypto::HashType> blockHashOverride,
         bool writeNonces) override
     {
         (void)writeTxsAndReceipts;
-        (void)blockHashOverride;
-        (void)writeNonces;
         if (block)
         {
             auto const header = block->blockHeader();
-            bcos::storage::Entry hash2NumberEntry;
-            hash2NumberEntry.set(std::to_string(header->number()));
-            storage->asyncSetRow(ledger::SYS_HASH_2_NUMBER,
-                bcos::concepts::bytebuffer::toView(header->hash()), std::move(hash2NumberEntry),
-                [](auto&&) {});
+            auto rows = ledger::buildPrewriteBlockRows(block, transactions, *m_blockFactory,
+                blockHashOverride.value_or(header->hash()), writeNonces);
+            for (auto& [key, entry] : rows.rows)
+            {
+                auto const [table, rowKey] = executor_v1::StateKeyView{key}.get();
+                storage->asyncSetRow(
+                    std::string(table), std::string(rowKey), std::move(entry), [](auto&&) {});
+            }
         }
         ++prewriteCount;
         co_return std::string{};
@@ -574,7 +592,7 @@ struct EL1BFaultFixture
     StubExecutor stubExecutor;
     StubScheduler stubScheduler;
     std::shared_ptr<El1bFailingPrewriteLedger> ledgerA =
-        std::make_shared<El1bFailingPrewriteLedger>();
+        std::make_shared<El1bFailingPrewriteLedger>(nodeA.blockFactory);
     std::shared_ptr<initializer::ExternalPayloadVerifierImpl<FaultyGlobalStateStorage>>
         externalVerifierA;
     EthEngineService<bcos::txpool::MemPoolImpl, FaultyGlobalStateStorage, StubExecutor,
@@ -597,7 +615,8 @@ struct EL1BFaultFixture
 /// Build block 1 on the fault fixture's node A (one 2-gwei withdrawal credit to
 /// @p recipientAddress) and return the newPayload request for it. Seeds node A's
 /// genesis first; the caller seeds node B when the verify lane needs it.
-NewPayloadRequest el1bBuildWithdrawalPayload(auto& fixture, bcos::Address const& recipientAddress)
+NewPayloadRequest el1bBuildWithdrawalPayload(
+    EL1BFaultFixture& fixture, bcos::Address const& recipientAddress)
 {
     auto parent = el1bParentHeader(u256(0), u256(0), u256(0));
     fixture.nodeA.seedGenesis(parent, {});
@@ -1700,10 +1719,9 @@ BOOST_FIXTURE_TEST_CASE(sealCapsBlockBlobsAtScheduleMaximum, EL1BFixture)
     BOOST_CHECK_MESSAGE(result.error.empty(), result.error);
 }
 
-// Committing a self-built payload drops its transactions from the pool: the real executor
-// advances the sender's nonce, and newPayload's VALID answer leaves the pool without the
-// transfer the block carried.
-BOOST_FIXTURE_TEST_CASE(selfBuiltCommitDropsExecutedTransactions, EL1BFixture)
+// A self-built candidate retains its transaction for competing branches. Finalizing that
+// candidate advances the sender's nonce in the committed view and prunes the pool entry.
+BOOST_FIXTURE_TEST_CASE(selfBuiltFinalizationDropsExecutedTransactions, EL1BFixture)
 {
     auto& hashImpl = *nodeA.cryptoSuite->hashImpl();
     crypto::Secp256k1Crypto secp;
@@ -1744,16 +1762,16 @@ BOOST_FIXTURE_TEST_CASE(selfBuiltCommitDropsExecutedTransactions, EL1BFixture)
     request.parentBeaconBlockRoot = data->parentBeaconBlockRoot;
     auto committed = task::syncWait(service.newPayload(request, 3));
     BOOST_REQUIRE(committed.status == PayloadValidationStatus::Valid);
+    BOOST_CHECK(memPool.get(std::vector{txHash}).front());
+    el1bFinalize(nodeA, service, request);
     BOOST_CHECK(!memPool.get(std::vector{txHash}).front());
 }
 
-// A pooled transaction whose sender can no longer pay must not fail every forkchoiceUpdated
-// until the pool evicts it: the builder leaves it and the sender's later nonce out, evicts
-// the first (the later one only failed on the gap, and waits behind it) and rebuilds. The
-// funded transaction stays, and the block
-// round-trips through newPayload, which recomputes the state root: the failed pass's writes
-// were discarded, or the funded transfer would apply twice.
-BOOST_FIXTURE_TEST_CASE(buildDropsInvalidPooledTransactionAndRebuilds, EL1BFixture)
+// A pooled transaction whose sender can no longer pay must not fail every forkchoiceUpdated:
+// the builder excludes it and the sender's later nonce from this payload but keeps all three
+// pooled for another branch. The funded transaction's block round-trips through newPayload,
+// which recomputes the state root: the failed pass's writes were discarded.
+BOOST_FIXTURE_TEST_CASE(buildExcludesInvalidPooledTransactionAndRebuilds, EL1BFixture)
 {
     auto& hashImpl = *nodeA.cryptoSuite->hashImpl();
     crypto::Secp256k1Crypto secp;
@@ -1800,7 +1818,7 @@ BOOST_FIXTURE_TEST_CASE(buildDropsInvalidPooledTransactionAndRebuilds, EL1BFixtu
     BOOST_CHECK(data->executionPayload.transactions.front().raw == fundedRaw);
     BOOST_CHECK_EQUAL(data->executionPayload.gasUsed, u256(21000));
 
-    BOOST_CHECK(!memPool.get(std::vector{hashOf(brokeRaw0)}).front());
+    BOOST_CHECK(memPool.get(std::vector{hashOf(brokeRaw0)}).front());
     BOOST_CHECK(memPool.get(std::vector{hashOf(brokeRaw1)}).front());
     BOOST_CHECK(memPool.get(std::vector{hashOf(fundedRaw)}).front());
 
@@ -1883,8 +1901,8 @@ BOOST_FIXTURE_TEST_CASE(buildAnswersInvalidForForcedInvalidTransaction, EL1BFixt
 }
 
 // A forced transaction shifts the pool's positions: the broke pooled transaction is position 1
-// in the block, and the eviction must hit it, not a neighbour, and keep the forced one.
-BOOST_FIXTURE_TEST_CASE(buildEvictsThePooledTransactionBehindAForcedOne, EL1BFixture)
+// in the block and is excluded from this payload, without being evicted from the pool.
+BOOST_FIXTURE_TEST_CASE(buildExcludesPooledTransactionBehindForcedOneWithoutEvicting, EL1BFixture)
 {
     auto& hashImpl = *nodeA.cryptoSuite->hashImpl();
     crypto::Secp256k1Crypto secp;
@@ -1932,7 +1950,7 @@ BOOST_FIXTURE_TEST_CASE(buildEvictsThePooledTransactionBehindAForcedOne, EL1BFix
     BOOST_REQUIRE_EQUAL(data->executionPayload.transactions.size(), 2);
     BOOST_CHECK(data->executionPayload.transactions[0].raw == forcedRaw);
     BOOST_CHECK(data->executionPayload.transactions[1].raw == fundedRaw);
-    BOOST_CHECK(!memPool.get(std::vector{hashOf(brokeRaw)}).front());
+    BOOST_CHECK(memPool.get(std::vector{hashOf(brokeRaw)}).front());
     BOOST_CHECK(memPool.get(std::vector{hashOf(fundedRaw)}).front());
 }
 
@@ -2060,9 +2078,9 @@ BOOST_FIXTURE_TEST_CASE(buildLeavesBlobFeeCapBelowBlobBaseFeePooled, EL1BFixture
     BOOST_CHECK(memPool.hasBlobSidecar(hash));
 }
 
-// An evicted blob transaction takes its blob gas and sidecar with it: the rebuilt header and
-// payload count no blob gas, and the block still verifies.
-BOOST_FIXTURE_TEST_CASE(buildEvictingBlobTransactionReleasesItsBlobGas, EL1BFixture)
+// An excluded blob transaction contributes no blob gas to this payload, while its pool entry
+// and sidecar remain available for another branch.
+BOOST_FIXTURE_TEST_CASE(buildExcludingBlobTransactionReleasesItsBlobGas, EL1BFixture)
 {
     auto& hashImpl = *nodeA.cryptoSuite->hashImpl();
     crypto::Secp256k1Crypto secp;
@@ -2114,8 +2132,8 @@ BOOST_FIXTURE_TEST_CASE(buildEvictingBlobTransactionReleasesItsBlobGas, EL1BFixt
     BOOST_CHECK(data->executionPayload.transactions.front().raw == transferRaw);
     BOOST_REQUIRE(data->executionPayload.blobGasUsed.has_value());
     BOOST_CHECK_EQUAL(*data->executionPayload.blobGasUsed, u256(0));
-    BOOST_CHECK(!memPool.get(std::vector{blobHash}).front());
-    BOOST_CHECK(!memPool.hasBlobSidecar(blobHash));
+    BOOST_CHECK(memPool.get(std::vector{blobHash}).front());
+    BOOST_CHECK(memPool.hasBlobSidecar(blobHash));
 
     NewPayloadRequest request;
     request.executionPayload = data->executionPayload;
@@ -2228,6 +2246,120 @@ BOOST_FIXTURE_TEST_CASE(forcedEnvelopeGasComesOutOfTheSealBudget, EL1BFixture)
     auto const retained = memPool.get(std::vector{crypto::keccak256Hash(bcos::ref(rawPooled[1]))});
     BOOST_REQUIRE_EQUAL(retained.size(), 1);
     BOOST_CHECK(retained[0]);
+}
+
+BOOST_FIXTURE_TEST_CASE(selectedHeadReadUsesUnfinalizedTip, EL1BFaultFixture)
+{
+    auto& service = serviceA;
+    auto const recipient = el1bEvmcAddress(0x70);
+    auto const recipientAddress =
+        bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
+    auto request = el1bBuildWithdrawalPayload(*this, recipientAddress);
+    BOOST_REQUIRE(
+        task::syncWait(service.newPayload(request, 3)).status == PayloadValidationStatus::Valid);
+
+    auto selected =
+        ForkchoiceState{request.executionPayload.blockHash, nodeA.genesisHash, nodeA.genesisHash};
+    BOOST_REQUIRE(
+        task::syncWait(service.updateForkchoice(selected, nullptr, 3)).payloadStatus.status ==
+        PayloadValidationStatus::Valid);
+    using Service = std::remove_reference_t<decltype(service)>;
+    using Reader = bcos::engine::L1CanonicalReaderImpl<Service, FaultyGlobalStateStorage>;
+    auto delegate = std::make_shared<bcos::engine::L1StorageChainViews<FaultyGlobalStateStorage>>(
+        nodeA.storage, nodeA.blockFactory);
+    auto reader = std::make_shared<Reader>(nullptr,
+        std::shared_ptr<Service>(std::shared_ptr<void>{}, std::addressof(service)), delegate,
+        nodeA.blockFactory);
+
+    auto const head = task::syncWait(reader->head());
+    BOOST_CHECK_EQUAL(head.number, 1);
+    BOOST_CHECK_EQUAL(head.hash, request.executionPayload.blockHash);
+    auto captured = task::syncWait(reader->captureHeadView());
+    BOOST_CHECK_EQUAL(captured.head, 1);
+    BOOST_CHECK_EQUAL(captured.finalized, 0);
+    auto block = task::syncWait(captured.window->block(1, bcos::ledger::HEADER));
+    BOOST_REQUIRE(block);
+    BOOST_CHECK_EQUAL(block->blockHeader()->number(), 1);
+    auto unfinalized = task::syncWait(
+        reader->unfinalizedBlock(request.executionPayload.blockHash, bcos::ledger::HEADER));
+    BOOST_REQUIRE(unfinalized);
+    BOOST_CHECK_EQUAL(unfinalized->blockHeader()->number(), 1);
+
+    auto state = task::syncWait(reader->headStateStorage());
+    BOOST_REQUIRE(state);
+    BOOST_CHECK_EQUAL(task::syncWait(el1bBalance(*state, recipient)), u256(2000000000));
+    BOOST_CHECK_EQUAL(task::syncWait(el1bBalance(nodeA.backendStorage, recipient)), u256(0));
+}
+
+BOOST_FIXTURE_TEST_CASE(finalizeFailureDoesNotPublishForkchoice, EL1BFaultFixture)
+{
+    auto const recipient = el1bEvmcAddress(0x71);
+    auto const recipientAddress =
+        bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
+    auto request = el1bBuildWithdrawalPayload(*this, recipientAddress);
+    BOOST_REQUIRE(
+        task::syncWait(serviceA.newPayload(request, 3)).status == PayloadValidationStatus::Valid);
+    auto const previous = serviceA.trackedHead();
+    BOOST_REQUIRE(previous);
+    nodeA.backendStorage.failOnMergeCall->store(nodeA.backendStorage.mergeCalls->load() + 1);
+    auto selected = ForkchoiceState{request.executionPayload.blockHash,
+        request.executionPayload.blockHash, request.executionPayload.blockHash};
+    BOOST_CHECK_THROW(
+        task::syncWait(serviceA.updateForkchoice(selected, nullptr, 3)), std::exception);
+    auto current = serviceA.trackedHead();
+    BOOST_REQUIRE(current);
+    BOOST_CHECK_EQUAL(current->hash, previous->hash);
+    BOOST_CHECK_EQUAL(current->blockNumber, previous->blockNumber);
+}
+
+BOOST_FIXTURE_TEST_CASE(finalizedPayloadStillRejectsTampering, EL1BFaultFixture)
+{
+    auto& service = serviceA;
+    auto const recipient = el1bEvmcAddress(0x72);
+    auto const recipientAddress =
+        bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
+    auto request = el1bBuildWithdrawalPayload(*this, recipientAddress);
+    BOOST_REQUIRE(
+        task::syncWait(service.newPayload(request, 3)).status == PayloadValidationStatus::Valid);
+    el1bFinalize(nodeA, service, request);
+
+    auto tampered = request;
+    ++tampered.executionPayload.gasUsed;
+    auto const status = task::syncWait(service.newPayload(tampered, 3));
+    BOOST_CHECK(status.status == PayloadValidationStatus::InvalidBlockHash);
+}
+
+BOOST_FIXTURE_TEST_CASE(olderFinalizedPayloadRedeliveryStaysValid, EL1BFaultFixture)
+{
+    auto& service = serviceA;
+    auto const recipient = el1bEvmcAddress(0x73);
+    auto const recipientAddress =
+        bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
+    auto first = el1bBuildWithdrawalPayload(*this, recipientAddress);
+    BOOST_REQUIRE(
+        task::syncWait(service.newPayload(first, 3)).status == PayloadValidationStatus::Valid);
+    el1bFinalize(nodeA, service, first);
+
+    auto attributes = makePayloadAttributesV3(c_blockTimestampMs + 1000);
+    attributes.withdrawals = std::vector<WithdrawalV1>{};
+    auto secondBuild = task::syncWait(service.updateForkchoice(
+        ForkchoiceState{first.executionPayload.blockHash, first.executionPayload.blockHash,
+            first.executionPayload.blockHash},
+        &attributes, 3));
+    BOOST_REQUIRE(secondBuild.payloadId.has_value());
+    auto secondData = task::syncWait(service.getPayload(*secondBuild.payloadId, 3));
+    BOOST_REQUIRE(secondData);
+    NewPayloadRequest second;
+    second.executionPayload = secondData->executionPayload;
+    second.parentBeaconBlockRoot = secondData->parentBeaconBlockRoot;
+    BOOST_REQUIRE(
+        task::syncWait(service.newPayload(second, 3)).status == PayloadValidationStatus::Valid);
+    el1bFinalize(nodeA, service, second);
+
+    BOOST_REQUIRE(!nodeA.storage.contains(first.executionPayload.parentHash) ||
+                  nodeA.storage.finalizedTip() != first.executionPayload.parentHash);
+    auto duplicate = task::syncWait(service.newPayload(first, 3));
+    BOOST_CHECK(duplicate.status == PayloadValidationStatus::Valid);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

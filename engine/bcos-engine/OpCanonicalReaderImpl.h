@@ -153,7 +153,7 @@ public:
     task::Task<std::optional<ChainTransaction>> transactionOnHeadChain(
         crypto::HashType const& txHash, int32_t blockFlag = 0) override
     {
-        auto selected = co_await m_delegate->headViewWithRef();
+        auto selected = (co_await captureHeadAndSafe()).first;
         if (selected.hash == crypto::HashType{})
         {
             co_return std::nullopt;
@@ -243,7 +243,7 @@ public:
 
     task::Task<std::shared_ptr<StateStorage>> headStateStorage() override
     {
-        auto selected = co_await m_delegate->headViewWithRef();
+        auto selected = (co_await captureHeadAndSafe()).first;
         if (selected.hash == crypto::HashType{})
         {
             co_return nullptr;

@@ -1201,7 +1201,10 @@ public:
                     return protocol::Transaction::ConstPtr(transaction);
                 }) |
                 std::ranges::to<std::vector>());
-            co_await ledger::prewriteBlockToBuffer(ledger, blockTxs, block, prewriteStorage);
+            auto const parentTotals =
+                co_await ledger::getTransactionCount(view, ledger::fromStorage);
+            co_await ledger::prewriteBlockToBuffer(ledger, blockTxs, block, prewriteStorage,
+                std::nullopt, true, std::pair{parentTotals.total, parentTotals.failed});
             // EIP-4895 withdrawals sidecar (Shanghai+): the Block structure carries no
             // withdrawals, so persist the raw per-item RLP as one number-keyed row (the
             // RLP LIST of the items) for engine_getPayloadBodies* to serve. Written
@@ -1256,6 +1259,21 @@ public:
         co_return std::move(result);
     }
 
+    template <class GlobalStateStorage>
+    void attachPending(GlobalStateStorage& storage, bcos::protocol::BlockNumber number,
+        bcos::crypto::HashType const& blockHash, bcos::crypto::HashType const& parentHash,
+        std::vector<typename GlobalStateStorage::LayerPtr> layers,
+        std::shared_ptr<const ledger::mpt::MPTDeltaLayer> delta)
+    {
+        std::unique_lock commitLock(m_commitMutex);
+        storage.attach(blockHash, parentHash, std::move(layers));
+        if (delta)
+        {
+            m_pending.try_emplace(
+                blockHash, PendingCommit{number, std::move(delta), nullptr, false});
+        }
+    }
+
     void trackPending(bcos::protocol::BlockNumber number, bcos::crypto::HashType const& blockHash,
         std::shared_ptr<const ledger::mpt::MPTDeltaLayer> delta)
     {
@@ -1290,17 +1308,17 @@ private:
             {
                 if (!pending->second.pruneLayer)
                 {
-                    auto pruneLayer =
+                    pending->second.pruneLayer =
                         std::make_shared<typename GlobalStateStorage::MutableStorage>();
-                    co_await prepareMPTPruneRows(*m_commitObserver, pending->second.number,
-                        *pending->second.delta, *pruneLayer);
-                    pending->second.pruneLayer = std::move(pruneLayer);
                 }
+                auto pruneLayer =
+                    std::static_pointer_cast<typename GlobalStateStorage::MutableStorage>(
+                        pending->second.pruneLayer);
+                co_await prepareMPTPruneRows(
+                    *m_commitObserver, pending->second.number, *pending->second.delta, *pruneLayer);
                 if (!pending->second.layerAppended)
                 {
-                    globalStateStorage.appendLayer(blockHash,
-                        std::static_pointer_cast<typename GlobalStateStorage::MutableStorage>(
-                            pending->second.pruneLayer));
+                    globalStateStorage.appendLayer(blockHash, std::move(pruneLayer));
                     pending->second.layerAppended = true;
                 }
             }

@@ -58,6 +58,7 @@ struct GateMergeStorage
 {
     using ViewType = RealGlobalStateStorage::ViewType;
     using MutableStorage = RealGlobalStateStorage::MutableStorage;
+    using LayerPtr = RealGlobalStateStorage::LayerPtr;
     using FinalizationReport = RealGlobalStateStorage::FinalizationReport;
 
     RealGlobalStateBackendStorage backendStorage;

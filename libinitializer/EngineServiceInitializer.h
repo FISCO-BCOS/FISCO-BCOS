@@ -27,6 +27,7 @@
 #include "bcos-mempool/MemPoolImpl.h"
 #include "bcos-transaction-executor/TransactionExecutorImpl.h"
 #include "engine/bcos-engine/EthEngineService.h"
+#include "engine/bcos-engine/L1StorageChainViews.h"
 #include "engine/bcos-engine/OpCanonicalReaderImpl.h"
 #include "engine/bcos-engine/OpEngineService.h"
 #include <bcos-ledger/mpt/CommitObserver.h>
@@ -78,6 +79,13 @@ public:
         initializer->m_holder = holder;
         initializer->m_engineService =
             std::shared_ptr<bcos::engine::AnyEngineService>(holder, &holder->m_any);
+        auto delegate = std::make_shared<bcos::engine::L1StorageChainViews<GlobalStateStorage>>(
+            holder->m_storageInitializer->storage(), blockFactory);
+        initializer->m_opCanonicalReader = std::make_shared<
+            bcos::engine::L1CanonicalReaderImpl<ConcreteEngineService, GlobalStateStorage>>(
+            holder->m_storageInitializer,
+            std::shared_ptr<ConcreteEngineService>(holder, std::addressof(holder->m_service)),
+            std::move(delegate), std::move(blockFactory));
         return initializer;
     }
 
@@ -228,18 +236,20 @@ private:
             m_memPool(memPool),
             m_transactionExecutor(std::move(transactionExecutor)),
             m_scheduler(std::move(scheduler)),
-            m_any(std::in_place_type<ConcreteEngineService>, m_memPool,
-                m_storageInitializer->storage(), *m_transactionExecutor, *m_scheduler,
-                std::move(blockFactory), std::move(ledger),
+            m_service(m_memPool, m_storageInitializer->storage(), *m_transactionExecutor,
+                *m_scheduler, std::move(blockFactory), std::move(ledger),
                 /*maxEngineVersion=*/static_cast<std::uint32_t>(bcos::engine::ApiVersion::V3),
                 std::move(commitObserver), std::move(ledgerConfigState),
-                std::move(externalPayloadVerifier), std::move(clSync), allowBlobTransactions)
+                std::move(externalPayloadVerifier), std::move(clSync), allowBlobTransactions),
+            m_any(std::in_place_type<EngineServiceRef<ConcreteEngineService>>,
+                EngineServiceRef<ConcreteEngineService>{std::addressof(m_service)})
         {}
 
         std::shared_ptr<GlobalStateStorageInitializer> m_storageInitializer;
         std::reference_wrapper<bcos::txpool::MemPoolImpl> m_memPool;
         std::shared_ptr<ExecutorType> m_transactionExecutor;
         std::shared_ptr<SchedulerType> m_scheduler;
+        ConcreteEngineService m_service;
         bcos::engine::AnyEngineService m_any;
     };
 

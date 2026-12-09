@@ -253,33 +253,29 @@ template <class MultiLayerStorage, class Executor, class SchedulerImpl, class Le
 typename MultiLayerStorage::ViewType
 BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::pendingView(bool makeMutable)
 {
-    std::optional<typename MultiLayerStorage::NodeId> parent;
+    std::unique_lock resultsLock(m_resultsMutex);
+    if (!m_results.empty())
     {
-        std::unique_lock resultsLock(m_resultsMutex);
-        if (!m_results.empty())
-        {
-            parent = m_results.front()->m_executedBlockHeader->hash();
-        }
-    }
-
-    std::optional<typename MultiLayerStorage::ViewType> view;
-    if (parent)
-    {
-        view = m_multiLayerStorage.get().viewAt(*parent);
+        auto parent = m_results.front()->m_executedBlockHeader->hash();
+        auto view = m_multiLayerStorage.get().viewAt(parent);
         if (!view)
         {
             BOOST_THROW_EXCEPTION(storage2::UnknownStorageNodeError{});
         }
+        if (makeMutable)
+        {
+            view->newMutable();
+        }
+        return std::move(*view);
     }
-    else
-    {
-        view.emplace(m_multiLayerStorage.get().finalizedView());
-    }
+    resultsLock.unlock();
+
+    auto view = m_multiLayerStorage.get().finalizedView();
     if (makeMutable)
     {
-        view->newMutable();
+        view.newMutable();
     }
-    return std::move(*view);
+    return view;
 }
 
 template <class MultiLayerStorage, class Executor, class SchedulerImpl, class Ledger>
@@ -614,12 +610,21 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
         // is visible after the merge, or none is. Replaces the previous
         // prewriteBlock + storeTransactionsAndReceipts pair (FIB-104.1).
         auto prewriteStorage = std::make_shared<typename MultiLayerStorage::MutableStorage>();
+        auto const parentHash = result->m_block->blockHeader()->parentInfo().blockHash;
         if (result->m_block->blockHeader()->number() != 0)
         {
             ittapi::Report report(ittapi::ITT_DOMAINS::instance().BASE_SCHEDULER,
                 ittapi::ITT_DOMAINS::instance().SET_BLOCK);
-            co_await ledger::prewriteBlockToBuffer(
-                m_ledger.get(), result->m_transactions, result->m_block, *prewriteStorage);
+            auto parentView = m_multiLayerStorage.get().viewAt(parentHash);
+            if (!parentView)
+            {
+                BOOST_THROW_EXCEPTION(storage2::UnknownStorageNodeError{});
+            }
+            auto const parentTotals =
+                co_await ledger::getTransactionCount(*parentView, ledger::fromStorage);
+            co_await ledger::prewriteBlockToBuffer(m_ledger.get(), result->m_transactions,
+                result->m_block, *prewriteStorage, std::nullopt, true,
+                std::pair{parentTotals.total, parentTotals.failed});
         }
 
         // The result remains available if finalization fails. m_resultsMutex is not held
@@ -657,7 +662,6 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
         {
             ittapi::Report mergeReport(ittapi::ITT_DOMAINS::instance().BASE_SCHEDULER,
                 ittapi::ITT_DOMAINS::instance().MERGE_STATE);
-            auto const parentHash = result->m_block->blockHeader()->parentInfo().blockHash;
             if (!m_multiLayerStorage.get().contains(parentHash))
             {
                 m_multiLayerStorage.get().initializeFinalized(parentHash);

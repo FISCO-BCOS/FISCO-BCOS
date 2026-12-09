@@ -543,27 +543,34 @@ BOOST_FIXTURE_TEST_CASE(externalPayloadVerifierInvalidMapsToInvalid, ExternalPay
     BOOST_CHECK_EQUAL(mockVerifier->calls, 1);
 }
 
-// A committed external payload drops the sender's executed transactions from the pool: the
-// post-commit state says nonce 1, so the pooled nonce 0 goes and nonce 1 stays. Only the
-// build lane pruned before; an EL that never builds kept every executed transaction pooled
-// (and charged against the sender's per-sender cap and pending budget) until expiry.
-BOOST_FIXTURE_TEST_CASE(externalPayloadCommitDropsExecutedTransactions, ExternalPayloadFixture)
+// A candidate external payload retains its transactions for competing branches. Finalizing
+// it drops the executed nonce 0 from the pool while retaining the sender's pending nonce 1.
+BOOST_FIXTURE_TEST_CASE(
+    externalPayloadFinalizationDropsExecutedTransactions, ExternalPayloadFixture)
 {
     seedHead();
     std::string sender("ssssssssssssssssssss", 20);
     auto executed = makePoolTx(sender, 0);
     auto pending = makePoolTx(sender, 1);
     memPool.add(std::vector{executed, pending});
-    // The mock verifier commits no state; the block's effect on the account is written
-    // here as the post-commit state the prune must read.
+    // The mock verifier executes no state; the block's effect on the account is written
+    // here as the finalized state the prune must read.
     storageFixture.setNonce(sender, "1");
 
     auto request = makeExternalRequestV2(c_headHash, c_headNumber + 1);
-    // The mock answers the fixture default era for the V2 payload; the prune runs after Valid.
     auto status = task::syncWait(service.newPayload(request, 2));
     BOOST_REQUIRE(status.status == PayloadValidationStatus::Valid);
 
     auto fetched = memPool.get(std::vector{executed->hash(), pending->hash()});
+    BOOST_REQUIRE_EQUAL(fetched.size(), 2);
+    BOOST_CHECK(fetched[0]);
+    BOOST_CHECK(fetched[1]);
+
+    auto const blockHash = request.executionPayload.blockHash;
+    auto finalized = task::syncWait(
+        service.updateForkchoice(ForkchoiceState{blockHash, blockHash, blockHash}, nullptr, 2));
+    BOOST_REQUIRE(finalized.payloadStatus.status == PayloadValidationStatus::Valid);
+    fetched = memPool.get(std::vector{executed->hash(), pending->hash()});
     BOOST_REQUIRE_EQUAL(fetched.size(), 2);
     BOOST_CHECK(!fetched[0]);
     BOOST_CHECK(fetched[1]);

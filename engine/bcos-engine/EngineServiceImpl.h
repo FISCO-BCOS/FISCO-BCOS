@@ -569,11 +569,6 @@ private:
             }
         }
 
-        if (m_globalStateStorage.get().finalizedTip() == request.executionPayload.blockHash)
-        {
-            co_return engine_common::makeStatus(
-                PayloadValidationStatus::Valid, request.executionPayload.blockHash, std::nullopt);
-        }
         PayloadID payloadId;
 
         // Commit I/O (ledger persist + state merge) is performed WITHOUT x_state held: a
@@ -643,6 +638,20 @@ private:
                 co_return engine_common::makeStatus(
                     PayloadValidationStatus::InvalidBlockHash, std::nullopt, hashError);
             }
+            auto committedView = m_globalStateStorage.get().finalizedView();
+            auto committedNumber = co_await bcos::ledger::getBlockNumber(
+                committedView, request.executionPayload.blockHash, bcos::ledger::fromStorage);
+            if (committedNumber)
+            {
+                if (*committedNumber != request.executionPayload.blockNumber)
+                {
+                    co_return engine_common::makeStatus(PayloadValidationStatus::Invalid,
+                        request.executionPayload.parentHash,
+                        "blockHash already maps to a different block number");
+                }
+                co_return engine_common::makeStatus(PayloadValidationStatus::Valid,
+                    request.executionPayload.blockHash, std::nullopt);
+            }
             if (!parentKnown)
             {
                 co_return engine_common::makeStatus(
@@ -679,6 +688,11 @@ private:
             {
                 co_return engine_common::makeStatus(
                     PayloadValidationStatus::InvalidBlockHash, std::nullopt, mismatch);
+            }
+            if (m_globalStateStorage.get().finalizedTip() == request.executionPayload.blockHash)
+            {
+                co_return engine_common::makeStatus(PayloadValidationStatus::Valid,
+                    request.executionPayload.blockHash, std::nullopt);
             }
 
             // If this payload was built locally (via updateForkchoice), commit the view's
@@ -773,8 +787,20 @@ private:
 
         if (persistLedger)
         {
-            co_await ledger::prewriteBlockToBuffer(
-                *m_ledger, blockTxs, persistBlock, prewriteStorage);
+            auto const blockHash = request.executionPayload.blockHash;
+            auto const parentHash = request.executionPayload.parentHash;
+            auto parentView =
+                co_await scheduler_v1::viewAtParent(m_globalStateStorage.get(), parentHash);
+            if (!parentView)
+            {
+                co_return engine_common::makeStatus(
+                    PayloadValidationStatus::Syncing, std::nullopt, std::nullopt);
+            }
+            auto const parentTotals =
+                co_await ledger::getTransactionCount(*parentView, ledger::fromStorage);
+            co_await ledger::prewriteBlockToBuffer(*m_ledger, blockTxs, persistBlock,
+                prewriteStorage, std::nullopt, true,
+                std::pair{parentTotals.total, parentTotals.failed});
             // MPT pruning: the observer turns the block's delta into the deletion keys of
             // expired node rows, applied to prewriteStorage so deletions land in the SAME
             // WriteBatch as the block data — the same hook (and ordering) as
@@ -788,18 +814,6 @@ private:
             }
             // The execution state and its ledger prewrite are attached under the payload's
             // block hash and finalized as one node. A retry reuses the attached node.
-            auto const blockHash = request.executionPayload.blockHash;
-            auto const parentHash = request.executionPayload.parentHash;
-            if (!m_globalStateStorage.get().contains(parentHash))
-            {
-                auto parentView =
-                    co_await scheduler_v1::viewAtParent(m_globalStateStorage.get(), parentHash);
-                if (!parentView)
-                {
-                    co_return engine_common::makeStatus(
-                        PayloadValidationStatus::Syncing, std::nullopt, std::nullopt);
-                }
-            }
             if (m_globalStateStorage.get().finalizedTip() != blockHash)
             {
                 m_globalStateStorage.get().attach(blockHash, parentHash,

@@ -24,6 +24,7 @@
 #include "bcos-framework/storage2/Storage.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-task/Wait.h"
+#include "bcos-transaction-scheduler/StorageChainViews.h"
 #include <boost/test/unit_test.hpp>
 #include <memory>
 #include <optional>
@@ -270,6 +271,10 @@ BOOST_AUTO_TEST_CASE(treeFinalizeUsesExactPathAndPrunesLosers)
     BOOST_CHECK(!multiLayerStorage.contains(b));
     BOOST_CHECK(multiLayerStorage.contains(a2));
     BOOST_CHECK(multiLayerStorage.contains(a3));
+
+    auto retired = multiLayerStorage.viewAt(b).value();
+    BOOST_CHECK_EQUAL(readRow(retired, "b-only").value(), "drop");
+    BOOST_CHECK(!task::syncWait(scheduler_v1::viewAtParent(multiLayerStorage, b)));
 
     auto descendant = multiLayerStorage.viewAt(a3).value();
     BOOST_CHECK_EQUAL(readRow(descendant, "shared").value(), "a2");
