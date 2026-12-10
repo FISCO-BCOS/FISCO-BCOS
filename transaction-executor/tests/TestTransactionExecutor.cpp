@@ -521,7 +521,8 @@ BOOST_AUTO_TEST_CASE(intrinsicGasActivationChangesDeploymentCost)
 {
     using protocol::BlockVersion;
     task::syncWait([this]() -> task::Task<void> {
-        constexpr int64_t intrinsic = 21000 + 32000 + 3 * 16 + 2 * 4 + 2;
+        // 60016000f3 has four nonzero bytes, one zero byte, and one Shanghai initcode word.
+        constexpr int64_t intrinsic = 21000 + 32000 + 4 * 16 + 4 + 2;
         for (const auto version : {BlockVersion::V3_17_1_VERSION, BlockVersion::V3_17_2_VERSION})
         {
             MutableStorage chainStorage;

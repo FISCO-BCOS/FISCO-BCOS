@@ -32,7 +32,7 @@ struct IntrinsicGasV0Fixture : TransactionFixture
         message->setFrom(sender);
         message->setTo(std::string(38, 'a') + std::to_string(contextID));
         message->setGasAvailable(budget);
-        // Deploy one byte of runtime code. Initcode has 3 nonzero and 2 zero bytes.
+        // Deploy one byte of runtime code. Initcode has 4 nonzero bytes and 1 zero byte.
         message->setData(fromHex("60016000f3"));
 
         std::promise<protocol::ExecutionMessage::UniquePtr> done;
@@ -67,7 +67,7 @@ BOOST_AUTO_TEST_CASE(deploymentChargesIntrinsicGasAndCodeDepositAfterUpgrade)
     auto after = upgraded.deploy(12, upgraded.gas);
     BOOST_REQUIRE_EQUAL(after->status(), 0);
 
-    constexpr int64_t intrinsic = 21000 + 32000 + 3 * 16 + 2 * 4;
+    constexpr int64_t intrinsic = 21000 + 32000 + 4 * 16 + 4;
     BOOST_CHECK_EQUAL(before->gasAvailable() - after->gasAvailable(), intrinsic + 200 - 20);
 
     int64_t contextID = 13;
