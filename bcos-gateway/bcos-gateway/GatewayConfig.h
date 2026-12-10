@@ -276,8 +276,6 @@ public:
         }
     }
 
-    bool enableSSLVerify() const;
-
     bcos::crypto::Hash::Ptr const& hashImpl() const;
     std::string calculateShortNodeID(std::string const& rawNodeID) const
     {
@@ -317,8 +315,6 @@ private:
     uint8_t m_ssl_client_mode =
         boost::asio::ssl::context_base::verify_peer | boost::asio::ssl::verify_fail_if_no_peer_cert;
 
-    // enable ssl verify or not, default is true
-    bool m_enableSSLVerify = true;
     // p2p network listen IP
     std::string m_listenIP;
     // p2p network listen Port

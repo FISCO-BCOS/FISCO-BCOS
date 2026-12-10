@@ -18,6 +18,7 @@
  * @date 2022-1-07
  */
 #include "GatewayStatus.h"
+#include "bcos-framework/gateway/GatewayTypeDef.h"
 #include <mutex>
 #include <random>
 
@@ -164,6 +165,4 @@ void GatewayStatus::removeP2PNode(std::string const& _p2pNodeID)
         }
         pGroupInfo++;
     }
-    ROUTER_LOG(INFO) << LOG_DESC("GatewayStatus: removeP2PNode")
-                     << LOG_KV("p2pID", printShortP2pID(_p2pNodeID));
 }

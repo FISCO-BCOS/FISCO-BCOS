@@ -290,17 +290,15 @@ TransactionStatus MemoryStorage::enforceSubmitTransaction(Transaction::Ptr _tx)
                             << LOG_KV("importBatchHash", _tx->batchHash().abridged());
         return TransactionStatus::Malformed;
     }
-    // the transaction has already onChain, reject it
-    // check ledger tx
-    // check web3 tx
     if (auto result = m_config->txValidator()->checkTransaction(*_tx, true);
-        result == TransactionStatus::NonceCheckFail)
+        result != TransactionStatus::None)
     {
-        TXPOOL_LOG(WARNING) << LOG_DESC("enforce to seal failed for nonce check failed: ")
+        TXPOOL_LOG(WARNING) << LOG_DESC("enforce to seal failed ledger validation")
+                            << LOG_KV("result", static_cast<int>(result))
                             << LOG_KV("importTxHash", txHash)
                             << LOG_KV("importBatchId", _tx->batchId())
                             << LOG_KV("importBatchHash", _tx->batchHash().abridged());
-        return TransactionStatus::NonceCheckFail;
+        return result;
     }
 
     Transaction::Ptr tx = nullptr;

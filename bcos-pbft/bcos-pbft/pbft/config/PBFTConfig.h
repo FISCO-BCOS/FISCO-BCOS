@@ -351,17 +351,14 @@ public:
 
     void setConsensusNodeList(ConsensusNodeList _consensusNodeList) override
     {
-        if (!m_singlePointConsensus)
+        ConsensusConfig::setConsensusNodeList(std::move(_consensusNodeList));
+        if (!m_consensusNodeListUpdated)
         {
-            ConsensusConfig::setConsensusNodeList(_consensusNodeList);
-            if (!m_consensusNodeListUpdated)
-            {
-                return;
-            }
-            if (committedProposal())
-            {
-                notifyResetSealing(sealStartIndex());
-            }
+            return;
+        }
+        if (committedProposal())
+        {
+            notifyResetSealing(sealStartIndex());
         }
     }
 

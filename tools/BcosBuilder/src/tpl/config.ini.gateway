@@ -5,7 +5,7 @@
     sm_ssl=false
     nodes_path=./
     nodes_file=nodes.json
-    ; enable p2p ssl verify, default is true
+    ; P2P peer certificate verification is required.
     ; enable_ssl_verify = true
     ; FIB-186: bound concurrent in-flight TLS handshakes (global) so connection churn from a low-trust
     ; peer cannot saturate the shared I/O pool and starve consensus message delivery. Defaults shown.

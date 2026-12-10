@@ -364,11 +364,18 @@ std::string RouterTable::getNextHop(std::string const& _nodeID)
     {
         return emptyNextHop;
     }
-    if (it->second->distance() >= m_unreachableDistance)
+    if (!isReachable(*it->second))
     {
         return emptyNextHop;
     }
     return it->second->nextHop();
+}
+
+bool RouterTable::isReachable(std::string const& _nodeID) const
+{
+    ReadGuard lock(x_routerEntries);
+    const auto entry = m_routerEntries.find(_nodeID);
+    return entry != m_routerEntries.end() && isReachable(*entry->second);
 }
 
 std::set<std::string> RouterTable::getAllReachableNode()
@@ -378,7 +385,7 @@ std::set<std::string> RouterTable::getAllReachableNode()
     for (auto const& it : m_routerEntries)
     {
         auto entry = it.second;
-        if (entry->distance() < m_unreachableDistance)
+        if (isReachable(*entry))
         {
             reachableNodes.insert(entry->dstNode());
         }

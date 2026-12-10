@@ -517,6 +517,52 @@ BOOST_AUTO_TEST_CASE(cashRevert)
     }());
 }
 
+BOOST_AUTO_TEST_CASE(intrinsicGasActivationChangesDeploymentCost)
+{
+    using protocol::BlockVersion;
+    task::syncWait([this]() -> task::Task<void> {
+        constexpr int64_t intrinsic = 21000 + 32000 + 3 * 16 + 2 * 4 + 2;
+        for (const auto version : {BlockVersion::V3_17_1_VERSION, BlockVersion::V3_17_2_VERSION})
+        {
+            MutableStorage chainStorage;
+            bcostars::protocol::BlockHeaderImpl blockHeader;
+            blockHeader.setVersion(static_cast<uint32_t>(version));
+            blockHeader.setNumber(5772000 + static_cast<uint32_t>(version));
+            blockHeader.calculateHash(*cryptoSuite->hashImpl());
+
+            ledger::Features features;
+            features.setGenesisFeatures(version);
+            ledger::LedgerConfig config;
+            config.setFeatures(features);
+            auto deploy = [&](int contextID) -> task::Task<protocol::TransactionReceipt::Ptr> {
+                auto tx = transactionFactory.createTransaction(
+                    0, "", fromHex("60016000f3"), std::to_string(contextID), 0, "", "", 0);
+                co_return co_await executor.executeTransaction(
+                    chainStorage, blockHeader, *tx, contextID, config, false);
+            };
+
+            auto receipt = co_await deploy(0);
+            BOOST_REQUIRE_EQUAL(receipt->status(), 0);
+            // PUSH1, PUSH1 and expanding memory to one word cost 9 gas.
+            const auto expected = version == BlockVersion::V3_17_2_VERSION ? intrinsic + 200 : 20;
+            BOOST_CHECK_EQUAL(receipt->gasUsed(), expected + 9);
+            if (version == BlockVersion::V3_17_2_VERSION)
+            {
+                int contextID = 1;
+                for (const auto budget : {intrinsic - 1, intrinsic + 9 + 199})
+                {
+                    config.setGasLimit({budget, 0});
+                    auto rejected = co_await deploy(contextID++);
+                    BOOST_CHECK_EQUAL(rejected->status(),
+                        static_cast<int32_t>(protocol::TransactionStatus::OutOfGas));
+                    BOOST_CHECK_EQUAL(rejected->gasUsed(), budget);
+                    BOOST_CHECK(rejected->contractAddress().empty());
+                }
+            }
+        }
+    }());
+}
+
 BOOST_AUTO_TEST_CASE(buyGasFailsDrainsLowBalance)
 {
     // FIB-75: when sender balance is below the intrinsic gas penalty
@@ -580,13 +626,11 @@ BOOST_AUTO_TEST_CASE(buyGasFailsChargesIntrinsicPenalty)
         ledgerConfig.setFeatures(features);
         ledgerConfig.setGasPrice({"1", 0});
 
-        bcos::bytes helloworldBytecodeBinary;
-        boost::algorithm::unhex(helloworldBytecode, std::back_inserter(helloworldBytecodeBinary));
-
-        // gasPrice=1, gasLimit=100000 → maxGasCost=100000; intrinsicCost=21000.
-        // balance=50000 >= intrinsicCost but < maxGasCost → penalty = 21000. Final=29000.
-        auto transaction = transactionFactory.createTransaction(1, "", helloworldBytecodeBinary,
-            "0x5", 0, "", "", 0, std::string{}, "0x0", "0x1", 100000, "0x0", "0x0");
+        // At gasPrice 1, a balance of 50000 covers the empty call's intrinsic
+        // penalty (21000) but falls short of the full gas budget (100000).
+        auto transaction =
+            transactionFactory.createTransaction(1, "00000000000000000000000000000000000000ee",
+                bytes{}, "0x5", 0, "", "", 0, std::string{}, "0x0", "0x1", 100000, "0x0", "0x0");
         evmc_address senderAddress = unhexAddress("e0e794ca86d198042b64285c5ce667aee747509b"sv);
         transaction->forceSender(
             bytes(senderAddress.bytes, senderAddress.bytes + sizeof(senderAddress.bytes)));
@@ -630,16 +674,15 @@ BOOST_AUTO_TEST_CASE(buyGasAndRefundSuccessFlow)
         bcos::bytes helloworldBytecodeBinary;
         boost::algorithm::unhex(helloworldBytecode, std::back_inserter(helloworldBytecodeBinary));
 
-        // gasLimit=300000, tx.gasPrice=1: pre-deduct 300000; HelloWorld deploy uses ~149586,
-        // so ~150414 is refunded. Final balance = 1,000,000 - 149586.
+        // The gas budget covers both intrinsic gas and the deployment at 200 gas per byte.
         auto transaction = transactionFactory.createTransaction(1, "", helloworldBytecodeBinary,
-            "0x5", 0, "", "", 0, std::string{}, "0x0", "0x1", 300000, "0x0", "0x0");
+            "0x5", 0, "", "", 0, std::string{}, "0x0", "0x1", 3000000, "0x0", "0x0");
         evmc_address senderAddress = unhexAddress("e0e794ca86d198042b64285c5ce667aee747509b"sv);
         transaction->forceSender(
             bytes(senderAddress.bytes, senderAddress.bytes + sizeof(senderAddress.bytes)));
         dynamic_cast<bcostars::protocol::TransactionImpl&>(*transaction).mutableInner().type = 1;
 
-        constexpr static int64_t initBalance = 1'000'000;
+        constexpr static int64_t initBalance = 5'000'000;
         ledger::account::EVMAccount senderAccount(storage, senderAddress, false);
         co_await senderAccount.setBalance(initBalance);
 
@@ -650,6 +693,7 @@ BOOST_AUTO_TEST_CASE(buyGasAndRefundSuccessFlow)
         // Final balance = initBalance - gasUsed (gasPrice = 1)
         BOOST_CHECK_EQUAL(co_await senderAccount.balance(), initBalance - receipt->gasUsed());
         BOOST_CHECK_GT(receipt->gasUsed(), 0);
+        BOOST_CHECK_LT(receipt->gasUsed(), 3'000'000);
         // Nonce incremented
         BOOST_CHECK_EQUAL((co_await senderAccount.nonce()).value(), "6");
     }());

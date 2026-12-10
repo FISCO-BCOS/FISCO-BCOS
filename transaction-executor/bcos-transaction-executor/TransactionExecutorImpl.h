@@ -4,6 +4,7 @@
 #include "bcos-framework/protocol/BlockHeader.h"
 #include "bcos-framework/protocol/TransactionReceipt.h"
 #include "bcos-framework/protocol/TransactionReceiptFactory.h"
+#include "bcos-framework/protocol/TxGasModel.h"
 #include "bcos-task/Wait.h"
 #include "bcos-transaction-executor/EVMCResult.h"
 #include "bcos-utilities/BoostLog.h"
@@ -148,13 +149,13 @@ public:
                     {
                         co_return {};
                     }
-                    m_data->m_evmcResult.emplace(co_await m_data->m_hostContext.execute());
+                    m_data->m_evmcResult.emplace(co_await executeTopFrame());
                     co_await refundGas();
                 }
                 else
                 {
                     // Legacy path
-                    m_data->m_evmcResult.emplace(co_await m_data->m_hostContext.execute());
+                    m_data->m_evmcResult.emplace(co_await executeTopFrame());
                     co_await consumeBalance();
                 }
             }
@@ -164,6 +165,32 @@ public:
             }
 
             co_return {};
+        }
+
+        int64_t upfrontGas() const
+        {
+            const auto& hostContext = m_data->m_hostContext;
+            const auto& message = hostContext.message();
+            return protocol::gas::compute_tx_intrinsic_cost(hostContext.revision(),
+                message.kind == EVMC_CREATE, {message.input_data, message.input_size});
+        }
+
+        task::Task<EVMCResult> executeTopFrame()
+        {
+            auto& hostContext = m_data->m_hostContext;
+            if (hostContext.intrinsicGasEnabled())
+            {
+                auto& message = hostContext.mutableMessage();
+                const auto charge = upfrontGas();
+                if (message.gas < charge)
+                {
+                    co_return makeErrorEVMCResult(*m_data->m_executor.get().m_hashImpl,
+                        protocol::TransactionStatus::OutOfGas, EVMC_OUT_OF_GAS, 0,
+                        "Intrinsic gas too low", true);
+                }
+                message.gas -= charge;
+            }
+            co_return co_await hostContext.execute();
         }
 
         task::Task<bool> updateNonce()
@@ -248,7 +275,10 @@ public:
                 // an empty tx). If balance < intrinsic cost, drain what's left. This
                 // prevents free spam from repeatedly submitting under-funded transactions.
                 constexpr static int64_t INTRINSIC_GAS = 21000;
-                const auto intrinsicCost = u256(INTRINSIC_GAS) * gasPrice;
+                const auto penaltyGas = m_data->m_hostContext.intrinsicGasEnabled() ?
+                                            std::min(upfrontGas(), m_data->m_gasLimit) :
+                                            INTRINSIC_GAS;
+                const auto intrinsicCost = u256(penaltyGas) * gasPrice;
                 const auto penalty = std::min(senderBalance, intrinsicCost);
                 if (penalty > 0)
                 {

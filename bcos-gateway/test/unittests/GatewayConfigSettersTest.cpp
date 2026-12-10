@@ -75,7 +75,6 @@ BOOST_AUTO_TEST_CASE(settersAndGetters)
     BOOST_CHECK_NO_THROW(config->enableWhitelist());
     BOOST_CHECK_NO_THROW(config->peerWhitelist());
     BOOST_CHECK_NO_THROW(config->readonly());
-    BOOST_CHECK_NO_THROW(config->enableSSLVerify());
     BOOST_CHECK_NO_THROW(config->hashImpl());
 }
 

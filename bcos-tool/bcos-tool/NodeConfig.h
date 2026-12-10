@@ -86,7 +86,6 @@ public:
     size_t notifyWorkerNum() const;
     size_t verifierWorkerNum() const;
     int64_t txsExpirationTime() const;
-    bool checkBlockLimit() const;
 
     bool smCryptoType() const;
     std::string const& chainId() const;
@@ -273,7 +272,6 @@ public:
 
     bool checkTransactionSignature() const;
     bool checkParallelConflict() const;
-    bool singlePointConsensus() const;
     const bytes& forceSender() const;
 
     ledger::GenesisConfig const& genesisConfig() const;
@@ -336,7 +334,6 @@ private:
     size_t m_notifyWorkerNum{};
     size_t m_verifierWorkerNum{};
     int64_t m_txsExpirationTime{};
-    bool m_checkBlockLimit = true;
     // permit txs from free node or not
     bool m_enableTxsFromFreeNode = false;
     // pre-store backpressure tunables
@@ -505,7 +502,6 @@ private:
     // experimental
     bool m_checkTransactionSignature = true;
     bool m_checkParallelConflict = true;
-    bool m_singlePointConsensus = false;
     bytes m_forceSender;
 };
 

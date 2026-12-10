@@ -40,6 +40,30 @@ BOOST_AUTO_TEST_CASE(test_validPort)
     BOOST_CHECK(config->isValidPort(30300));
 }
 
+BOOST_AUTO_TEST_CASE(test_p2pRequiresCertificateVerification)
+{
+    GatewayConfig config;
+    boost::property_tree::ptree pt;
+    pt.put("p2p.enable_ssl_verify", true);
+    BOOST_CHECK_NO_THROW(config.initP2PConfig(pt, false));
+    pt.put("p2p.enable_ssl_verify", false);
+    for (const auto enableRouting : {false, true})
+    {
+        pt.put("p2p.enable_rip_protocol", enableRouting);
+        BOOST_CHECK_THROW(config.initP2PConfig(pt, false), InvalidParameter);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(test_gatewayUUIDLengthLimit)
+{
+    GatewayConfig config;
+    boost::property_tree::ptree pt;
+    pt.put("p2p.uuid", std::string(MAX_GATEWAY_UUID_LENGTH, 'a'));
+    BOOST_CHECK_NO_THROW(config.initP2PConfig(pt, true));
+    pt.put("p2p.uuid", std::string(MAX_GATEWAY_UUID_LENGTH + 1, 'a'));
+    BOOST_CHECK_THROW(config.initP2PConfig(pt, true), InvalidParameter);
+}
+
 BOOST_AUTO_TEST_CASE(test_validIP)
 {
     auto config = std::make_shared<GatewayConfig>();

@@ -103,6 +103,7 @@ public:
         feature_raw_address,
         feature_rpbft_vrf_type_secp256k1,
         feature_balance_policy2,  // 转账白名单 Transfer whitelist
+        bugfix_tx_intrinsic_gas,  // Charge EVM intrinsic gas and 200 gas per deployed byte.
     };
 
 private:

@@ -483,15 +483,6 @@ void PBFTInitializer::createPBFT()
             }
         });
     }
-
-    if (m_nodeConfig->singlePointConsensus())
-    {
-        ConsensusNodeList nodeList;
-        nodeList.emplace_back(
-            m_protocolInitializer->keyPair()->publicKey(), Type::consensus_sealer, 1, 0, 0);
-        pbftConfig->setConsensusNodeList(std::move(nodeList));
-        pbftConfig->setSinglePointConsensus(true);
-    }
 }
 
 void PBFTInitializer::createSync()

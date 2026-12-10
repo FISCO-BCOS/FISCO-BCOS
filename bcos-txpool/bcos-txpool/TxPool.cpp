@@ -633,10 +633,9 @@ void TxPool::init()
     TXPOOL_LOG(INFO) << LOG_DESC("fetch history nonces success");
 
     // create LedgerNonceChecker and set it into the validator
-    TXPOOL_LOG(INFO) << LOG_DESC("init txs validator")
-                     << LOG_KV("checkBlockLimit", m_checkBlockLimit);
+    TXPOOL_LOG(INFO) << LOG_DESC("init txs validator");
     auto ledgerNonceChecker = std::make_shared<LedgerNonceChecker>(
-        nonceList, ledgerConfig->blockNumber(), blockLimit, m_checkBlockLimit);
+        nonceList, ledgerConfig->blockNumber(), blockLimit, /*checkBlockLimit=*/true);
 
     auto validator = std::dynamic_pointer_cast<TxValidator>(m_config->txValidator());
     validator->setLedgerNonceChecker(ledgerNonceChecker);
@@ -827,10 +826,6 @@ void bcos::txpool::TxPool::setTreeRouter(bcos::tool::TreeTopology::Ptr _treeRout
 tool::TreeTopology::Ptr bcos::txpool::TxPool::treeRouter() const
 {
     return m_treeRouter;
-}
-void bcos::txpool::TxPool::setCheckBlockLimit(bool _checkBlockLimit)
-{
-    m_checkBlockLimit = _checkBlockLimit;
 }
 void bcos::txpool::TxPool::registerTxsNotifier(
     std::function<void(size_t, std::function<void(Error::Ptr)>)> _txsNotifier)
