@@ -23,6 +23,7 @@
 #include "../vm/Precompiled.h"
 #include "TransactionExecutive.h"
 #include "bcos-framework/ledger/FeaturesStorage.h"
+#include "bcos-framework/protocol/TxGasModel.h"
 #include "bcos-framework/storage/StorageInterface.h"
 #include "bcos-framework/storage/Table.h"
 #include "bcos-task/Wait.h"
@@ -138,6 +139,22 @@ void BlockContext::setVMSchedule()
     else
     {
         m_schedule = FiscoBcosSchedule;
+    }
+    if (!m_isWasm && m_features.get(ledger::Features::Flag::bugfix_tx_intrinsic_gas))
+    {
+        m_schedule.createDataGas = protocol::gas::CODE_DEPOSIT_GAS;
+    }
+}
+
+void BlockContext::setFeatures(ledger::Features features)
+{
+    const auto flag = ledger::Features::Flag::bugfix_tx_intrinsic_gas;
+    const bool refreshSchedule = !m_isWasm && (m_features.get(flag) || features.get(flag));
+    m_features = std::move(features);
+    if (refreshSchedule)
+    {
+        // Calls use the features of the next block, including its code deposit price.
+        setVMSchedule();
     }
 }
 
