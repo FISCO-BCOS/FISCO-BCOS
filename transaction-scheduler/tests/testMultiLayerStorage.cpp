@@ -157,6 +157,40 @@ BOOST_AUTO_TEST_CASE(mergeViewPersistsToBackend)
     }());
 }
 
+BOOST_AUTO_TEST_CASE(committedSnapshotIsPointInTime)
+{
+    task::syncWait([this]() -> task::Task<void> {
+        StateKey const key{"test_table"sv, "snapshot_key"sv};
+        StateKey const added{"test_table"sv, "added_after_snapshot"sv};
+        auto initial = multiLayerStorage.fork();
+        initial.newMutable();
+        co_await storage2::writeOne(initial, key, storage::Entry{"old"});
+        multiLayerStorage.pushView(std::move(initial));
+        co_await multiLayerStorage.mergeBackStorage();
+
+        auto before = multiLayerStorage.forkCommittedSnapshot();
+        auto next = multiLayerStorage.fork();
+        next.newMutable();
+        co_await storage2::writeOne(next, key, storage::Entry{"new"});
+        co_await storage2::writeOne(next, added, storage::Entry{"added"});
+        multiLayerStorage.pushView(std::move(next));
+        co_await multiLayerStorage.mergeBackStorage();
+
+        auto during = multiLayerStorage.forkCommittedSnapshot(&before);
+        auto after = multiLayerStorage.forkCommittedSnapshot();
+        auto const beforeRows = co_await storage2::readSome(before, std::array{key, added});
+        auto const duringRows = co_await storage2::readSome(during, std::array{key, added});
+        auto const afterRows = co_await storage2::readSome(after, std::array{key, added});
+        BOOST_REQUIRE(beforeRows[0] && duringRows[0] && afterRows[0] && afterRows[1]);
+        BOOST_CHECK_EQUAL(beforeRows[0]->get(), "old");
+        BOOST_CHECK(!beforeRows[1]);
+        BOOST_CHECK_EQUAL(duringRows[0]->get(), "old");
+        BOOST_CHECK(!duringRows[1]);
+        BOOST_CHECK_EQUAL(afterRows[0]->get(), "new");
+        BOOST_CHECK_EQUAL(afterRows[1]->get(), "added");
+    }());
+}
+
 BOOST_AUTO_TEST_CASE(mergeViewNoMutableIsNoop)
 {
     task::syncWait([this]() -> task::Task<void> {
