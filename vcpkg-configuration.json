@@ -17,6 +17,7 @@
   ],
   "overlay-ports": [
     "./ports/boost-context",
+    "./ports/s2n",
     "./ports/tarscpp",
     "./ports/rapidhash",
     "./ports/openssl",
