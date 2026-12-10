@@ -91,6 +91,7 @@ public:
     void setIsCall(bool isCall);
 
     void setEnablePreFinishType(bool enable);
+    void setRestartSeqOnSendBack(bool enable);
 
 protected:
     virtual void executorCall(bcos::protocol::ExecutionMessage::UniquePtr input,
@@ -132,6 +133,7 @@ protected:
     bool m_hasContractTableChanged = false;
     bool m_isCall;
     bool m_enablePreFinishType = false;
+    bool m_restartSeqOnSendBack = false;
 
 
     mutable SharedMutex x_concurrentLock;
