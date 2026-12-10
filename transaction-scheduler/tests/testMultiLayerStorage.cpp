@@ -7,8 +7,12 @@
 #include "bcos-transaction-scheduler/ReadWriteSetStorage.h"
 #include <fmt/format.h>
 #include <boost/test/unit_test.hpp>
+#include <chrono>
+#include <future>
+#include <optional>
 #include <range/v3/view/enumerate.hpp>
 #include <ranges>
+#include <thread>
 #include <variant>
 
 using namespace bcos;
@@ -189,6 +193,157 @@ BOOST_AUTO_TEST_CASE(committedSnapshotIsPointInTime)
         BOOST_CHECK_EQUAL(afterRows[0]->get(), "new");
         BOOST_CHECK_EQUAL(afterRows[1]->get(), "added");
     }());
+}
+
+BOOST_AUTO_TEST_CASE(committedSnapshotCopiesDerivedBackend)
+{
+    struct DerivedBackend : BackendStorage
+    {
+        DerivedBackend() = default;
+
+        int generation = 0;
+        int snapshotGeneration() const { return generation; }
+    };
+
+    static_assert(
+        !std::same_as<decltype(std::declval<DerivedBackend&>().readSnapshot()), DerivedBackend>);
+    DerivedBackend backend;
+    TrivialCheckpointStorage<StateKey, StateValue, DerivedBackend> checkpointBackend(backend);
+    MultiLayerStorage<MutableStorage, void, decltype(checkpointBackend)> multiLayerStorage(
+        checkpointBackend);
+
+    task::syncWait([&]() -> task::Task<void> {
+        StateKey const key{"test_table"sv, "derived_snapshot_key"sv};
+        StateKey const added{"test_table"sv, "derived_added_after_snapshot"sv};
+        backend.generation = 7;
+        co_await storage2::writeOne(backend, key, storage::Entry{"old"});
+        auto before = multiLayerStorage.forkCommittedSnapshot();
+
+        backend.generation = 8;
+        co_await storage2::writeOne(backend, key, storage::Entry{"new"});
+        co_await storage2::writeOne(backend, added, storage::Entry{"added"});
+        auto pinned = multiLayerStorage.forkCommittedSnapshot(&before);
+        auto after = multiLayerStorage.forkCommittedSnapshot();
+
+        auto const beforeRows = co_await storage2::readSome(before, std::array{key, added});
+        auto const pinnedRows = co_await storage2::readSome(pinned, std::array{key, added});
+        auto const afterRows = co_await storage2::readSome(after, std::array{key, added});
+        BOOST_REQUIRE(beforeRows[0] && pinnedRows[0] && afterRows[0] && afterRows[1]);
+        BOOST_CHECK_EQUAL(beforeRows[0]->get(), "old");
+        BOOST_CHECK(!beforeRows[1]);
+        BOOST_CHECK_EQUAL(pinnedRows[0]->get(), "old");
+        BOOST_CHECK(!pinnedRows[1]);
+        BOOST_CHECK_EQUAL(afterRows[0]->get(), "new");
+        BOOST_CHECK_EQUAL(afterRows[1]->get(), "added");
+        BOOST_CHECK_EQUAL(before.backendStorageRef().snapshotGeneration(), 7);
+        BOOST_CHECK_EQUAL(pinned.backendStorageRef().snapshotGeneration(), 7);
+        BOOST_CHECK_EQUAL(after.backendStorageRef().snapshotGeneration(), 8);
+    }());
+}
+
+BOOST_AUTO_TEST_CASE(committedSnapshotWaitsForMultiBucketMerge)
+{
+    using namespace std::chrono_literals;
+    using ConcurrentStorage = memory_storage::MemoryStorage<StateKey, StateValue,
+        memory_storage::Attribute(memory_storage::ORDERED | memory_storage::CONCURRENT |
+                                  memory_storage::LOGICAL_DELETION),
+        std::hash<StateKey>>;
+    constexpr unsigned bucketCount = 8;
+
+    ConcurrentStorage backendStorage(bucketCount);
+    TrivialCheckpointStorage<StateKey, StateValue, ConcurrentStorage> checkpointBackend(
+        backendStorage);
+    MultiLayerStorage<ConcurrentStorage, void, decltype(checkpointBackend)> multiLayerStorage(
+        checkpointBackend);
+
+    auto keyInBucket = [&](unsigned bucket, std::string_view prefix) {
+        for (unsigned index = 0;; ++index)
+        {
+            StateKey key{"test_table"sv, fmt::format("{}:{}", prefix, index)};
+            if (backendStorage.getBucketIndex(key) == bucket)
+            {
+                return key;
+            }
+        }
+    };
+    auto const updatedKey = keyInBucket(1, "updated");
+    auto const removedKey = keyInBucket(3, "removed");
+    auto const blockedKey = keyInBucket(6, "blocked");
+
+    task::syncWait([&]() -> task::Task<void> {
+        co_await storage2::writeOne(backendStorage, updatedKey, storage::Entry{"old-updated"});
+        co_await storage2::writeOne(backendStorage, removedKey, storage::Entry{"old-removed"});
+        co_await storage2::writeOne(backendStorage, blockedKey, storage::Entry{"old-blocked"});
+    }());
+    auto before = multiLayerStorage.forkCommittedSnapshot();
+
+    task::syncWait([&]() -> task::Task<void> {
+        auto next = multiLayerStorage.fork();
+        next.newMutable(bucketCount);
+        co_await storage2::writeOne(next, updatedKey, storage::Entry{"new-updated"});
+        co_await storage2::removeOne(next, removedKey);
+        co_await storage2::writeOne(next, blockedKey, storage::Entry{"new-blocked"});
+        multiLayerStorage.pushView(std::move(next));
+    }());
+
+    std::optional<ConcurrentStorage::Lock> blockedLock;
+    blockedLock.emplace(backendStorage.getBucket(blockedKey).mutex, true);
+    auto mergeFuture = std::async(
+        std::launch::async, [&] { task::syncWait(multiLayerStorage.mergeBackStorage()); });
+
+    auto observedPartialMerge = false;
+    auto const deadline = std::chrono::steady_clock::now() + 10s;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        auto const rows =
+            task::syncWait(storage2::readSome(backendStorage, std::array{updatedKey, removedKey}));
+        if (rows[0] && rows[0]->get() == "new-updated" && !rows[1])
+        {
+            observedPartialMerge = true;
+            break;
+        }
+        if (mergeFuture.wait_for(0s) == std::future_status::ready)
+        {
+            break;
+        }
+        std::this_thread::yield();
+    }
+
+    std::promise<void> snapshotStarted;
+    auto snapshotStartedFuture = snapshotStarted.get_future();
+    auto snapshotFuture = std::async(std::launch::async, [&] {
+        snapshotStarted.set_value();
+        return multiLayerStorage.forkCommittedSnapshot();
+    });
+    snapshotStartedFuture.wait();
+    auto const snapshotBlocked = snapshotFuture.wait_for(50ms) == std::future_status::timeout;
+
+    blockedLock.reset();
+    mergeFuture.get();
+    auto during = snapshotFuture.get();
+
+    BOOST_CHECK(observedPartialMerge);
+    BOOST_CHECK(snapshotBlocked);
+    auto const keys = std::array{updatedKey, removedKey, blockedKey};
+    auto const beforeRows = task::syncWait(storage2::readSome(before, keys));
+    auto const duringRows = task::syncWait(storage2::readSome(during, keys));
+    auto const backendRows = task::syncWait(storage2::readSome(backendStorage, keys));
+    BOOST_REQUIRE(beforeRows[0] && beforeRows[1] && beforeRows[2]);
+    BOOST_CHECK_EQUAL(beforeRows[0]->get(), "old-updated");
+    BOOST_CHECK_EQUAL(beforeRows[1]->get(), "old-removed");
+    BOOST_CHECK_EQUAL(beforeRows[2]->get(), "old-blocked");
+    BOOST_REQUIRE(duringRows[0] && !duringRows[1] && duringRows[2]);
+    BOOST_CHECK_EQUAL(duringRows[0]->get(), "new-updated");
+    BOOST_CHECK_EQUAL(duringRows[2]->get(), "new-blocked");
+    BOOST_REQUIRE(backendRows[0] && !backendRows[1] && backendRows[2]);
+    BOOST_CHECK_EQUAL(backendRows[0]->get(), "new-updated");
+    BOOST_CHECK_EQUAL(backendRows[2]->get(), "new-blocked");
+
+    task::syncWait(storage2::writeOne(backendStorage, updatedKey, storage::Entry{"later"}));
+    auto const stableRows = task::syncWait(storage2::readSome(during, keys));
+    BOOST_REQUIRE(stableRows[0] && !stableRows[1] && stableRows[2]);
+    BOOST_CHECK_EQUAL(stableRows[0]->get(), "new-updated");
+    BOOST_CHECK_EQUAL(stableRows[2]->get(), "new-blocked");
 }
 
 BOOST_AUTO_TEST_CASE(mergeViewNoMutableIsNoop)
