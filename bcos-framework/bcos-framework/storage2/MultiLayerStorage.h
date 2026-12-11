@@ -798,7 +798,16 @@ public:
             {
                 if (!layers.empty())
                 {
-                    MutableStorageType finalizedDelta;
+                    auto finalizedDelta = [&] {
+                        if constexpr (requires { m_latestBackend.m_buckets.size(); })
+                        {
+                            return MutableStorageType(m_latestBackend.m_buckets.size());
+                        }
+                        else
+                        {
+                            return MutableStorageType();
+                        }
+                    }();
                     for (auto const& layer : layers)
                     {
                         if (!layer)
@@ -864,7 +873,7 @@ public:
                     }
                 }
                 m_retiredRoot = previousFinalized;
-                m_retiredView = std::move(m_preFinalizeView);
+                m_retiredView.emplace(std::move(*m_preFinalizeView));
             }
             m_preFinalizeView.reset();
             report.pruned.insert(report.pruned.end(), pruned.begin(), pruned.end());
@@ -1028,9 +1037,11 @@ private:
         requires(std::remove_reference_t<OpenedStorage>& storage) { storage.readSnapshot(); },
         "MultiLayerStorage requires point-in-time backend snapshots");
 
-    /// Borrow the same pinned backend as @p pinned, or capture the current backend version.
+    /// Borrow the same pinned backend as @p pinned, or capture a point-in-time snapshot of the
+    /// current backend. Owned snapshots bypass the mutable cache.
     ViewType backendSnapshot(ViewType* pinned = nullptr)
     {
+        std::unique_lock mergeLock(m_mergeMutex);
         auto& backend = pinned ? pinned->backendStorageRef() : m_latestBackend;
         using SnapshotBackend = std::remove_reference_t<OpenedStorage>;
         if constexpr (std::same_as<decltype(backend.readSnapshot()), SnapshotBackend>)

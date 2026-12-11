@@ -191,7 +191,7 @@ public:
         m_maxCapacity = capacity;
     }
 
-    // The copy constructor locks every source bucket, producing one point-in-time view.
+    // The copy constructor locks every source bucket while copying its contents.
     MemoryStorage readSnapshot() { return MemoryStorage(*this); }
 
     void clear()
