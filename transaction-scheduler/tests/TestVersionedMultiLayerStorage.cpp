@@ -8,8 +8,10 @@
 #include <boost/test/unit_test.hpp>
 #include <atomic>
 #include <chrono>
+#include <coroutine>
 #include <future>
 #include <semaphore>
+#include <thread>
 
 using namespace bcos;
 using namespace bcos::storage2;
@@ -92,6 +94,59 @@ BOOST_AUTO_TEST_CASE(finalizedViewCopiesDerivedBackend)
         BOOST_CHECK_EQUAL(before.backendStorageRef().snapshotGeneration(), 7);
         BOOST_CHECK_EQUAL(after.backendStorageRef().snapshotGeneration(), 8);
     }());
+}
+
+BOOST_AUTO_TEST_CASE(finalizeCanResumeOnAnotherThread)
+{
+    struct ThreadSwitchBackend : BackendStorage
+    {
+        ThreadSwitchBackend() = default;
+        ThreadSwitchBackend(ThreadSwitchBackend const& other) : BackendStorage(other) {}
+
+        struct SwitchToNewThread
+        {
+            ThreadSwitchBackend& backend;
+
+            static bool await_ready() noexcept { return false; }
+            void await_suspend(std::coroutine_handle<> handle)
+            {
+                auto& backendRef = backend;
+                std::thread([handle, &backendRef] {
+                    handle.resume();
+                    backendRef.mergeReturned.release();
+                }).detach();
+            }
+            static void await_resume() noexcept {}
+        };
+
+        task::Task<void> merge(MutableStorage& fromStorage)
+        {
+            co_await SwitchToNewThread{*this};
+            mergeThread = std::this_thread::get_id();
+            co_await BackendStorage::merge(fromStorage);
+        }
+
+        std::binary_semaphore mergeReturned{0};
+        std::thread::id mergeThread{};
+    };
+
+    ThreadSwitchBackend backend;
+    TrivialCheckpointStorage<StateKey, StateValue, ThreadSwitchBackend> checkpoint(backend);
+    VersionedMultiLayerStorage<MutableStorage, void, decltype(checkpoint)> storage(checkpoint);
+    auto next = storage.finalizedView();
+    next.newMutable();
+    StateKey const key{"test_table"sv, "cross_thread_finalize"sv};
+    task::syncWait(storage2::writeOne(next, key, storage::Entry{"committed"}));
+    auto const nodeId = bcos::test::attachTreeLayer(storage, next);
+    auto const callerThread = std::this_thread::get_id();
+
+    BOOST_CHECK_NO_THROW(task::syncWait(storage.finalizeUpTo(nodeId)));
+    backend.mergeReturned.acquire();
+    BOOST_CHECK(backend.mergeThread != callerThread);
+    BOOST_CHECK_NO_THROW(storage.forkMutable(storage.finalizedTip()));
+    auto committed = task::syncWait(storage2::readOne(storage.latestBackend(), key));
+    BOOST_REQUIRE(committed);
+    BOOST_CHECK_EQUAL(committed->get(), "committed");
 }
 
 BOOST_AUTO_TEST_CASE(finalizedViewWaitsForMultiBucketMerge)

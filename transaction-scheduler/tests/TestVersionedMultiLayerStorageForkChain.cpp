@@ -362,6 +362,70 @@ BOOST_AUTO_TEST_CASE(treeRejectsStaleExecutionParent)
     BOOST_CHECK(!multiLayerStorage.contains(b));
 }
 
+BOOST_AUTO_TEST_CASE(treeAppendLayerRejectsStaleExecutionParent)
+{
+    auto const finalized = h256(170);
+    auto const a = h256(171);
+    auto const b = h256(172);
+    multiLayerStorage.initializeFinalized(finalized);
+    multiLayerStorage.attach(a, finalized, {layerWith("shared", "state")});
+
+    auto execution = multiLayerStorage.forkMutable(a);
+    multiLayerStorage.appendLayer(a, layerWith("shared", "finalized-metadata"));
+    BOOST_CHECK_THROW(
+        multiLayerStorage.attach(b, a, {layerWith("b", "1")}, execution.parentGeneration),
+        StaleStorageParentError);
+    BOOST_CHECK(!multiLayerStorage.contains(b));
+}
+
+BOOST_AUTO_TEST_CASE(treeFinalizeKeepsBranchesPrunedAtDifferentDepths)
+{
+    auto const finalized = h256(180);
+    auto const a = h256(181);
+    auto const a2 = h256(182);
+    auto const b = h256(183);
+    auto const c = h256(184);
+    task::syncWait(
+        storage2::writeOne(backendStorage, StateKey{"t"sv, "base"sv}, storage::Entry{"base"}));
+    multiLayerStorage.initializeFinalized(finalized);
+    multiLayerStorage.attach(a, finalized, {layerWith("base", "a"), layerWith("a-only", "a")});
+    multiLayerStorage.attach(a2, a, {layerWith("a2-only", "a2")});
+    multiLayerStorage.attach(b, finalized, {layerWith("b-only", "b")});
+    multiLayerStorage.attach(c, a, {layerWith("c-only", "c")});
+
+    auto report = task::syncWait(multiLayerStorage.finalizeUpTo(a2));
+    BOOST_REQUIRE_EQUAL(report.pruned.size(), 2U);
+    BOOST_CHECK_EQUAL(report.pruned[0], b);
+    BOOST_CHECK_EQUAL(report.pruned[1], c);
+    BOOST_REQUIRE(multiLayerStorage.layersAt(b).has_value());
+    BOOST_REQUIRE(multiLayerStorage.layersAt(c).has_value());
+
+    auto retiredB = multiLayerStorage.viewAt(b).value();
+    auto retiredC = multiLayerStorage.viewAt(c).value();
+    BOOST_CHECK_EQUAL(readRow(retiredB, "base").value_or("<none>"), "base");
+    BOOST_CHECK_EQUAL(readRow(retiredB, "b-only").value_or("<none>"), "b");
+    BOOST_CHECK_EQUAL(readRow(retiredC, "base").value_or("<none>"), "a");
+    BOOST_CHECK_EQUAL(readRow(retiredC, "a-only").value_or("<none>"), "a");
+    BOOST_CHECK_EQUAL(readRow(retiredC, "c-only").value_or("<none>"), "c");
+    BOOST_CHECK(!multiLayerStorage.viewAt(a).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(treeDiscardBranchRemovesInternalChildIndexes)
+{
+    auto const finalized = h256(190);
+    auto const a = h256(191);
+    auto const b = h256(192);
+    multiLayerStorage.initializeFinalized(finalized);
+    multiLayerStorage.attach(a, finalized, {layerWith("a", "1")});
+    multiLayerStorage.attach(b, a, {layerWith("b", "1")});
+
+    auto discarded = multiLayerStorage.discardBranch(a);
+    BOOST_REQUIRE_EQUAL(discarded.size(), 2U);
+    multiLayerStorage.attach(a, finalized, {layerWith("a", "reattached")});
+    BOOST_CHECK_NO_THROW(multiLayerStorage.discardLeaf(a));
+    BOOST_CHECK(!multiLayerStorage.contains(a));
+}
+
 BOOST_FIXTURE_TEST_CASE(treeFailedFinalizeKeepsTreeForRetry, VersionedFailingFinalizeFixture)
 {
     auto const finalized = h256(150);

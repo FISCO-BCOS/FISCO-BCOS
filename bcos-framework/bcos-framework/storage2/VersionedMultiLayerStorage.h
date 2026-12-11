@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <semaphore>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -73,16 +74,32 @@ private:
         std::vector<LayerPtr> layers;
     };
 
+    class FinalizationGuard
+    {
+    public:
+        explicit FinalizationGuard(std::binary_semaphore& semaphore) : m_semaphore(semaphore)
+        {
+            m_semaphore.acquire();
+        }
+        FinalizationGuard(const FinalizationGuard&) = delete;
+        FinalizationGuard& operator=(const FinalizationGuard&) = delete;
+        ~FinalizationGuard() noexcept { m_semaphore.release(); }
+
+    private:
+        std::binary_semaphore& m_semaphore;
+    };
+
     NodeId m_finalized{};
     uint64_t m_generation = 0;
     std::unordered_map<NodeId, TreeNode> m_nodes;
     std::unordered_map<NodeId, std::unordered_set<NodeId>> m_children;
     std::optional<ViewType> m_preFinalizeView;
-    // Keep the last pruned branch readable during the scheduler's publication window.
+    // Keep pruned branches readable during the scheduler's publication window.
     std::optional<ViewType> m_retiredView;
     NodeId m_retiredRoot{};
     std::unordered_map<NodeId, TreeNode> m_retiredNodes;
-    std::mutex m_finalizeMutex;
+    std::unordered_map<NodeId, TreeNode> m_retiredAncestors;
+    std::binary_semaphore m_finalizeSemaphore{1};
     std::mutex m_treeMutex;
 
 public:
@@ -99,7 +116,7 @@ public:
 
     void initializeFinalized(const NodeId& id)
     {
-        std::unique_lock finalizeLock(m_finalizeMutex);
+        FinalizationGuard finalizeGuard(m_finalizeSemaphore);
         std::unique_lock treeLock(m_treeMutex);
         if (m_finalized == id)
         {
@@ -112,6 +129,7 @@ public:
         m_finalized = id;
         m_children.clear();
         m_retiredNodes.clear();
+        m_retiredAncestors.clear();
         m_retiredView.reset();
         ++m_generation;
     }
@@ -148,7 +166,7 @@ public:
 
     ExecutionView forkMutable(const NodeId& parent)
     {
-        std::unique_lock finalizeLock(m_finalizeMutex);
+        FinalizationGuard finalizeGuard(m_finalizeSemaphore);
         std::unique_lock treeLock(m_treeMutex);
         auto view = viewAtLocked(parent);
         if (!view)
@@ -193,7 +211,7 @@ public:
     void attach(const NodeId& id, const NodeId& parent, std::vector<LayerPtr> layers,
         std::optional<uint64_t> expectedParentGeneration = std::nullopt)
     {
-        std::unique_lock finalizeLock(m_finalizeMutex);
+        FinalizationGuard finalizeGuard(m_finalizeSemaphore);
         std::unique_lock treeLock(m_treeMutex);
         if (expectedParentGeneration && *expectedParentGeneration != m_generation)
         {
@@ -240,7 +258,7 @@ public:
 
     void appendLayer(const NodeId& id, LayerPtr layer)
     {
-        std::unique_lock finalizeLock(m_finalizeMutex);
+        FinalizationGuard finalizeGuard(m_finalizeSemaphore);
         std::unique_lock treeLock(m_treeMutex);
         auto it = m_nodes.find(id);
         if (it == m_nodes.end())
@@ -248,16 +266,23 @@ public:
             BOOST_THROW_EXCEPTION(UnknownStorageNodeError{});
         }
         it->second.layers.push_back(std::move(layer));
+        ++m_generation;
     }
 
     task::Task<FinalizationReport> finalizeUpTo(const NodeId& target)
     {
-        std::unique_lock finalizeLock(m_finalizeMutex);
+        FinalizationGuard finalizeGuard(m_finalizeSemaphore);
         FinalizationReport report;
         std::vector<NodeId> path;
+        NodeId finalizationRoot;
+        std::unordered_map<NodeId, TreeNode> finalizationNodes;
+        std::optional<ViewType> finalizationView;
+        bool retirementStarted = false;
         {
             std::unique_lock treeLock(m_treeMutex);
             report.finalizedTip = m_finalized;
+            finalizationRoot = m_finalized;
+            finalizationNodes = m_nodes;
             auto cursor = target;
             while (cursor != m_finalized)
             {
@@ -275,12 +300,8 @@ public:
         for (auto const& id : path)
         {
             std::vector<LayerPtr> layers;
-            std::unordered_map<NodeId, TreeNode> previousNodes;
-            NodeId previousFinalized;
             {
                 std::unique_lock treeLock(m_treeMutex);
-                previousNodes = m_nodes;
-                previousFinalized = m_finalized;
                 auto it = m_nodes.find(id);
                 if (it == m_nodes.end())
                 {
@@ -359,20 +380,46 @@ public:
                 }
             }
             rebuildChildrenLocked();
-            if (!pruned.empty())
+            if (!finalizationView)
             {
-                m_retiredNodes.clear();
-                for (auto const& prunedId : pruned)
-                {
-                    if (auto it = previousNodes.find(prunedId); it != previousNodes.end())
-                    {
-                        m_retiredNodes.emplace(prunedId, std::move(it->second));
-                    }
-                }
-                m_retiredRoot = previousFinalized;
-                m_retiredView.emplace(std::move(*m_preFinalizeView));
+                finalizationView.emplace(std::move(*m_preFinalizeView));
             }
             m_preFinalizeView.reset();
+            if (!pruned.empty())
+            {
+                if (!retirementStarted)
+                {
+                    m_retiredNodes.clear();
+                    m_retiredAncestors.clear();
+                    m_retiredRoot = finalizationRoot;
+                    m_retiredView.emplace(std::move(*finalizationView));
+                    finalizationView.reset();
+                    retirementStarted = true;
+                }
+                for (auto const& prunedId : pruned)
+                {
+                    auto it = finalizationNodes.find(prunedId);
+                    if (it == finalizationNodes.end())
+                    {
+                        continue;
+                    }
+                    m_retiredNodes.emplace(prunedId, it->second);
+                    auto cursor = it->second.parent;
+                    while (cursor != finalizationRoot)
+                    {
+                        auto ancestor = finalizationNodes.find(cursor);
+                        if (ancestor == finalizationNodes.end())
+                        {
+                            break;
+                        }
+                        if (!m_retiredNodes.contains(cursor))
+                        {
+                            m_retiredAncestors.emplace(cursor, ancestor->second);
+                        }
+                        cursor = ancestor->second.parent;
+                    }
+                }
+            }
             report.pruned.insert(report.pruned.end(), pruned.begin(), pruned.end());
             ++m_generation;
         }
@@ -381,7 +428,7 @@ public:
 
     std::vector<NodeId> discardLeaf(const NodeId& id)
     {
-        std::unique_lock finalizeLock(m_finalizeMutex);
+        FinalizationGuard finalizeGuard(m_finalizeSemaphore);
         std::unique_lock treeLock(m_treeMutex);
         auto it = m_nodes.find(id);
         if (it == m_nodes.end())
@@ -402,7 +449,7 @@ public:
 
     std::vector<NodeId> discardBranch(const NodeId& id)
     {
-        std::unique_lock finalizeLock(m_finalizeMutex);
+        FinalizationGuard finalizeGuard(m_finalizeSemaphore);
         std::unique_lock treeLock(m_treeMutex);
         auto it = m_nodes.find(id);
         if (it == m_nodes.end())
@@ -416,6 +463,7 @@ public:
         for (auto const& nodeId : discarded)
         {
             m_nodes.erase(nodeId);
+            m_children.erase(nodeId);
             result.push_back(nodeId);
         }
         eraseChildLocked(parent, id);
@@ -468,13 +516,21 @@ private:
         auto cursor = id;
         while (cursor != m_retiredRoot)
         {
-            auto it = m_retiredNodes.find(cursor);
-            if (it == m_retiredNodes.end())
+            TreeNode const* node = nullptr;
+            if (auto it = m_retiredNodes.find(cursor); it != m_retiredNodes.end())
+            {
+                node = std::addressof(it->second);
+            }
+            else if (auto it = m_retiredAncestors.find(cursor); it != m_retiredAncestors.end())
+            {
+                node = std::addressof(it->second);
+            }
+            if (!node)
             {
                 return std::nullopt;
             }
-            chain.push_back(std::addressof(it->second));
-            cursor = it->second.parent;
+            chain.push_back(node);
+            cursor = node->parent;
         }
 
         std::vector<LayerPtr> layers;
