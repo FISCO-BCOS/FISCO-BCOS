@@ -59,6 +59,20 @@ Session::Session(
                               std::min<size_t>(_recvBufferSize, INITIAL_SESSION_RECV_BUFFER_SIZE)),
     m_server(server),
     m_socket(std::move(socket)),
+    m_recvChannel(
+        [weakHost = m_server.get().weak_from_this()](std::function<void()> wake) {
+            auto host = weakHost.lock();
+            if (host && host->haveNetwork())
+            {
+                host->asioInterface()->post(std::move(wake));
+            }
+            else
+            {
+                wake();
+            }
+        },
+        MAX_RECV_QUEUE_FRAMES, MAX_RECV_QUEUE_BYTES,
+        [](const Message& message) { return message.ownedStorageBytes(); }),
     m_sessionCallbackManager(server.sessionCallbackManager()),
     m_idleCheckTimer(
         std::make_shared<Timer>(m_socket->ioService(), m_idleTimeInterval, "idleChecker"))
@@ -160,6 +174,11 @@ static task::Task<boost::system::error_code> send(
 std::size_t Session::writeQueueSize()
 {
     return static_cast<std::size_t>(!m_writeQueue.empty());
+}
+
+std::size_t Session::recvQueueSize() const
+{
+    return m_recvChannel.size();
 }
 
 bool Session::tryPopSomeEncodedMsgs(
@@ -493,6 +512,7 @@ void Session::drop(DisconnectReason _reason)
         errorCode = P2PExceptionType::DuplicateSession;
         errorMsg = "DuplicateSession";
     }
+    m_recvChannel.close(std::make_exception_ptr(NetworkException(errorCode, errorMsg)));
 
     // Guard against null socket (e.g. test sets it to nullptr before destructor)
     if (!socket)
@@ -671,6 +691,16 @@ void Session::disconnect(DisconnectReason _reason)
     drop(_reason);
 }
 
+void Session::cancelReceive(NetworkException _error)
+{
+    m_recvChannel.cancel(std::make_exception_ptr(std::move(_error)));
+}
+
+task::Task<Message> Session::recvMessage()
+{
+    co_return co_await m_recvChannel.recv();
+}
+
 void Session::start()
 {
     // Production read policy (default): the read loop compiles against
@@ -694,6 +724,22 @@ bool Session::checkRead(boost::system::error_code _ec)
     return true;
 }
 
+
+bool Session::isLocalResponse(const Message& _message) const
+{
+    return _message.isRespPacket() &&
+           (_message.dstP2PNodeID().empty() || _message.dstP2PNodeID() == m_hostInfo.p2pID ||
+               _message.dstP2PNodeID() == m_hostInfo.rawP2pID);
+}
+
+void Session::onReceiveError(NetworkException const& _error, Message _message)
+{
+    if (m_messageHandler)
+    {
+        onMessage(_error, std::move(_message));
+    }
+    m_recvChannel.close(std::make_exception_ptr(_error));
+}
 
 void Session::onMessage(NetworkException const& e, Message message)
 {
@@ -790,8 +836,8 @@ void Session::checkNetworkStatus()
     try
     {
         auto now = utcSteadyTime();
-        // read idle
-        if ((m_lastReadTime + m_idleTimeInterval) < now)
+        // A full receive queue is backpressure, not peer idleness.
+        if ((m_lastReadTime + m_idleTimeInterval) < now && m_recvChannel.size() == 0)
         {
             SESSION_LOG(WARNING) << LOG_DESC(
                                         "Long time without read operation, maybe session "

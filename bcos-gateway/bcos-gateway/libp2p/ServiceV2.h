@@ -42,7 +42,7 @@ public:
     void start() override;
     void stop() override;
 
-    void onMessage(NetworkException _error, SessionFace::Ptr session, Message message,
+    task::Task<void> onMessage(NetworkException _error, SessionFace::Ptr session, Message message,
         std::weak_ptr<P2PSession> p2pSessionWeakPtr) override;
     void sendRespMessageBySession(bytesConstRef _payload, uint32_t _requestSeq,
         std::string _requestSrcP2PNodeID, P2PSession::Ptr _p2pSession) override;
