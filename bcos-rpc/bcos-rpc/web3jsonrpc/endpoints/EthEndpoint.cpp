@@ -19,6 +19,7 @@
  */
 
 #include "EthEndpoint.h"
+#include "EthMethods.h"
 #include "bcos-framework/engine/RawTransactionDispatch.h"
 #include "bcos-framework/ledger/EVMAccount.h"
 #include "bcos-framework/ledger/Features.h"
@@ -227,6 +228,16 @@ Json::Value callFailureError(protocol::TransactionStatus status, std::string_vie
     error["message"] = std::move(message);
     error["data"] = std::move(outputHex);
     return error;
+}
+
+// A non-string selector must not become an empty tag, which resolves to latest.
+std::string_view readStringBlockSelector(const Json::Value& tag)
+{
+    if (!tag.isNull() && !tag.isString())
+    {
+        BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, "Unsupported block parameter"));
+    }
+    return toView(tag);
 }
 
 }  // namespace
@@ -745,16 +756,14 @@ task::Task<void> EthEndpoint::getStorageAt(const Json::Value& request, Json::Val
     {
         positionStr.insert(0, "0");
     }
-    // A QUANTITY position is at most 256 bits (32 bytes = 64 hex digits); anything wider is
-    // an invalid param per the spec. Note the std::string FixedBytes overload silently
-    // truncates wider input via fromHex, so reject explicitly before decoding.
+    // FixedBytes truncates oversized input, so check the width before decoding.
+    if (positionStr.size() > 64) [[unlikely]]
+    {
+        BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, "Invalid storage position"));
+    }
     FixedBytes<32> positionBytes;
     try
     {
-        if (positionStr.size() > 64) [[unlikely]]
-        {
-            BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, "Invalid storage position"));
-        }
         positionBytes = FixedBytes<32>(positionStr, FixedBytes<32>::FromHex);
     }
     catch (...)
@@ -1583,7 +1592,7 @@ task::Task<void> EthEndpoint::call(const Json::Value& request, Json::Value& resp
     {
         call.gas = m_callGasCap;
     }
-    auto const blockTag = toView(request[1U]);
+    auto const blockTag = readStringBlockSelector(request[1U]);
     auto const [blockNumber, head] = co_await getBlockNumberAndHeadByTag(blockTag);
     if (!isEstimate)
     {
@@ -1795,7 +1804,7 @@ task::Task<void> EthEndpoint::estimateGas(const Json::Value& request, Json::Valu
             JsonRpcError::InternalError, "Ledger not available for eth_estimateGas"));
     }
     auto const& tx = request[0U];
-    auto const blockTag = toView(request[1U]);
+    auto const blockTag = readStringBlockSelector(request[1U]);
     auto [blockNumber, _] = co_await getBlockNumberByTag(blockTag);
     if (c_fileLogLevel == TRACE)
     {
@@ -2012,9 +2021,11 @@ task::Task<void> EthEndpoint::getBlockByHash(const Json::Value& request, Json::V
 }
 task::Task<void> EthEndpoint::getBlockByNumber(const Json::Value& request, Json::Value& response)
 {
-    // params: blockNumber(QTY|TAG), fullTransaction(Boolean)
-    // result: block(BLOCK)
-    auto const blockTag = toView(request[0U]);
+    auto const blockTag = readStringBlockSelector(request[0U]);
+    if (!request[1U].isBool())
+    {
+        BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, "Expected fullTransaction boolean"));
+    }
     auto const fullTransaction = request[1U].asBool();
     Json::Value result = Json::objectValue;
     try
@@ -2830,6 +2841,36 @@ task::Task<void> EthEndpoint::maxPriorityFeePerGas(
     co_return;
 }
 
+std::optional<task::Task<void>> EthEndpoint::laneAvailabilityCheck(std::string_view method) const
+{
+    if (method != "eth_blobBaseFee" && method != "eth_feeHistory" &&
+        method != "eth_getBlockReceipts" && method != "txpool_status" &&
+        method != "txpool_content" && method != "debug_getRawHeader" &&
+        method != "debug_getRawReceipts")
+    {
+        return std::nullopt;
+    }
+
+    // Keep handler guards for direct callers. Registered routes must also check their lane
+    // before schema validation. Ordinary routes never create an availability task.
+    return [](NodeService& node, std::string_view restrictedMethod) -> task::Task<void> {
+        auto const& ledger = node.ledger();
+        if (!ledger)
+        {
+            BOOST_THROW_EXCEPTION(JsonRpcException(
+                InternalError, "Ledger not available for " + std::string(restrictedMethod)));
+        }
+        if (restrictedMethod == "debug_getRawReceipts")
+        {
+            co_await requireEthereumExecutorLane(*ledger, restrictedMethod);
+        }
+        else
+        {
+            co_await requireEthereumLane(*ledger, restrictedMethod);
+        }
+    }(*m_nodeService, method);
+}
+
 task::Task<void> EthEndpoint::blobBaseFee(const Json::Value&, Json::Value& response)
 {
     // params: none
@@ -2969,7 +3010,7 @@ task::Task<void> EthEndpoint::getBlockReceipts(const Json::Value& request, Json:
     auto const ledger = m_nodeService->ledger();
     auto const executorVersion = co_await requireEthereumLane(*ledger, "eth_getBlockReceipts");
     auto const isEthereum = executorVersion == ledger::ETHEREUM_EXECUTOR_VERSION;
-    auto const blockId = toView(request[0U]);
+    auto const blockId = readStringBlockSelector(request[0U]);
     constexpr auto c_windowFlags = ledger::HEADER | ledger::TRANSACTIONS | ledger::RECEIPTS;
     protocol::Block::Ptr window;
     protocol::BlockNumber number = 0;
