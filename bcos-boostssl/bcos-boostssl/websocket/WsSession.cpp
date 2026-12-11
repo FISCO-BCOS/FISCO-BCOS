@@ -143,8 +143,18 @@ std::size_t WsSession::writeQueueSize()
 
 bool WsSession::hasPendingWrites() const
 {
-    bcos::Guard lockGuard(x_writeQueue);
-    return m_writing.load() || !m_writeQueue.empty();
+    if (m_isDrop)
+    {
+        return false;
+    }
+    // A writer may be closing the stream while holding the queue lock.
+    std::unique_lock lock(x_writeQueue, std::try_to_lock);
+    if (!lock.owns_lock())
+    {
+        return !m_isDrop;
+    }
+    return !m_isDrop && (m_postedWrites.load(std::memory_order_relaxed) != 0 || m_writing ||
+                            !m_writeQueue.empty());
 }
 
 std::size_t WsSession::callbackQueueSize()
@@ -174,49 +184,39 @@ void WsSession::setNeedCheckRspPacket(bool _needCheckRespPacket)
 }
 void WsSession::drop(WsError _reason)
 {
-    if (m_isDrop)
+    decltype(m_callbacks) callbacks;
     {
-        WEBSOCKET_SESSION(INFO) << LOG_BADGE("drop")
-                                << LOG_DESC("the session has already been dropped")
-                                << LOG_KV("endpoint", m_endPoint) << LOG_KV("session", this);
-        return;
+        Guard lockGuard(x_callback);
+        if (m_isDrop.exchange(true))
+        {
+            WEBSOCKET_SESSION(INFO)
+                << LOG_BADGE("drop") << LOG_DESC("the session has already been dropped")
+                << LOG_KV("endpoint", m_endPoint) << LOG_KV("session", this);
+            return;
+        }
+        callbacks.swap(m_callbacks);
     }
-
-    m_isDrop = true;
 
     WEBSOCKET_SESSION(INFO) << LOG_BADGE("drop") << LOG_KV("reason", wsErrorToString(_reason))
-                            << LOG_KV("endpoint", m_endPoint)
-                            << LOG_KV("cb size", m_callbacks.size()) << LOG_KV("session", this);
+                            << LOG_KV("endpoint", m_endPoint) << LOG_KV("cb size", callbacks.size())
+                            << LOG_KV("session", this);
 
     auto self = std::weak_ptr<WsSession>(shared_from_this());
-    // call callbacks
+    auto error = BCOS_ERROR_PTR(WsError::SessionDisconnect,
+        "Drop, the session has been disconnected, reason: " + wsErrorToString(_reason));
+    for (auto& [seq, callback] : callbacks)
     {
-        auto error = BCOS_ERROR_PTR(WsError::SessionDisconnect,
-            "Drop, the session has been disconnected, reason: " + wsErrorToString(_reason));
-
-        Guard lockGuard(x_callback);
-
-        for (auto& cbEntry : m_callbacks)
+        if (callback->timer)
         {
-            auto callback = cbEntry.second;
-            if (callback->timer)
-            {
-                callback->timer->cancel();
-            }
-
-            WEBSOCKET_SESSION(TRACE)
-                << LOG_DESC("the session has been disconnected") << LOG_KV("seq", cbEntry.first);
-
-            m_ioServicePool->dispatch([callback = std::move(callback), error]() mutable {
-                callback->respCallBack(error, WsMessage(), nullptr);
-            });
+            callback->timer->cancel();
         }
-    }
 
-    // clear callbacks
-    {
-        Guard lockGuard(x_callback);
-        m_callbacks.clear();
+        WEBSOCKET_SESSION(TRACE) << LOG_DESC("the session has been disconnected")
+                                 << LOG_KV("seq", seq);
+
+        m_ioServicePool->dispatch([callback = std::move(callback), error]() mutable {
+            callback->respCallBack(error, WsMessage(), nullptr);
+        });
     }
 
     if (m_wsStreamDelegate)
@@ -283,6 +283,7 @@ void WsSession::onWsAccept(boost::beast::error_code _ec)
 void WsSession::onReadPacket()
 {
     uint64_t size = 0;
+    CallBack::Ptr callback;
     try
     {
         auto buffer = boost::beast::buffers_front(m_buffer->data());
@@ -303,36 +304,53 @@ void WsSession::onReadPacket()
 
         m_buffer->consume(m_buffer->size());
 
+        // Claim a decoded reply before the next read can observe close and fail pending requests.
+        callback = getAndRemoveRespCallback(message.seq(), &message);
         auto self = weak_from_this();
-        m_ioServicePool->post([self, message = std::move(message)]() mutable {
-            auto session = self.lock();
-            if (!session)
+        // A matched reply still completes after the service removes the closed session.
+        auto responseSession = callback ? self.lock() : nullptr;
+        m_ioServicePool->post([self, responseSession = std::move(responseSession), callback,
+                                  message = std::move(message)]() mutable {
+            auto session = responseSession ? std::move(responseSession) : self.lock();
+            if (session)
             {
-                return;
+                session->handleMessage(std::move(message), std::move(callback));
             }
-            session->onMessage(std::move(message));
         });
     }
     catch (std::exception const& e)
     {
         WEBSOCKET_SESSION(WARNING)
-            << LOG_DESC("onReadPacket: decode message exception") << LOG_KV("bufSize", size)
+            << LOG_DESC("onReadPacket: receive message exception") << LOG_KV("bufSize", size)
             << LOG_KV("message", boost::diagnostic_information(e));
+        if (callback)
+        {
+            IOServicePool::safeExecute([&] {
+                callback->respCallBack(BCOS_ERROR_PTR(WsError::UndefinedException,
+                                           "could not dispatch WebSocket reply"),
+                    WsMessage(), nullptr);
+            });
+        }
     }
 }
 
 void WsSession::onMessage(WsMessage _message)
 {
-    auto session = shared_from_this();
     auto callback = getAndRemoveRespCallback(_message.seq(), &_message);
-    if (callback)
+    handleMessage(std::move(_message), std::move(callback));
+}
+
+void WsSession::handleMessage(WsMessage _message, CallBack::Ptr _callback)
+{
+    auto session = shared_from_this();
+    if (_callback)
     {
-        if (callback->timer)
+        if (_callback->timer)
         {
-            callback->timer->cancel();
+            _callback->timer->cancel();
         }
 
-        callback->respCallBack(nullptr, std::move(_message), session);
+        _callback->respCallBack(nullptr, std::move(_message), session);
     }
     else
     {
@@ -560,9 +578,21 @@ void WsSession::asyncSendMessage(const WsMessage& _msg, Options _options, RespCa
         addRespCallback(seq, callback);
     }
 
+    // Count the write before posting it. A caller draining the connection may run before the
+    // executor moves the frame into the queue, or after it starts the asynchronous write.
+    m_postedWrites.fetch_add(1, std::memory_order_relaxed);
+    try
     {
         boost::asio::post(m_wsStreamDelegate->tcpStream().get_executor(),
-            boost::beast::bind_front_handler(&WsSession::send, shared_from_this(), message));
+            [self = shared_from_this(), message = std::move(message)]() mutable {
+                self->send(std::move(message));
+                self->m_postedWrites.fetch_sub(1, std::memory_order_relaxed);
+            });
+    }
+    catch (...)
+    {
+        m_postedWrites.fetch_sub(1, std::memory_order_relaxed);
+        throw;
     }
 }
 
