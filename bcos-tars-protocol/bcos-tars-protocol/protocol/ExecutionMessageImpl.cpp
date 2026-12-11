@@ -185,6 +185,16 @@ void bcostars::protocol::ExecutionMessageImpl::setEffectiveGasPrice(std::string 
     m_inner()->effectiveGasPrice = std::move(effectiveGasPrice);
 }
 
+bool bcostars::protocol::ExecutionMessageImpl::gasCharged() const
+{
+    return m_inner()->gasCharged;
+}
+
+void bcostars::protocol::ExecutionMessageImpl::setGasCharged(bool charged)
+{
+    m_inner()->gasCharged = charged;
+}
+
 int32_t bcostars::protocol::ExecutionMessageImpl::depth() const
 {
     return m_inner()->depth;

@@ -8,11 +8,15 @@ void bcos::rpc::combineTxResponse(Json::Value& result, const bcos::protocol::Tra
     const protocol::TransactionReceipt& receipt, const crypto::HashType& blockHash)
 {
     combineTxResponse(result, tx, receipt.transactionIndex(), receipt.blockNumber(), blockHash);
-    // TODO: Check
-    if (!receipt.effectiveGasPrice().empty())
+    // V0 Web3 transactions may carry a V1 Fisco receipt with the charged chain price.
+    // Keep the signed transaction's bid in the transaction JSON.
+    using Version = protocol::TransactionVersion;
+    auto const v0Web3PricedReceipt = tx.type() == protocol::TransactionType::Web3Transaction &&
+                                     tx.version() == static_cast<int32_t>(Version::V0_VERSION) &&
+                                     receipt.version() == static_cast<int32_t>(Version::V1_VERSION);
+    if (!v0Web3PricedReceipt && !receipt.effectiveGasPrice().empty())
     {
-        auto gasPrice = receipt.effectiveGasPrice();
-        result["gasPrice"] = std::string{gasPrice.empty() ? "0x0" : gasPrice};
+        result["gasPrice"] = std::string{receipt.effectiveGasPrice()};
     }
 }
 

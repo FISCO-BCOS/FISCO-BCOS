@@ -1726,14 +1726,26 @@ void BlockExecutive::onTxFinish(bcos::protocol::ExecutionMessage::UniquePtr outp
         }
     }
     m_gasUsed.fetch_add(txGasUsed);
-    auto version = m_executiveResults[output->contextID() - m_startContextID].version;
+    auto& result = m_executiveResults[output->contextID() - m_startContextID];
+    auto receiptVersion = result.version;
+    auto effectiveGasPrice = output->effectiveGasPrice();
+    if (!m_staticCall && receiptVersion == int32_t(protocol::TransactionVersion::V0_VERSION) &&
+        result.type == protocol::TransactionType::Web3Transaction &&
+        protocol::versionCompareTo(
+            blockHeader()->version(), ledger::Features::c_v0Web3ReceiptGasPriceMinVersion) >= 0 &&
+        m_scheduler->ledgerConfig().features().get(
+            ledger::Features::Flag::bugfix_v0_web3_receipt_gas_price))
+    {
+        // Use the V1 hash layout to commit the price without reinterpreting existing V0 receipts.
+        receiptVersion = int32_t(protocol::TransactionVersion::V1_VERSION);
+        effectiveGasPrice = output->gasCharged() ? output->gasPrice() : "0x0";
+    }
     // one line per executed tx, whichever receipt version is built below
     SCHEDULER_LOG(DEBUG) << LOG_DESC("TxExecuted")
-                         << LOG_KV("tx", m_executiveResults[output->contextID() - m_startContextID]
-                                             .transactionHash.abridged())
+                         << LOG_KV("tx", result.transactionHash.abridged())
                          << LOG_KV("number", number()) << LOG_KV("status", output->status())
                          << LOG_KV("gasUsed", txGasUsed);
-    switch (version)
+    switch (receiptVersion)
     {
     case int32_t(bcos::protocol::TransactionVersion::V0_VERSION):
     {
@@ -1744,7 +1756,7 @@ void BlockExecutive::onTxFinish(bcos::protocol::ExecutionMessage::UniquePtr outp
         SCHEDULER_LOG(TRACE) << " 6.GenReceipt:\t [^^] " << output->toString()
                              << " -> contextID:" << output->contextID() - m_startContextID
                              << *receipt;
-        m_executiveResults[output->contextID() - m_startContextID].receipt = std::move(receipt);
+        result.receipt = std::move(receipt);
         break;
     }
     case int32_t(bcos::protocol::TransactionVersion::V1_VERSION):
@@ -1752,18 +1764,18 @@ void BlockExecutive::onTxFinish(bcos::protocol::ExecutionMessage::UniquePtr outp
     {
         auto receipt = m_scheduler->m_blockFactory->receiptFactory()->createReceipt2(txGasUsed,
             std::string(output->newEVMContractAddress()), output->takeLogEntries(),
-            output->status(), output->data(), number(), std::string(output->effectiveGasPrice()),
-            static_cast<protocol::TransactionVersion>(version));
+            output->status(), output->data(), number(), std::string(effectiveGasPrice),
+            static_cast<protocol::TransactionVersion>(receiptVersion));
         // write receipt in results
         SCHEDULER_LOG(TRACE) << " 6.GenReceipt:\t [^^] " << output->toString()
                              << " -> contextID:" << output->contextID() - m_startContextID
                              << *receipt;
-        m_executiveResults[output->contextID() - m_startContextID].receipt = std::move(receipt);
+        result.receipt = std::move(receipt);
         break;
     }
     default:
         BOOST_THROW_EXCEPTION(BCOS_ERROR(SchedulerError::InvalidTransactionVersion,
-            "Invalid receipt version: " + std::to_string(version)));
+            "Invalid receipt version: " + std::to_string(receiptVersion)));
     }
 }
 
