@@ -33,6 +33,7 @@
 #include <boost/beast/websocket.hpp>
 #include <boost/thread/thread.hpp>
 #include <atomic>
+#include <cstddef>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -102,8 +103,16 @@ public:
     int32_t sendMsgTimeout() const;
     void setSendMsgTimeout(int32_t _sendMsgTimeout);
 
+    static constexpr std::size_t c_defaultRawMaxWriteQueueSize = 1024;
+
     int32_t maxWriteMsgSize() const;
     void setMaxWriteMsgSize(int32_t _maxWriteMsgSize);
+
+    std::size_t maxWriteQueueSize() const { return m_maxWriteQueueSize; }
+    void setMaxWriteQueueSize(std::size_t _maxWriteQueueSize)
+    {
+        m_maxWriteQueueSize = _maxWriteQueueSize;
+    }
 
     std::size_t writeQueueSize();
     // Includes the write removed from the queue and still in progress.
@@ -146,6 +155,9 @@ public:
         bcos::bytes buffer;
     };
 
+private:
+    bool enqueueWrite(std::shared_ptr<Message> message);
+
 protected:
     IOServicePool::Ptr m_ioServicePool;
 
@@ -153,6 +165,7 @@ protected:
     bool m_needCheckRspPacket = false;
     //
     std::atomic_bool m_isDrop = false;
+    std::atomic_bool m_closing = false;
     // websocket protocol version
     std::atomic<uint16_t> m_version = 0;
 
@@ -166,6 +179,9 @@ protected:
     int32_t m_sendMsgTimeout = -1;
     //
     int32_t m_maxWriteMsgSize = -1;
+    // 0 means unlimited for framed SDK sessions; raw Web3 sessions default to
+    // c_defaultRawMaxWriteQueueSize unless overridden.
+    std::size_t m_maxWriteQueueSize = 0;
 
     //
     WsStreamDelegate::Ptr m_wsStreamDelegate;
@@ -183,7 +199,7 @@ protected:
 
     // send message queue
     mutable bcos::Mutex x_writeQueue;
-    std::priority_queue<std::shared_ptr<Message>> m_writeQueue;
+    std::queue<std::shared_ptr<Message>> m_writeQueue;
     std::atomic_bool m_writing = {false};
 };
 

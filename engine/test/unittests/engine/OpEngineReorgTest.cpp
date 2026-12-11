@@ -32,6 +32,76 @@ BOOST_AUTO_TEST_SUITE(OpEngineReorgTest)
 
 using namespace op_engine_reorg;
 
+BOOST_AUTO_TEST_CASE(canonical_head_notifies_by_hash_and_ignores_finality_only_changes)
+{
+    ReorgFixture f;
+    std::vector<std::pair<bcos::h256, bcos::protocol::BlockNumber>> heads;
+    f.service->setHeadNotifier([&](bcos::protocol::BlockHeader::ConstPtr header) {
+        heads.emplace_back(bcos::protocol::canonicalBlockHash(*header), header->number());
+    });
+
+    auto const genesis = f.fc(f.genesisHash, f.genesisHash, f.genesisHash);
+    auto first = f.build(genesis, 1, 5);
+    auto replacement = f.build(genesis, 1, 7);
+    auto const firstHash = f.hashOf(first);
+    auto const replacementHash = f.hashOf(replacement);
+    BOOST_REQUIRE(firstHash != replacementHash);
+    BOOST_REQUIRE(f.np(first).status == PayloadValidationStatus::Valid);
+    BOOST_REQUIRE(f.np(replacement).status == PayloadValidationStatus::Valid);
+    BOOST_CHECK(heads.empty());
+
+    BOOST_REQUIRE(f.fcu(f.fc(firstHash, f.genesisHash, f.genesisHash)).payloadStatus.status ==
+                  PayloadValidationStatus::Valid);
+    BOOST_REQUIRE(f.fcu(f.fc(replacementHash, f.genesisHash, f.genesisHash)).payloadStatus.status ==
+                  PayloadValidationStatus::Valid);
+    BOOST_REQUIRE(
+        f.fcu(f.fc(replacementHash, replacementHash, f.genesisHash)).payloadStatus.status ==
+        PayloadValidationStatus::Valid);
+    BOOST_REQUIRE(
+        f.fcu(f.fc(replacementHash, replacementHash, replacementHash)).payloadStatus.status ==
+        PayloadValidationStatus::Valid);
+    BOOST_REQUIRE_EQUAL(heads.size(), 2U);
+    BOOST_CHECK_EQUAL(heads[0].first, firstHash);
+    BOOST_CHECK_EQUAL(heads[0].second, 1);
+    BOOST_CHECK_EQUAL(heads[1].first, replacementHash);
+    BOOST_CHECK_EQUAL(heads[1].second, 1);
+    BOOST_CHECK_EQUAL(f.backendNumber(), 1);
+}
+
+BOOST_AUTO_TEST_CASE(canonical_head_finalized_tip_initial_quiet_and_rewind_notifies)
+{
+    std::vector<std::pair<bcos::h256, bcos::protocol::BlockNumber>> heads;
+    ReorgFixture f;
+    f.service->setHeadNotifier([&](bcos::protocol::BlockHeader::ConstPtr header) {
+        heads.emplace_back(bcos::protocol::canonicalBlockHash(*header), header->number());
+    });
+
+    auto const genesis = f.fc(f.genesisHash, f.genesisHash, f.genesisHash);
+    BOOST_REQUIRE(f.fcu(genesis).payloadStatus.status == PayloadValidationStatus::Valid);
+    BOOST_CHECK(heads.empty());
+
+    auto first = f.build(genesis, 1, 5);
+    auto const firstHash = f.hashOf(first);
+    BOOST_REQUIRE(f.np(first).status == PayloadValidationStatus::Valid);
+    BOOST_REQUIRE(f.fcu(f.fc(firstHash, f.genesisHash, f.genesisHash)).payloadStatus.status ==
+                  PayloadValidationStatus::Valid);
+    BOOST_REQUIRE_EQUAL(heads.size(), 1U);
+    BOOST_CHECK_EQUAL(heads[0].first, firstHash);
+    BOOST_CHECK_EQUAL(heads[0].second, 1);
+
+    BOOST_REQUIRE(f.fcu(genesis).payloadStatus.status == PayloadValidationStatus::Valid);
+    BOOST_REQUIRE_EQUAL(heads.size(), 2U);
+    auto view = f.multiLayerStorage.forkCommitted();
+    auto entry = bcos::task::syncWait(bcos::storage2::readOne(
+        view, bcos::executor_v1::StateKeyView{bcos::ledger::SYS_NUMBER_2_BLOCK_HEADER, "0"}));
+    BOOST_REQUIRE(entry.has_value());
+    auto stored = entry->get();
+    auto storedGenesis = f.blockFactory->blockHeaderFactory()->createBlockHeader(
+        bcos::bytesConstRef(reinterpret_cast<bcos::byte const*>(stored.data()), stored.size()));
+    BOOST_CHECK_EQUAL(heads[1].first, bcos::protocol::canonicalBlockHash(*storedGenesis));
+    BOOST_CHECK_EQUAL(heads[1].second, 0);
+}
+
 // D1 §15 row 1 — sibling at the tip via the derivation reorg.
 BOOST_AUTO_TEST_CASE(row1_tip_sibling_via_derivation_reorg)
 {
