@@ -86,6 +86,10 @@ struct StatusMessage
     bool eip7642{false};
 };
 
+// The RLP [forkHash, next] item shared by ETH Status and ENR.
+bcos::bytes encodeForkId(ForkId const& _forkId);
+bcos::codec::rlp::RlpResult<ForkId> takeForkId(bcos::bytesRef& _view);
+
 bcos::bytes encodeStatus(StatusMessage const& _msg);
 // _negotiatedVersion selects the wire layout (68 = 6-field, >= 69 = 7-field) and,
 // when non-zero, the decoded protocolVersion must match it — otherwise the peer
