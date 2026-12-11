@@ -119,6 +119,19 @@ public:
     {}
     void failSetRowsOn(std::string_view tableName) { m_failSetRowsTable.assign(tableName); }
     void failAsyncSetRowOn(std::string_view tableName) { m_failAsyncSetRowTable.assign(tableName); }
+    std::atomic_size_t txBatchReads{0};
+    void asyncGetRows(std::string_view table,
+        ::ranges::any_view<std::string_view,
+            ::ranges::category::random_access | ::ranges::category::sized>
+            keys,
+        std::function<void(Error::UniquePtr, std::vector<std::optional<Entry>>)> callback) override
+    {
+        if (table == SYS_HASH_2_TX)
+        {
+            ++txBatchReads;
+        }
+        StateStorage::asyncGetRows(table, std::move(keys), std::move(callback));
+    }
     void asyncSetRow(std::string_view tableName, std::string_view key, Entry entry,
         std::function<void(Error::UniquePtr)> callback) override
     {
@@ -494,7 +507,7 @@ BOOST_AUTO_TEST_CASE(test_3_0_FixtureLedger)
     BOOST_CHECK_EQUAL(
         nodeList.at(0).nodeID->hex(), m_param->observerNodeList().at(0).nodeID->hex());
 
-    std::promise<bool> p7;
+    std::promise<void> rootRead;
     std::vector<std::string> v = {"apps", "usr", "sys", "tables"};
     m_storage->asyncGetRow(
         tool::FS_ROOT, tool::FS_KEY_SUB, [&](Error::UniquePtr, std::optional<Entry> _entry) {
@@ -504,18 +517,18 @@ BOOST_AUTO_TEST_CASE(test_3_0_FixtureLedger)
             for (const auto& item : v)
             {
                 BOOST_CHECK(bfsInfos.find(item) != bfsInfos.end());
-                std::promise<bool> p;
+                std::promise<void> tableOpened;
                 m_storage->asyncOpenTable(
                     "/" + item, [&](Error::UniquePtr _error, std::optional<Table> _table) {
                         BOOST_CHECK(!_error);
                         BOOST_CHECK(_table.has_value());
-                        p.set_value(true);
+                        tableOpened.set_value();
                     });
-                p.get_future().get();
+                tableOpened.get_future().get();
             }
-            p7.set_value(true);
+            rootRead.set_value();
         });
-    p7.get_future().get();
+    rootRead.get_future().get();
 }
 
 BOOST_AUTO_TEST_CASE(getBlockNumber)
@@ -563,13 +576,9 @@ BOOST_AUTO_TEST_CASE(getBlockHashByNumber)
 
     // deal with version conflict
     std::promise<Error::UniquePtr> setRowPromise;
-    m_storage->asyncSetRow(
-        SYS_NUMBER_2_HASH, "0", std::move(std::move(hashEntry)), [&setRowPromise](auto&& error) {
-            BOOST_CHECK(!error);
-
-            setRowPromise.set_value(std::move(error));
-        });
-    setRowPromise.get_future().get();
+    m_storage->asyncSetRow(SYS_NUMBER_2_HASH, "0", std::move(hashEntry),
+        [&setRowPromise](auto&& error) { setRowPromise.set_value(std::move(error)); });
+    BOOST_CHECK(!setRowPromise.get_future().get());
 
     BOOST_CHECK_EQUAL(task::syncWait(m_ledger->getBlockHashByNumber(0)), HashType(""));
 }
@@ -916,6 +925,47 @@ BOOST_AUTO_TEST_CASE(getTransactionByHash)
     BOOST_REQUIRE(emptyProof != nullptr);
     BOOST_CHECK(emptyTxs->empty());
     BOOST_CHECK(emptyProof->empty());
+}
+
+BOOST_AUTO_TEST_CASE(batchProofReadsTransactionsOncePerBlock)
+{
+    auto blockStorage =
+        std::make_shared<MockStorage>(std::make_shared<StateStorage>(nullptr, false));
+    m_ledger = std::make_shared<Ledger>(m_blockFactory, m_storage, 5, blockStorage, 0);
+    initFixture();
+    initChain(5);
+
+    auto const& first = m_fakeBlocks->at(2);
+    auto const& second = m_fakeBlocks->at(3);
+    auto missingReceipt = first->transactionHash(2);
+    Entry removed;
+    removed.setStatus(Entry::DELETED);
+    task::syncWait(blockStorage->writeOne(
+        executor_v1::StateKey{SYS_HASH_2_RECEIPT, concepts::bytebuffer::toView(missingReceipt)},
+        std::move(removed)));
+
+    auto hashes = std::make_shared<protocol::HashList>(
+        protocol::HashList{first->transactionHash(1), second->transactionHash(0), missingReceipt,
+            first->transactionHash(0), first->transactionHash(1)});
+    auto before = blockStorage->txBatchReads.load();
+    auto [txs, proofs] = task::syncWait(m_ledger->getBatchTxsByHashList(hashes, true));
+    // Requested transaction rows, then one complete batch for each distinct block.
+    BOOST_CHECK_EQUAL(blockStorage->txBatchReads.load() - before, 3);
+    BOOST_REQUIRE_EQUAL(txs->size(), hashes->size());
+    BOOST_REQUIRE_EQUAL(proofs->size(), 3);
+    for (size_t i = 0; i < hashes->size(); ++i)
+    {
+        auto const& hash = (*hashes)[i];
+        BOOST_CHECK((*txs)[i]->hash() == hash);
+        if (hash == missingReceipt)
+        {
+            BOOST_CHECK(!proofs->contains(hash.hex()));
+            continue;
+        }
+        auto const& block = hash == second->transactionHash(0) ? second : first;
+        BOOST_CHECK(merkleUtility.verifyMerkleProof(
+            *proofs->at(hash.hex()), hash, block->blockHeader()->txsRoot()));
+    }
 }
 
 BOOST_AUTO_TEST_CASE(getTransactionReceiptByHash)

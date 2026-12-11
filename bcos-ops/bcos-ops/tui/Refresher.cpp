@@ -112,8 +112,9 @@ void Refresher::runOnce()
             }
             return m_connection.call(_method, _params);
         };
-        auto status = collectFromRpc(
-            call, m_connection.group, m_connection.source, m_fallbacks, m_connection.mode);
+        RpcStatusDetails details;
+        auto status = collectFromRpc(call, m_connection.group, m_connection.source, m_fallbacks,
+            m_connection.mode, &details);
         if (m_stop)
         {
             return;
@@ -124,27 +125,7 @@ void Refresher::runOnce()
             txpool = txpoolFetch(m_connection.mode, m_web3 ? &*m_web3 : nullptr, &m_stop);
         }
         auto checks = evaluate(status, m_thresholds, nowMs());
-        Json::Value params(Json::arrayValue);
-        params.append(m_connection.group);
-        params.append("");
-        Json::Value consensus;
-        Json::Value sync;
         Json::Value peers;
-        if (readsPbft(m_connection.mode))  // EL / unknown modes: the call stops el nodes
-        {
-            try
-            {
-                consensus = call("getConsensusStatus", params);
-            }
-            catch (std::exception const&)
-            {}
-        }
-        try
-        {
-            sync = call("getSyncStatus", params);
-        }
-        catch (std::exception const&)
-        {}
         try
         {
             peers = call("getPeers", Json::Value(Json::arrayValue));
@@ -216,8 +197,8 @@ void Refresher::runOnce()
         m_model.checks = std::move(checks);
         m_model.explorer = std::move(explorer);
         m_model.authChain = m_model.status.authCheck.value_or(false);
-        m_model.consensus = std::move(consensus);
-        m_model.sync = std::move(sync);
+        m_model.consensus = std::move(details.consensus);
+        m_model.sync = std::move(details.sync);
         m_model.peers = std::move(peers);
         m_model.source = m_connection.source;
         m_model.error.clear();

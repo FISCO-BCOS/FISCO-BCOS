@@ -35,6 +35,7 @@ BOOST_AUTO_TEST_SUITE(SyncTest)
 BOOST_AUTO_TEST_CASE(downloadChainFromFakePeer)
 {
     auto chain = devp2p::test::makeTestChain(5);
+    chain[1].uncles.push_back(chain[0].headerRlp);
 
     rlpx::EccKeyPair serverKey;
     rlpx::EccKeyPair clientKey;
@@ -49,7 +50,8 @@ BOOST_AUTO_TEST_CASE(downloadChainFromFakePeer)
         try
         {
             auto established = server.accept();
-            devp2p::test::serveRequests(established.session, chain);
+            // Five headers arrive together, but their bodies arrive in three responses.
+            devp2p::test::serveRequests(established.session, chain, {}, 2);
             serverDone = true;
         }
         catch (std::exception const& e)
@@ -83,7 +85,9 @@ BOOST_AUTO_TEST_CASE(downloadChainFromFakePeer)
             BOOST_CHECK(downloaded[i].hash == chain[i].hash);
             BOOST_CHECK(downloaded[i].parentHash() == chain[i].parentHash());
             BOOST_CHECK(downloaded[i].header == chain[i].header);
+            BOOST_CHECK(downloaded[i].headerRlp == chain[i].headerRlp);
             BOOST_CHECK(downloaded[i].transactions == chain[i].transactions);
+            BOOST_CHECK(downloaded[i].uncles == chain[i].uncles);
             BOOST_CHECK(downloaded[i].withdrawals == chain[i].withdrawals);
         }
         BOOST_CHECK_EQUAL(exchange.nextNumber(), chain.size());
