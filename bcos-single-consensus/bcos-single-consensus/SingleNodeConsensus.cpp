@@ -337,8 +337,8 @@ bool SingleNodeConsensus::produceBlock()
     }
 
     // newPayload: validate + execute + commit the built block to storage. Because the payload
-    // was built locally, the EngineService also commits its state view here (pushView +
-    // mergeBackStorage), keeping SYS_NUMBER_2_HASH / SYS_HASH_2_NUMBER current for the ledger
+    // was built locally, the EngineService also attaches and finalizes its state view here,
+    // keeping SYS_NUMBER_2_HASH / SYS_HASH_2_NUMBER current for the ledger
     // and the eth_* RPC reads.
     bcos::engine::NewPayloadRequest request;
     request.executionPayload = std::move(executionPayload);

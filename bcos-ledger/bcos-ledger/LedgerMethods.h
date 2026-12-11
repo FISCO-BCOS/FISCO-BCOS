@@ -115,14 +115,10 @@ struct EncodedBlockTransaction
     bcos::protocol::Transaction const* tx = nullptr;
 };
 
-/// Select the transactions of @p block that still need persisting and encode them, in
-/// block order. With an external @p blockTxs list, transactions whose storeToBackend()
-/// flag is already set are skipped (dedup) and the resulting items carry the external
-/// transaction pointer for post-write marking. With @p blockTxs null the block's inline
-/// transactions are used and always emitted. Shared by Ledger::storeTransactionsAndReceipts
-/// (Ledger.cpp) and the storage2 prewriteBlockToBuffer path below so the dedup/encode
-/// decision lives in exactly one place.
-inline std::vector<EncodedBlockTransaction> encodeUnsavedBlockTransactions(
+/// Encode every transaction of @p block in block order. Candidate branches each persist
+/// their own copy, regardless of a shared transaction's storeToBackend flag. The external
+/// pointer is retained for post-write marking; inline transactions are never marked.
+inline std::vector<EncodedBlockTransaction> encodeBlockTransactionsForPersistence(
     bcos::protocol::Block::ConstPtr block, bcos::protocol::ConstTransactionsPtr blockTxs)
 {
     // An external tx list is iterated by its own size (the historical needStoreUnsavedTxs
@@ -147,11 +143,6 @@ inline std::vector<EncodedBlockTransaction> encodeUnsavedBlockTransactions(
             anyTx = inlineTxs[i];
             tx = anyTx->get();
         }
-        if (blockTxs && tx->storeToBackend())
-        {
-            continue;
-        }
-
         bcos::bytes encoded;
         tx->encode(encoded);
         // Only externally owned transactions may be marked persisted after the write;
@@ -193,7 +184,8 @@ PrewriteBlockRows buildPrewriteBlockRows(protocol::Block::ConstPtr block,
 task::Task<void> tag_invoke(ledger::tag_t<prewriteBlockToBuffer> /*unused*/,
     LedgerInterface& ledger, bcos::protocol::ConstTransactionsPtr blockTxs,
     bcos::protocol::Block::ConstPtr block, auto& storage,
-    std::optional<bcos::crypto::HashType> blockHashOverride = std::nullopt, bool writeNonces = true)
+    std::optional<bcos::crypto::HashType> blockHashOverride = std::nullopt, bool writeNonces = true,
+    std::optional<std::pair<int64_t, int64_t>> parentTotals = std::nullopt)
 {
     if (!block)
     {
@@ -231,10 +223,25 @@ task::Task<void> tag_invoke(ledger::tag_t<prewriteBlockToBuffer> /*unused*/,
             std::move(receiptEntry));
     }
 
-    // SYS_HASH_2_TX — encoded transactions keyed by tx hash, deduped by the
-    // storeToBackend flag (same shared logic as storeTransactionsAndReceipts /
-    // preStoreBlockTxs); txs already persisted are skipped.
-    for (auto& pending : encodeUnsavedBlockTransactions(block, blockTxs))
+    if (parentTotals)
+    {
+        auto const failed = static_cast<int64_t>(std::ranges::count_if(
+            blockReceipts, [](auto const& receipt) { return receipt->status() != 0; }));
+        co_await storage2::writeOne(storage,
+            executor_v1::StateKey{SYS_CURRENT_STATE, SYS_KEY_TOTAL_TRANSACTION_COUNT},
+            storage::Entry{boost::lexical_cast<std::string>(
+                parentTotals->first + static_cast<int64_t>(block->receiptsSize()))});
+        if (parentTotals->second + failed > 0)
+        {
+            co_await storage2::writeOne(storage,
+                executor_v1::StateKey{SYS_CURRENT_STATE, SYS_KEY_TOTAL_FAILED_TRANSACTION},
+                storage::Entry{boost::lexical_cast<std::string>(parentTotals->second + failed)});
+        }
+    }
+
+    // SYS_HASH_2_TX — every candidate writes a full copy of its transactions, so pruning
+    // a sibling cannot remove the only body needed by the selected branch.
+    for (auto& pending : encodeBlockTransactionsForPersistence(block, blockTxs))
     {
         storage::Entry txEntry;
         txEntry.set(std::move(pending.encoded));

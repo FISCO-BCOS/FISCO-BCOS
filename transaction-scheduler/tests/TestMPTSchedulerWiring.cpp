@@ -25,6 +25,7 @@
  */
 
 #include "SharedBaselineSchedulerMock.h"
+#include "StorageTreeTestUtils.h"
 #include "TrivialCheckpointStorage.h"
 #include "bcos-crypto/hash/Keccak256.h"
 #include "bcos-framework/ledger/Features.h"
@@ -256,6 +257,10 @@ public:
         auto blockHeader = block->blockHeader();
         blockHeader->setNumber(number);
         blockHeader->setVersion(blockVersion);
+        if (lastExecutedHeader)
+        {
+            blockHeader->setParentInfo({lastExecutedHeader->number(), lastExecutedHeader->hash()});
+        }
         blockHeader->calculateHash(*hashImpl);
         // Ethereum-lane blocks must carry an EIP-2718 transaction: finishExecute commits the
         // txsRoot over the wire bytes (calculateEthereumTransactionRoot), which throws on a
@@ -279,6 +284,10 @@ public:
                 execError = std::move(error);
                 executedHeader = std::move(header);
             });
+        if (!execError && executedHeader)
+        {
+            lastExecutedHeader = executedHeader;
+        }
         return {std::move(execError), std::move(executedHeader)};
     }
 
@@ -308,7 +317,7 @@ public:
     /// i.e. including the pending (executed, not yet committed) layers.
     std::optional<storage::Entry> headerRowInView(protocol::BlockNumber number)
     {
-        auto view = multiLayerStorage.fork();
+        auto view = baselineScheduler.pendingView();
         view.newMutable();
         return task::syncWait(storage2::readOne(
             view, StateKey{ledger::SYS_NUMBER_2_BLOCK_HEADER, std::to_string(number)}));
@@ -408,6 +417,7 @@ public:
     crypto::Hash::Ptr hashImpl = std::make_shared<crypto::Keccak256>();
 
     std::map<protocol::BlockNumber, std::vector<MWRowOp>> plan;
+    protocol::BlockHeader::Ptr lastExecutedHeader;
     bcos::test::sharedmock::SharedMockScheduler mockScheduler;
     fakeit::Mock<ledger::LedgerInterface> mockLedger;
     fakeit::Mock<txpool::TxPoolInterface> mockTxPool;
@@ -521,7 +531,7 @@ BOOST_AUTO_TEST_CASE(pipelineVisibility)
 }
 
 // (c) negative control: the SAME build succeeds through a view forked AFTER block 501's
-// pushView (its immutable chain carries 501's node rows) and fails loudly with the
+// attach (its immutable chain carries 501's node rows) and fails loudly with the
 // missing-node invariant through a view forked BEFORE it (no immutable chain to resolve the
 // parent trie from) — proving the pipeline visibility above really comes from the view's
 // layer chain, not from some other channel.
@@ -538,16 +548,15 @@ BOOST_AUTO_TEST_CASE(pipelineVisibilityNegativeControl)
     auto header500 = executeOneBlock(500);  // XOR
     commitOneBlock(header500);
 
-    // Forked BEFORE block 501 executes: fork() snapshots the layer list at call time, so
-    // this view will never see 501's mutable layer.
-    auto staleView = multiLayerStorage.fork();
+    // Captured BEFORE block 501 executes: this pending-view snapshot will never see its layer.
+    auto staleView = baselineScheduler.pendingView();
     staleView.newMutable();
 
     auto header501 = executeOneBlock(501);  // MPT, stays pending — nodes only in its layer
     BOOST_CHECK_EQUAL(backendNodeCount(backendStorage), 0);
 
-    // Forked AFTER pushView: carries 501's layer.
-    auto freshView = multiLayerStorage.fork();
+    // A fresh pending view carries 501's layer.
+    auto freshView = baselineScheduler.pendingView();
     freshView.newMutable();
 
     // The candidate next-block delta, written identically into both views' mutable layers.
@@ -688,25 +697,26 @@ BOOST_AUTO_TEST_CASE(mptParentHeaderMissingFailsLoud)
 
 // The execute-time header row (unsigned encoding, written by finishExecute into the block's
 // layer) and commit's prewrite row (signed encoding) share the same key. The backend must end
-// with the prewrite version: mergeBackStorage merges the block's layer BEFORE the extra
-// storages, so within the one WriteBatch the prewrite write wins. This ordering is what lets
-// finishExecute publish headers early without ever leaking an unsigned header to disk.
+// with the prewrite version: finalization merges the block's layers in attach order,
+// so within the one WriteBatch the prewrite write wins. This ordering is what lets finishExecute
+// publish headers early without ever leaking an unsigned header to disk.
 BOOST_AUTO_TEST_CASE(commitPrewriteOverwritesExecuteTimeHeaderRow)
 {
-    auto view = multiLayerStorage.fork();
+    auto view = multiLayerStorage.finalizedView();
     view.newMutable();
     StateKey const key{ledger::SYS_NUMBER_2_BLOCK_HEADER, "7"};
     storage::Entry executedVersion;
     executedVersion.set("executed-unsigned");
     task::syncWait(storage2::writeOne(mutableStorage(view), key, std::move(executedVersion)));
-    multiLayerStorage.pushView(std::move(view));
+    auto const nodeId = bcos::test::attachTreeLayer(multiLayerStorage, view);
 
     MWMutableStorage prewrite;
     storage::Entry signedVersion;
     signedVersion.set("committed-signed");
     task::syncWait(storage2::writeOne(prewrite, key, std::move(signedVersion)));
 
-    task::syncWait(multiLayerStorage.mergeBackStorage(prewrite));
+    multiLayerStorage.appendLayer(nodeId, std::make_shared<MWMutableStorage>(std::move(prewrite)));
+    task::syncWait(multiLayerStorage.finalizeUpTo(nodeId));
 
     auto entry = task::syncWait(storage2::readOne(backendStorage, key));
     BOOST_REQUIRE(entry);
@@ -719,7 +729,7 @@ BOOST_AUTO_TEST_CASE(commitPrewriteOverwritesExecuteTimeHeaderRow)
 // one at a time), so pin both here rather than let the batch read ship unexercised.
 BOOST_AUTO_TEST_CASE(viewNodeStorageBatchReadWrite)
 {
-    auto view = multiLayerStorage.fork();
+    auto view = multiLayerStorage.finalizedView();
     view.newMutable();
     ViewNodeStorage<MWMultiLayerStorage::ViewType> nodeStorage(view);
 

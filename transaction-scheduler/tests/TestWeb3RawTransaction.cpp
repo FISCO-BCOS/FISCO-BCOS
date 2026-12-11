@@ -255,7 +255,7 @@ BOOST_FIXTURE_TEST_CASE(decodeSignedRawTransactionRoundTrip, TRWFixture)
         ledgerConfig.setGasPrice({"0x3b9aca00", 1});  // 1e9
         ledgerConfig.setDifficulty(0);
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         std::vector<protocol::Transaction::Ptr> txs{decoded};
         auto receipts = co_await scheduler.executeBlock(

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "libinitializer/OpAdmissionState.h"
+#include "../../../transaction-scheduler/tests/StorageTreeTestUtils.h"
 #include "bcos-tx-validator/test/unittests/AdmissionHarness.h"
 #include "engine/test/unittests/engine/OpReorgFixture.h"
 #include <bcos-framework/ledger/EVMAccount.h>
@@ -15,7 +16,7 @@ BOOST_AUTO_TEST_SUITE(OpAdmissionStateTest)
 BOOST_AUTO_TEST_CASE(admissionReadsSelectedWindowHeadAndRewinds)
 {
     auto fixture = std::make_shared<op_engine_reorg::ReorgFixture>();
-    auto view = fixture->multiLayerStorage.forkCommitted();
+    auto view = fixture->multiLayerStorage.finalizedView();
     view.newMutable();
     auto putConfig = [&](std::string key, std::string value) {
         task::syncWait(
@@ -36,7 +37,7 @@ BOOST_AUTO_TEST_CASE(admissionReadsSelectedWindowHeadAndRewinds)
     task::syncWait(l1Block.create());
     task::syncWait(l1Block.setNonce("1"));
     setOperatorFeeConstant(view, 5);
-    task::syncWait(fixture->multiLayerStorage.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(fixture->multiLayerStorage, view);
     fixture->seedGenesis();
 
     auto const chain = op_engine_reorg::setupB1B2a(*fixture);
@@ -83,14 +84,14 @@ BOOST_AUTO_TEST_CASE(admissionReadsSelectedWindowHeadAndRewinds)
     BOOST_CHECK_EQUAL(*rewind.sender->nonce + 1, *first.sender->nonce);
     BOOST_CHECK_EQUAL(fixture->backendNumber(), 1);
 
-    auto pending = fixture->multiLayerStorage.fork();
+    auto pending = fixture->multiLayerStorage.finalizedView();
     pending.newMutable();
     ledger::account::EVMAccount pendingAccount(pending, ledger::account::FromTableName{},
         ledger::account::ethLaneAccountTableName(op_engine_reorg::kAccount));
     task::syncWait(pendingAccount.setBalance(99));
     task::syncWait(pendingAccount.setNonce("99"));
     setOperatorFeeConstant(pending, 99);
-    fixture->multiLayerStorage.pushView(std::move(pending));
+    auto const pendingId = bcos::test::attachTreeLayer(fixture->multiLayerStorage, pending);
     // A fresh provider has no cached fee, so it must read from the selected committed view.
     auto pendingProbe = makeProvider();
     auto const ignoresPending = task::syncWait(pendingProbe(*tx, checks));
@@ -99,7 +100,7 @@ BOOST_AUTO_TEST_CASE(admissionReadsSelectedWindowHeadAndRewinds)
     BOOST_CHECK(ignoresPending.sender->nonce == rewind.sender->nonce);
     BOOST_REQUIRE(ignoresPending.rollupCost);
     BOOST_CHECK_EQUAL(*ignoresPending.rollupCost, 5);
-    fixture->multiLayerStorage.popFrontStorage();
+    fixture->multiLayerStorage.discardLeaf(pendingId);
 
     // Parameter-form inner coroutine: destroying the temporary AdmissionChainStateFn before
     // awaiting its Task must keep storageOwner and HeadCache alive in the coroutine frame.
@@ -125,7 +126,7 @@ BOOST_AUTO_TEST_CASE(admissionReadsSelectedWindowHeadAndRewinds)
     }
 
     // Model a restored header whose identity disagrees with the height index.
-    auto committed = fixture->multiLayerStorage.forkCommitted();
+    auto committed = fixture->multiLayerStorage.finalizedView();
     auto block =
         task::syncWait(ledger::getBlockData(committed, 1, ledger::HEADER, *fixture->blockFactory));
     BOOST_REQUIRE(block && block->blockHeader());
@@ -138,7 +139,7 @@ BOOST_AUTO_TEST_CASE(admissionReadsSelectedWindowHeadAndRewinds)
     task::syncWait(
         storage2::writeOne(committed, executor_v1::StateKey{ledger::SYS_NUMBER_2_BLOCK_HEADER, "1"},
             storage::Entry{std::move(encoded)}));
-    task::syncWait(fixture->multiLayerStorage.mergeView(std::move(committed)));
+    task::syncWait(fixture->multiLayerStorage.mergeFinalized(*committed.m_mutableStorage));
 
     // A warmed provider still uses the already validated header. A new provider rejects it.
     auto const cached = probe();

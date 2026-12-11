@@ -10,11 +10,11 @@
 // lives in memory as one BlockLayer {state, ledger} keyed by its CL-announced hash, in a tree
 // rooted at the backend tip. Same-height siblings coexist; the Engine tracker decides which is
 // canonical, this class never does.
-//   executeBlock(verify=true): view = forkChain(ancestor layers of parent) + newMutable →
+//   executeBlock(verify=true): view = viewAt(parent) + newMutable →
 //     preBlockOpEthSteps → SchedulerSerialImpl(serial=true) → finalizeOpEthBlockResult →
 //     commitment check → ledger rows (prewriteBlockToBuffer) → STAGED (m_staged).
 //   commitBlock (= admit): staged → m_window. Nothing is written to the backend.
-//   finalizeUpTo(F): merge the window chain tip..F oldest-first (mergeToBackends per block),
+//   finalizeUpTo(F): merge the window chain tip..F oldest-first (mergeFinalized per block),
 //     then prune every window block not descending from F. Only here does the backend advance
 //     and only here do the block-number notifiers fire.
 //   reset(): drops staged blocks and the retained probe; the window survives.
@@ -115,6 +115,8 @@ public:
         LayerPtr state;
         LayerPtr ledger;  // null on execute-only construction (no ledger); coAdmit rejects
                           // !m_ledger
+        // Once attached, a missing node is pruned and must never be reattached.
+        bool storageAttached = false;
         protocol::BlockHeader::Ptr executedHeader;  // commitment-filled header
         protocol::Block::Ptr block;                 // receipts attached
     };
@@ -131,17 +133,15 @@ public:
     /// verify=false probe retained for adoptProbeAsPending.
     struct ProbeSlot
     {
-        ViewType view;                   // forkChain(parent chain)+newMutable execution view
-        OpEthExecuteBlockResult result;  // commitments + receipts
+        ViewType view;                              // viewAt(parent)+newMutable execution view
+        OpEthExecuteBlockResult result;             // commitments + receipts
         protocol::BlockHeader::Ptr executedHeader;  // commitment-filled header
-        std::vector<LayerPtr> parentLayers;         // the chain the probe ran on
+        bcos::crypto::HashType storageParent;
     };
 
-    /// Ancestor layers of a parent hash, oldest first (state, ledger per window block).
     /// `error` non-empty = the parent is neither in the window nor the finalized tip.
     struct ParentChain
     {
-        std::vector<LayerPtr> layers;
         std::string error;
     };
 
@@ -191,7 +191,7 @@ public:
     }
 
     /// FINALIZE: merge the window chain (finalized tip, @p blockHash] into the backend oldest
-    /// first, one mergeToBackends(state, ledger) per block, then prune every window block not
+    /// first, one mergeFinalized(state, ledger) per block, then prune every window block not
     /// descending from @p blockHash (D1 §12.2). Fires the block-number notifier for each merged
     /// block in ascending order after releasing the commit lock. Idempotent on the current
     /// finalized tip.
@@ -228,12 +228,12 @@ public:
     // (headView). The type-erased facade EthEndpoint consumes is
     // bcos::engine::OpCanonicalReader (engine/bcos-engine/OpCanonicalReaderImpl.h).
 
-    /// The read view of @p blockHash's chain: forkChain(ancestors incl. the block itself) for
-    /// a window block, forkCommitted() for the finalized tip, nullopt for anything else
-    /// (finalized blocks below the tip are the ledger's, read them through forkCommitted()).
+    /// The storage view of @p blockHash for a window block or the finalized tip.
+    /// Finalized blocks below the tip are read through the finalized backend.
     task::Task<std::optional<ViewType>> viewAt(bcos::crypto::HashType blockHash)
     {
         co_await hydrateFinalized();
+        attachWindowChain(blockHash);
         std::lock_guard<std::mutex> lock(m_windowMutex);
         auto selected = blockViewLocked(blockHash);
         co_return selected ? std::optional(std::move(selected->view)) : std::nullopt;
@@ -276,8 +276,8 @@ public:
             {
                 throw std::out_of_range("WindowBlockView::ledgerAt: height exceeds tip");
             }
-            // forkChain reverses the oldest-first (state, ledger) pairs from chainLayersLocked.
-            // Every admitted block has both layers, starting with this tip's ledger at index 0.
+            // The storage view reverses oldest-first (state, ledger) pairs. Every admitted
+            // block has both layers, starting with this tip's ledger at index 0.
             auto const depth = static_cast<std::size_t>(number - height);
             return *view.m_immutableStorages.at(depth * 2);
         }
@@ -286,13 +286,18 @@ public:
     /// Capture an admitted block's height and its view under the same window lock.
     task::Task<std::optional<WindowBlockView>> windowBlockView(bcos::crypto::HashType blockHash)
     {
+        attachWindowChain(blockHash);
         std::lock_guard<std::mutex> lock(m_windowMutex);
         auto it = m_window.find(blockHash);
         if (it == m_window.end())
         {
             co_return std::nullopt;
         }
-        co_return WindowBlockView{it->second.number, readViewLocked(chainLayersLocked(it->second))};
+        if (auto view = m_multiLayerStorage->viewAt(blockHash))
+        {
+            co_return WindowBlockView{it->second.number, std::move(*view)};
+        }
+        co_return std::nullopt;
     }
 
     task::Task<std::optional<std::pair<protocol::BlockNumber, LayerPtr>>> windowBlockLedger(
@@ -336,7 +341,7 @@ public:
                 co_return std::nullopt;
             }
         }
-        auto view = m_multiLayerStorage->forkCommitted();
+        auto view = m_multiLayerStorage->finalizedView();
         co_return co_await ledger::getBlockHash(view, number, ledger::fromStorage);
     }
 
@@ -388,6 +393,10 @@ public:
     task::Task<HeadView> headViewWithRef(std::optional<bcos::crypto::HashType> tracked)
     {
         co_await hydrateFinalized();
+        if (tracked)
+        {
+            attachWindowChain(*tracked);
+        }
         std::lock_guard<std::mutex> lock(m_windowMutex);
         if (tracked)
         {
@@ -414,6 +423,7 @@ public:
             auto head = provider();
             while (head)
             {
+                attachWindowChain(*head);
                 {
                     std::lock_guard<std::mutex> lock(m_windowMutex);
                     if (auto selected = blockViewLocked(*head))
@@ -455,6 +465,13 @@ public:
         {
             OP_SCHEDULER_LOG(INFO) << "reset: dropping " << m_staged.size()
                                    << " staged (executed, unadmitted) block(s)";
+            for (auto const& [hash, _] : m_staged)
+            {
+                if (m_multiLayerStorage->contains(hash))
+                {
+                    m_multiLayerStorage->discardBranch(hash);
+                }
+            }
             m_staged.clear();
         }
         m_lastProbe.reset();
@@ -782,11 +799,7 @@ public:
     void setCrossCheckIncrementalRoot(bool enable) { m_crossCheckIncrementalRoot = enable; }
 
 private:
-    ViewType readViewLocked(std::vector<LayerPtr> layers = {})
-    {
-        return m_multiLayerStorage->forkChainSnapshot(
-            std::move(layers), m_preFinalizeView ? std::addressof(*m_preFinalizeView) : nullptr);
-    }
+    ViewType readViewLocked() { return m_multiLayerStorage->finalizedView(); }
 
     HeadView finalizedViewLocked()
     {
@@ -805,8 +818,17 @@ private:
         {
             return std::nullopt;
         }
-        return HeadView{it->second.number, blockHash, readViewLocked(chainLayersLocked(it->second)),
-            m_finalizedNumber.load()};
+        if (auto view = m_multiLayerStorage->viewAt(blockHash))
+        {
+            return HeadView{
+                it->second.number, blockHash, std::move(*view), m_finalizedNumber.load()};
+        }
+        if (auto view = m_multiLayerStorage->viewAt(blockHash))
+        {
+            return HeadView{
+                it->second.number, blockHash, std::move(*view), m_finalizedNumber.load()};
+        }
+        return std::nullopt;
     }
 
     // ---- execute / commit ----
@@ -867,7 +889,7 @@ private:
             auto const finalized = m_finalizedNumber.load();
             if (number > 0 && number <= finalized)
             {
-                auto tipView = m_multiLayerStorage->forkCommitted();
+                auto tipView = m_multiLayerStorage->finalizedView();
                 auto const canonicalAtHeight =
                     co_await ledger::getBlockHash(tipView, number, ledger::fromStorage);
                 if (number == finalized && canonicalAtHeight.has_value() &&
@@ -901,7 +923,16 @@ private:
                                scheduler::SchedulerError::InvalidBlockNumber, chain.error),
                     nullptr, false};
             }
-            auto view = m_multiLayerStorage->forkChain(chain.layers);
+            auto const announcedParent = blockHeader->parentInfo().blockHash;
+            auto const storageParent = m_multiLayerStorage->contains(announcedParent) ?
+                                           announcedParent :
+                                           m_multiLayerStorage->finalizedTip();
+            auto parentView = m_multiLayerStorage->viewAt(storageParent);
+            if (!parentView)
+            {
+                BOOST_THROW_EXCEPTION(storage2::UnknownStorageNodeError{});
+            }
+            auto view = std::move(*parentView);
             view.newMutable();
 
             auto transactions = co_await getTransactions(*block, view);
@@ -948,15 +979,15 @@ private:
             // Stage only when verify is true. Probe results are returned, not staged.
             if (verify)
             {
-                co_await coStageBlock(chain.layers, view.m_mutableStorage, std::move(block),
+                co_await coStageBlock(storageParent, view.m_mutableStorage, std::move(block),
                     outcome.result, announcedBlockHash, executedHeader, /*clearProbe=*/true);
             }
             else
             {
                 // Keep the probe so adoptProbeAsPending can stage this view.
                 std::lock_guard<std::mutex> lock(m_windowMutex);
-                m_lastProbe = ProbeSlot{std::move(view), std::move(outcome.result), executedHeader,
-                    std::move(chain.layers)};
+                m_lastProbe = ProbeSlot{
+                    std::move(view), std::move(outcome.result), executedHeader, storageParent};
             }
 
             co_return {nullptr, std::move(executedHeader), sysBlock};
@@ -991,7 +1022,7 @@ private:
             auto const number = blockHeader->number();
             OP_SCHEDULER_LOG(INFO) << "Adopt probe: " << number;
 
-            // Same double-lock as coExecuteBlock: pushView must not race mergeBackStorage.
+            // Same double-lock as coExecuteBlock: staging cannot race admission or finalization.
             std::unique_lock executeLock(m_executeMutex, std::try_to_lock);
             if (!executeLock.owns_lock())
             {
@@ -1064,7 +1095,7 @@ private:
             }
             // The probe ran with a provisional header; build ledger rows for the final block now.
             auto executedHeader = probe->executedHeader;
-            co_await coStageBlock(probe->parentLayers, probe->view.m_mutableStorage,
+            co_await coStageBlock(probe->storageParent, probe->view.m_mutableStorage,
                 std::move(block), probe->result, announcedBlockHash, executedHeader,
                 /*clearProbe=*/false);
             OP_SCHEDULER_LOG(INFO) << "Adopted probe as staged block: " << number;
@@ -1167,12 +1198,23 @@ private:
                 {
                     std::lock_guard lock(m_windowMutex);
                     dropped = m_staged.extract(staged->hash);
+                    if (m_multiLayerStorage->contains(dropped.key()))
+                    {
+                        m_multiLayerStorage->discardBranch(dropped.key());
+                    }
                 }
                 auto message = fmt::format("Admit block {}: {}", number, chain.error);
                 OP_SCHEDULER_LOG(WARNING) << message;
                 co_return {
                     BCOS_ERROR_UNIQUE_PTR(scheduler::SchedulerError::InvalidBlockNumber, message),
                     nullptr};
+            }
+
+            auto admitted = *staged;
+            if (m_multiLayerStorage->contains(admitted.parentHash))
+            {
+                m_multiLayerStorage->attach(
+                    admitted.hash, admitted.parentHash, {admitted.state, admitted.ledger});
             }
 
             // The engine serializes this admission with forkchoice publication. Read the
@@ -1194,6 +1236,10 @@ private:
                     if (!victim)
                     {
                         droppedStages.push_back(m_staged.extract(hash));
+                        if (m_multiLayerStorage->contains(hash))
+                        {
+                            m_multiLayerStorage->discardBranch(hash);
+                        }
                         co_return {BCOS_ERROR_UNIQUE_PTR(scheduler::SchedulerError::OpWindowFull,
                                        "OP window capacity reached; all branches are in use"),
                             nullptr};
@@ -1235,6 +1281,10 @@ private:
             }
             if (evicted)
             {
+                if (m_multiLayerStorage->contains(evicted.key()))
+                {
+                    m_multiLayerStorage->discardLeaf(evicted.key());
+                }
                 OP_SCHEDULER_LOG(INFO)
                     << "Evicted side-branch leaf at window capacity"
                     << LOG_KV("number", evicted.mapped().number)
@@ -1263,13 +1313,21 @@ private:
         }
     }
 
-    /// FINALIZE (D1 §12.2). Block-atomic, not chain-atomic: a failure between two merges
-    /// leaves the backend at the last merged block with the window still consistent, and the
-    /// next FCU(finalized=F) resumes from there.
     task::Task<Error::Ptr> coFinalizeUpTo(bcos::crypto::HashType target)
     {
-        protocol::BlockNumber baseHeight = 0;
+        co_await hydrateFinalized();
+        {
+            std::lock_guard<std::mutex> lock(m_windowMutex);
+            if (auto it = m_window.find(target); it != m_window.end())
+            {
+                attachWindowChainLocked(it->second);
+            }
+        }
+
+        protocol::BlockNumber previousFinalized = -1;
         protocol::BlockNumber lastFinalized = -1;
+        std::size_t remaining = 0;
+        std::vector<BlockLayer> finalizationPath;
         Error::Ptr error;
         auto captureError = [&](std::string_view prefix) {
             auto eptr = std::current_exception();
@@ -1280,7 +1338,7 @@ private:
             }
             catch (std::exception const& e)
             {
-                detail = boost::diagnostic_information(e);
+                detail = e.what();
             }
             catch (...)
             {
@@ -1290,29 +1348,27 @@ private:
             OP_SCHEDULER_LOG(ERROR) << message;
             if (!error)
             {
-                error = BCOS_ERROR_UNIQUE_PTR(classifyException(eptr), message);
+                error = BCOS_ERROR_PTR(classifyException(eptr), message);
             }
         };
+
         try
         {
-            // Blocking: an FCU waits for an in-flight admit rather than failing; an execute
-            // arriving meanwhile fails closed on its try-lock ("Another block is committing").
             std::unique_lock commitLock(m_commitMutex);
             if (!m_ledger)
             {
                 co_return BCOS_ERROR_UNIQUE_PTR(scheduler::SchedulerError::InvalidStatus,
                     "OpScheduler: finalize requires a ledger (execute-only construction)");
             }
-            co_await hydrateFinalized();
-
-            std::vector<BlockLayer> chain;  // oldest first after the reverse below
-            std::vector<std::size_t> entriesAtHeight;
+            previousFinalized = m_finalizedNumber.load();
+            lastFinalized = previousFinalized;
+            if (target == m_finalizedHash)
+            {
+                co_return nullptr;
+            }
             {
                 std::lock_guard<std::mutex> lock(m_windowMutex);
-                if (target != bcos::crypto::HashType{} && target == m_finalizedHash)
-                {
-                    co_return nullptr;
-                }
+                std::vector<BlockLayer> chain;
                 auto cursor = target;
                 for (auto it = m_window.find(cursor); it != m_window.end();
                     it = m_window.find(cursor))
@@ -1333,96 +1389,35 @@ private:
                                     "tip {} (chain breaks at parent {})",
                             target.abridged(), m_finalizedHash.abridged(), cursor.abridged()));
                 }
-                std::reverse(chain.begin(), chain.end());
-                baseHeight = chain.front().number;
-                entriesAtHeight.resize(chain.size());
-                for (auto const& [_, layer] : m_window)
-                {
-                    if (auto const idx = static_cast<std::size_t>(layer.number - baseHeight);
-                        idx < chain.size())
-                    {
-                        ++entriesAtHeight[idx];
-                    }
-                }
+                finalizationPath = std::move(chain);
+                std::ranges::reverse(finalizationPath);
             }
-
-            std::size_t pruned = 0;
-            std::size_t remaining = 0;
-            for (auto& block : chain)
+            for (auto const& block : finalizationPath)
             {
-                std::vector<bcos::crypto::HashType> losingBlocks;
-                std::vector<BlockNode> droppedNodes;
-                std::optional<ProbeSlot> droppedProbe;
-                std::optional<ViewType> droppedSnapshot;
-                auto preFinalizeView = m_multiLayerStorage->forkCommittedSnapshot();
-                {
-                    std::lock_guard<std::mutex> lock(m_windowMutex);
-                    if (entriesAtHeight[static_cast<std::size_t>(block.number - baseHeight)] > 1)
-                    {
-                        losingBlocks = losingWindowBlocksLocked(block.hash);
-                    }
-                    losingBlocks.push_back(block.hash);
-                    // Prepare all allocations before the durable write. Readers selecting the
-                    // old window while the backend is updated still use its old disk version.
-                    droppedNodes.reserve(losingBlocks.size() + m_stagedCapacity);
-                    m_preFinalizeView.emplace(std::move(preFinalizeView));
-                }
-                try
-                {
-                    co_await m_multiLayerStorage->mergeFinalized(*block.state, *block.ledger);
-                }
-                catch (...)
-                {
-                    std::lock_guard<std::mutex> lock(m_windowMutex);
-                    droppedSnapshot.swap(m_preFinalizeView);
-                    throw;
-                }
-                pruned += losingBlocks.size() - 1;
-                {
-                    std::lock_guard<std::mutex> lock(m_windowMutex);
-                    for (auto const& hash : losingBlocks)
-                    {
-                        if (auto node = m_window.extract(hash))
-                        {
-                            if (auto const idx =
-                                    static_cast<std::size_t>(node.mapped().number - baseHeight);
-                                hash != block.hash && idx < chain.size())
-                            {
-                                --entriesAtHeight[idx];
-                            }
-                            eraseExecutedHashLocked(node.mapped().executedHash, node.key());
-                            droppedNodes.push_back(std::move(node));
-                        }
-                    }
-                    m_finalizedNumber.store(block.number);
-                    m_finalizedHash = block.hash;
-                    droppedSnapshot.swap(m_preFinalizeView);
-                    dropOrphanStagesLocked(block.hash, droppedNodes, droppedProbe);
-                    remaining = m_window.size();
-                }
-                lastFinalized = block.number;
-                OP_SCHEDULER_LOG(INFO)
-                    << "Finalized block " << block.number << " " << block.hash.abridged();
-                block = {};
+                co_await m_multiLayerStorage->finalizeUpTo(block.hash);
+                syncWindowWithStorage();
             }
-
-            OP_SCHEDULER_LOG(INFO) << "Finalize finished" << LOG_KV("finalized", lastFinalized)
-                                   << LOG_KV("merged", chain.size()) << LOG_KV("pruned", pruned)
-                                   << LOG_KV("windowBlocks", remaining);
         }
         catch (...)
         {
             captureError("Finalize failed!");
         }
 
-        // Notify every merged block in ascending order after m_commitMutex is released, including
-        // any prefix that landed before a mid-chain failure, so per-block consumers (such as
-        // eth_subscribe("newHeads")) do not skip intermediate finalized blocks.
-        if (lastFinalized >= 0)
+        try
+        {
+            auto synced = syncWindowWithStorage();
+            lastFinalized = synced.first;
+            remaining = synced.second;
+        }
+        catch (...)
+        {
+            captureError("Finalize window reconciliation failed!");
+        }
+        if (lastFinalized > previousFinalized)
         {
             try
             {
-                for (auto number = baseHeight; number <= lastFinalized; ++number)
+                for (auto number = previousFinalized + 1; number <= lastFinalized; ++number)
                 {
                     notifyBlockNumber(number);
                 }
@@ -1432,6 +1427,8 @@ private:
                 captureError("Finalize notifier failed!");
             }
         }
+        OP_SCHEDULER_LOG(INFO) << "Finalize finished" << LOG_KV("finalized", lastFinalized)
+                               << LOG_KV("windowBlocks", remaining);
         co_return error;
     }
 
@@ -1467,21 +1464,38 @@ private:
     }
 
     /// Build the block's ledger layer (when m_ledger is present) and stage it in m_staged.
-    task::Task<void> coStageBlock(std::vector<LayerPtr> const& parentLayers, LayerPtr stateLayer,
+    task::Task<void> coStageBlock(bcos::crypto::HashType const& storageParent, LayerPtr stateLayer,
         protocol::Block::Ptr block, OpEthExecuteBlockResult const& result,
         bcos::crypto::HashType const& announcedHash, protocol::BlockHeader::Ptr executedHeader,
         bool clearProbe)
     {
         auto blockHeader = block->blockHeader();
-        auto ledgerLayer = m_ledger ? co_await buildLedgerLayer(
-                                          parentLayers, stateLayer, block, result, announcedHash) :
-                                      LayerPtr{};
+        auto const nodeExisted = m_multiLayerStorage->contains(announcedHash);
+        m_multiLayerStorage->attach(announcedHash, storageParent, {stateLayer});
+        LayerPtr ledgerLayer;
+        try
+        {
+            if (m_ledger)
+            {
+                ledgerLayer = co_await buildLedgerLayer(announcedHash, block, result);
+                m_multiLayerStorage->appendLayer(announcedHash, ledgerLayer);
+            }
+        }
+        catch (...)
+        {
+            if (!nodeExisted && m_multiLayerStorage->contains(announcedHash))
+            {
+                m_multiLayerStorage->discardBranch(announcedHash);
+            }
+            throw;
+        }
         stageBlock(BlockLayer{.number = blockHeader->number(),
                        .hash = announcedHash,
                        .executedHash = bcos::protocol::canonicalBlockHash(*executedHeader),
                        .parentHash = blockHeader->parentInfo().blockHash,
                        .state = std::move(stateLayer),
                        .ledger = std::move(ledgerLayer),
+                       .storageAttached = true,
                        .executedHeader = std::move(executedHeader),
                        .block = std::move(block)},
             clearProbe);
@@ -1493,20 +1507,26 @@ private:
     {
         BlockNode evicted;
         std::optional<ProbeSlot> droppedProbe;
-        std::lock_guard lock(m_windowMutex);
-        auto const hash = block.hash;
-        if (m_staged.size() >= m_stagedCapacity && !m_staged.contains(hash))
         {
-            evicted = m_staged.extract(std::min_element(
-                m_staged.begin(), m_staged.end(), [](auto const& lhs, auto const& rhs) {
-                    return std::tie(lhs.second.number, lhs.first) <
-                           std::tie(rhs.second.number, rhs.first);
-                }));
+            std::lock_guard lock(m_windowMutex);
+            auto const hash = block.hash;
+            if (m_staged.size() >= m_stagedCapacity && !m_staged.contains(hash))
+            {
+                evicted = m_staged.extract(std::min_element(
+                    m_staged.begin(), m_staged.end(), [](auto const& lhs, auto const& rhs) {
+                        return std::tie(lhs.second.number, lhs.first) <
+                               std::tie(rhs.second.number, rhs.first);
+                    }));
+            }
+            m_staged.insert_or_assign(hash, std::move(block));
+            if (clearProbe)
+            {
+                droppedProbe.swap(m_lastProbe);
+            }
         }
-        m_staged.insert_or_assign(hash, std::move(block));
-        if (clearProbe)
+        if (evicted && m_multiLayerStorage->contains(evicted.key()))
         {
-            droppedProbe.swap(m_lastProbe);
+            m_multiLayerStorage->discardBranch(evicted.key());
         }
     }
 
@@ -1533,13 +1553,49 @@ private:
             auto current = it++;
             if (parentMissing(current->second.parentHash))
             {
-                droppedStages.push_back(m_staged.extract(current));
+                auto dropped = m_staged.extract(current);
+                if (m_multiLayerStorage->contains(dropped.key()))
+                {
+                    m_multiLayerStorage->discardBranch(dropped.key());
+                }
+                droppedStages.push_back(std::move(dropped));
             }
         }
         if (m_lastProbe && parentMissing(m_lastProbe->executedHeader->parentInfo().blockHash))
         {
             droppedProbe.swap(m_lastProbe);
         }
+    }
+
+    std::pair<protocol::BlockNumber, std::size_t> syncWindowWithStorage()
+    {
+        auto const tip = m_multiLayerStorage->finalizedTip();
+        std::vector<BlockNode> droppedNodes;
+        std::vector<BlockNode> droppedStages;
+        std::optional<ProbeSlot> droppedProbe;
+        std::lock_guard<std::mutex> lock(m_windowMutex);
+        auto finalizedNumber = m_finalizedNumber.load();
+        if (auto it = m_window.find(tip); it != m_window.end())
+        {
+            finalizedNumber = it->second.number;
+        }
+        else if (tip != m_finalizedHash)
+        {
+            BOOST_THROW_EXCEPTION(storage2::InvalidStorageFinalizationError{});
+        }
+        for (auto it = m_window.begin(); it != m_window.end();)
+        {
+            auto current = it++;
+            if (current->first == tip || !m_multiLayerStorage->contains(current->first))
+            {
+                eraseExecutedHashLocked(current->second.executedHash, current->first);
+                droppedNodes.push_back(m_window.extract(current));
+            }
+        }
+        m_finalizedHash = tip;
+        m_finalizedNumber.store(finalizedNumber);
+        dropOrphanStagesLocked(tip, droppedStages, droppedProbe);
+        return {finalizedNumber, m_window.size()};
     }
 
     /// Plan the removal of non-descendants before publishing a finalized block.
@@ -1586,27 +1642,14 @@ private:
                (m_finalizedHash == bcos::crypto::HashType{} || hash == m_finalizedHash);
     }
 
-    static std::vector<LayerPtr> layersFromAncestors(
-        std::vector<BlockLayer const*> const& ancestors)
-    {
-        std::vector<LayerPtr> layers;
-        layers.reserve(ancestors.size() * 2);
-        for (auto it = ancestors.rbegin(); it != ancestors.rend(); ++it)
-        {
-            layers.push_back((*it)->state);
-            layers.push_back((*it)->ledger);
-        }
-        return layers;
-    }
-
-    /// Ancestor layers of @p parentHash, oldest first, walking the window down to the
-    /// finalized tip. Requires hydrateFinalized() to have run.
+    /// Validate the parent's height continuity through the window to the finalized tip.
+    /// Requires hydrateFinalized() to have run.
     ParentChain resolveParentChain(
         bcos::crypto::HashType const& parentHash, protocol::BlockNumber number)
     {
         ParentChain out;
         std::lock_guard<std::mutex> lock(m_windowMutex);
-        std::vector<BlockLayer const*> ancestors;  // newest first
+        std::vector<BlockLayer*> ancestors;  // newest first
         auto cursor = parentHash;
         auto oldestNumber = number;
         for (auto it = m_window.find(cursor); it != m_window.end(); it = m_window.find(cursor))
@@ -1630,22 +1673,70 @@ private:
                 m_finalizedNumber.load());
             return out;
         }
-        out.layers = layersFromAncestors(ancestors);
+        if (!ancestors.empty())
+        {
+            attachWindowChainLocked(*ancestors.front());
+        }
         return out;
     }
 
-    /// Layers of @p layer's chain INCLUDING the block itself, oldest first. Caller holds
-    /// m_windowMutex.
-    std::vector<LayerPtr> chainLayersLocked(BlockLayer const& layer) const
+    void attachWindowChain(bcos::crypto::HashType const& blockHash)
     {
-        std::vector<BlockLayer const*> ancestors{&layer};
+        if (m_multiLayerStorage->contains(blockHash))
+        {
+            return;
+        }
+        std::vector<BlockLayer> ancestors;
+        {
+            std::lock_guard<std::mutex> lock(m_windowMutex);
+            for (auto it = m_window.find(blockHash); it != m_window.end();
+                it = m_window.find(it->second.parentHash))
+            {
+                ancestors.push_back(it->second);
+            }
+        }
+        for (auto it = ancestors.rbegin(); it != ancestors.rend(); ++it)
+        {
+            attachWindowBlock(*it);
+        }
+        std::lock_guard<std::mutex> lock(m_windowMutex);
+        for (auto const& block : ancestors)
+        {
+            if (auto it = m_window.find(block.hash); it != m_window.end())
+            {
+                it->second.storageAttached = true;
+            }
+        }
+    }
+
+    void attachWindowBlock(BlockLayer const& block)
+    {
+        if (block.storageAttached || m_multiLayerStorage->contains(block.hash))
+        {
+            return;
+        }
+        auto const parent = m_multiLayerStorage->contains(block.parentHash) ?
+                                block.parentHash :
+                                m_multiLayerStorage->finalizedTip();
+        m_multiLayerStorage->attach(block.hash, parent, {block.state, block.ledger});
+    }
+
+    /// Attach a window chain whose nodes came from a legacy fixture. Caller holds m_windowMutex.
+    void attachWindowChainLocked(BlockLayer& layer)
+    {
+        std::vector<BlockLayer*> ancestors{&layer};
         auto cursor = layer.parentHash;
         for (auto it = m_window.find(cursor); it != m_window.end(); it = m_window.find(cursor))
         {
             ancestors.push_back(&it->second);
             cursor = it->second.parentHash;
         }
-        return layersFromAncestors(ancestors);
+        for (auto it = ancestors.rbegin(); it != ancestors.rend(); ++it)
+        {
+            auto& block = **it;
+            attachWindowBlock(block);
+            block.storageAttached = true;
+        }
     }
 
     /// The executed header of a staged or admitted block with this height and announced hash.
@@ -1818,7 +1909,7 @@ private:
                         bcos::h256 fullRoot;
                         try
                         {
-                            auto scratch = m_multiLayerStorage->fork();
+                            auto scratch = m_multiLayerStorage->finalizedView();
                             scratch.newMutable();
                             auto it = co_await storage2::range(view);
                             while (auto keyValue = co_await it.next())
@@ -1955,15 +2046,14 @@ private:
     }
 
     /// This block's ledger rows as its own layer (D1 §9.3): receipts attached to the block,
-    /// prewriteBlockToBuffer(announcedHash, writeNonces=false) written on top of the parent
-    /// chain + @p stateLayer so number-keyed rows of a sibling never collide, then the two
+    /// prewriteBlockToBuffer(announcedHash, writeNonces=false) written on top of the attached
+    /// state node so number-keyed rows of a sibling never collide, then the two
     /// SYS_CURRENT_STATE totals recomputed from the PARENT CHAIN. Ledger::asyncPrewriteBlock
     /// derives them from the ledger's own state storage, i.e. the finalized backend, which
     /// under a window is stale by every unfinalized ancestor; reading the parent's rows through
     /// the chain view keeps each branch's running totals correct by induction.
-    task::Task<LayerPtr> buildLedgerLayer(std::vector<LayerPtr> parentLayers,
-        LayerPtr const& stateLayer, protocol::Block::Ptr const& block,
-        OpEthExecuteBlockResult const& result, bcos::crypto::HashType const& announcedBlockHash)
+    task::Task<LayerPtr> buildLedgerLayer(bcos::crypto::HashType const& announcedBlockHash,
+        protocol::Block::Ptr const& block, OpEthExecuteBlockResult const& result)
     {
         // Receipt count must equal tx count.
         if (result.receipts.size() != block->transactionsSize())
@@ -1971,8 +2061,7 @@ private:
                                       "OP block execution returned a receipt count differing "
                                       "from the transaction count"});
 
-        parentLayers.push_back(stateLayer);
-        auto view = m_multiLayerStorage->forkChain(std::move(parentLayers));
+        auto view = m_multiLayerStorage->viewAt(announcedBlockHash).value();
         auto readTotal = [&view](std::string_view key) -> task::Task<int64_t> {
             auto entry = co_await storage2::readOne(
                 view, executor_v1::StateKeyView{ledger::SYS_CURRENT_STATE, key});
@@ -2022,7 +2111,7 @@ private:
         {
             co_return;
         }
-        auto view = m_multiLayerStorage->forkCommitted();
+        auto view = m_multiLayerStorage->finalizedView();
         auto const tip =
             co_await bcos::ledger::getCurrentBlockNumber(view, bcos::ledger::fromStorage);
         if (tip == -1)
@@ -2030,11 +2119,18 @@ private:
             co_return;
         }
         auto const hash = co_await ledger::getBlockHash(view, tip, ledger::fromStorage);
-        std::lock_guard<std::mutex> lock(m_windowMutex);
-        if (m_finalizedNumber.load() == -1)
+        auto const finalizedHash = hash.value_or(bcos::crypto::HashType{});
         {
-            m_finalizedNumber.store(tip);
-            m_finalizedHash = hash.value_or(bcos::crypto::HashType{});
+            std::lock_guard<std::mutex> lock(m_windowMutex);
+            if (m_finalizedNumber.load() == -1)
+            {
+                m_finalizedNumber.store(tip);
+                m_finalizedHash = finalizedHash;
+            }
+        }
+        if (m_multiLayerStorage->empty())
+        {
+            m_multiLayerStorage->initializeFinalized(finalizedHash);
         }
     }
 
@@ -2389,7 +2485,6 @@ private:
     /// Admitted blocks by announced hash; parentHash chains to the window or the finalized tip.
     BlockMap m_window;
     std::unordered_map<bcos::crypto::HashType, bcos::crypto::HashType> m_windowByExecutedHash;
-    std::optional<ViewType> m_preFinalizeView;
     /// Executed (verify=true) but not yet admitted; dropped by reset().
     BlockMap m_staged;
     /// The tracker's head for this scheduler's own reads (setCanonicalHeadProvider); guarded

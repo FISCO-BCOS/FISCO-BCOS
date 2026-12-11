@@ -137,7 +137,7 @@ BOOST_AUTO_TEST_CASE(rows2_3_4_depth_rewind_and_finalize_past_side_branch)
     BOOST_CHECK_EQUAL(f.onChainAt(h4b, 1).value_or(bcos::h256{}).hex(), c.h1.hex());
     // Running totals across the window chain: B1(2 txs) + B2b(2) at finalized height 2.
     {
-        auto view = f.multiLayerStorage.forkCommitted();
+        auto view = f.multiLayerStorage.finalizedView();
         auto total = bcos::task::syncWait(bcos::storage2::readOne(
             view, StateKey{bcos::ledger::SYS_CURRENT_STATE,
                       std::string(bcos::ledger::SYS_KEY_TOTAL_TRANSACTION_COUNT)}));
@@ -912,14 +912,14 @@ BOOST_AUTO_TEST_CASE(fcu_finalize_failure_keeps_tracker_and_serializes_concurren
 
         // F8b: undecodable stored header at finalized tip throws OpExecutionInternalError.
         {
-            auto view = f.multiLayerStorage.forkCommitted();
+            auto view = f.multiLayerStorage.finalizedView();
             view.newMutable();
             bcos::storage::Entry corrupt;
             corrupt.set(bcos::bytes{0xff, 0x00, 0xab});
             bcos::task::syncWait(bcos::storage2::writeOne(view,
                 bcos::executor_v1::StateKey{bcos::ledger::SYS_NUMBER_2_BLOCK_HEADER, "8"},
                 std::move(corrupt)));
-            bcos::task::syncWait(f.multiLayerStorage.mergeView(std::move(view)));
+            bcos::task::syncWait(f.multiLayerStorage.mergeFinalized(*view.m_mutableStorage));
             auto attrs9 = f.attrs(9, 3);
             BOOST_CHECK_THROW(
                 f.fcu(f.fc(h8a, h8a, h8a), &attrs9), bcos::engine::OpExecutionInternalError);

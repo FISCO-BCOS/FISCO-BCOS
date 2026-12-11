@@ -79,7 +79,8 @@ public:
         {
             auto result = co_await m_verifier->verifyAndCommit(storage, *m_ledger, block.ethHeader,
                 block.parentHeader, block.rawTransactions, block.rawWithdrawals, m_forkSchedule,
-                m_chainId, /*rawUncles=*/{}, m_mergeBlock, m_decoder, m_stateRootCalc);
+                m_chainId, /*rawUncles=*/{}, m_mergeBlock, m_decoder, m_stateRootCalc,
+                /*finalize=*/false);
             if (!result.valid)
             {
                 co_return ExternalPayloadResult{
@@ -103,6 +104,27 @@ public:
             co_return ExternalPayloadResult{
                 .outcome = ExternalPayloadOutcome::StaleOrOutOfOrder, .error = e.what()};
         }
+    }
+
+    task::Task<typename GlobalStateStorage::FinalizationReport> finalizeUpTo(
+        GlobalStateStorage& storage, bcos::crypto::HashType const& target) override
+    {
+        co_return co_await m_verifier->finalizeUpTo(storage, target);
+    }
+
+    void attachPending(GlobalStateStorage& storage, bcos::protocol::BlockNumber number,
+        bcos::crypto::HashType const& blockHash, bcos::crypto::HashType const& parentHash,
+        std::vector<typename GlobalStateStorage::LayerPtr> layers,
+        std::shared_ptr<const ledger::mpt::MPTDeltaLayer> delta) override
+    {
+        m_verifier->attachPending(
+            storage, number, blockHash, parentHash, std::move(layers), std::move(delta));
+    }
+
+    void trackPending(bcos::protocol::BlockNumber number, bcos::crypto::HashType const& blockHash,
+        std::shared_ptr<const ledger::mpt::MPTDeltaLayer> delta) override
+    {
+        m_verifier->trackPending(number, blockHash, std::move(delta));
     }
 
     task::Task<engine::engine_common::ExternalRollbackResult> rollbackToCommitted(

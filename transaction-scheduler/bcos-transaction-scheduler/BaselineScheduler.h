@@ -140,11 +140,13 @@ private:
         /// Engaged when the block was executed with an MPT state root (shouldBuildMPT).
         /// CommitObserver payload ONLY: coCommitBlock hands the whole delta to the observer
         /// after the merge lands. Nothing else reads it — node PERSISTENCE goes through the
-        /// block's mutable layer into mergeBackStorage as ordinary state rows
+        /// block's mutable layer into the finalized backend as ordinary state rows
         /// (MPTNodeStorage.h), and the NEXT block reads its parent root from the published
         /// header row, not from here (buildMPTStateRoot), so this field is not a channel any
         /// consensus-path data flows through.
         std::optional<ledger::mpt::MPTDeltaLayer> m_mptDelta;
+        std::shared_ptr<typename MultiLayerStorage::MutableStorage> m_state;
+        bool m_prewriteAttached = false;
         /// elapsed ms of this block's execution; the commit-time BlockStat prints it
         int64_t m_executeMs{-1};
     };
@@ -247,6 +249,9 @@ private:
         protocol::BlockHeader::Ptr header);
 
 public:
+    /// Read the scheduler-owned pending execution chain without the legacy FIFO queue.
+    typename MultiLayerStorage::ViewType pendingView(bool makeMutable = false);
+
     BaselineScheduler(MultiLayerStorage& multiLayerStorage, SchedulerImpl& schedulerImpl,
         Executor& executor, protocol::BlockFactory& blockFactory, Ledger& ledger,
         txpool::TxPoolInterface& txPool,

@@ -1,3 +1,4 @@
+#include "../tests/StorageTreeTestUtils.h"
 #include "../tests/TrivialCheckpointStorage.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include <bcos-framework/storage2/MemoryStorage.h>
@@ -21,7 +22,7 @@ struct Fixture
     {
         // Write count data
         task::syncWait([this](int64_t count) -> task::Task<void> {
-            auto view = multiLayerStorage.fork();
+            auto view = multiLayerStorage.finalizedView();
             view.newMutable();
             allKeys = std::ranges::views::iota(0, count) |
                       std::ranges::views::transform([](int num) {
@@ -39,14 +40,14 @@ struct Fixture
                 });
 
             co_await storage2::writeSome(view, std::ranges::views::zip(allKeys, allValues));
-            multiLayerStorage.pushView(std::move(view));
+            m_tip = bcos::test::finalizeTreeLayer(multiLayerStorage, view);
         }(count));
 
         for (auto i = 0; i < layer; ++i)
         {
-            auto view = multiLayerStorage.fork();
+            auto view = multiLayerStorage.viewAt(m_tip).value();
             view.newMutable();
-            multiLayerStorage.pushView(std::move(view));
+            m_tip = bcos::test::attachTreeLayer(multiLayerStorage, view, {}, m_tip);
         }
     }
 
@@ -61,6 +62,7 @@ struct Fixture
     CheckpointBackend checkpointBackend;
     storage2::MultiLayerStorage<MutableStorage, void, CheckpointBackend> multiLayerStorage;
     std::vector<bcos::executor_v1::StateKey> allKeys;
+    bcos::crypto::HashType m_tip;
 };
 
 static void read1(benchmark::State& state)
@@ -71,7 +73,7 @@ static void read1(benchmark::State& state)
 
     int i = 0;
     task::syncWait([&](benchmark::State& state) -> task::Task<void> {
-        auto view = fixture.multiLayerStorage.fork();
+        auto view = fixture.multiLayerStorage.viewAt(fixture.m_tip).value();
         for (auto const& it : state)
         {
             [[maybe_unused]] auto data =
@@ -91,7 +93,7 @@ static void read10(benchmark::State& state)
 
     int i = 0;
     task::syncWait([&](benchmark::State& state) -> task::Task<void> {
-        auto view = fixture.multiLayerStorage.fork();
+        auto view = fixture.multiLayerStorage.viewAt(fixture.m_tip).value();
         for (auto const& it : state)
         {
             [[maybe_unused]] auto data =
@@ -109,7 +111,7 @@ static void write1(benchmark::State& state)
 
     int i = 0;
     task::syncWait([&](benchmark::State& state) -> task::Task<void> {
-        auto view = fixture.multiLayerStorage.fork();
+        auto view = fixture.multiLayerStorage.finalizedView();
         view.newMutable();
         for (auto const& it : state)
         {

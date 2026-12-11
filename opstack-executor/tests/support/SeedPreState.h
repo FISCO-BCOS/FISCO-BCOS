@@ -7,6 +7,7 @@
 // MPT build reads a missing row as the same Yellow Paper default, so the stateRoot is
 // unaffected. Empty code leaves NO code rows (a missing CODE_HASH reads as
 // emptyCodeHash()).
+#include "../../../transaction-scheduler/tests/StorageTreeTestUtils.h"
 #include <bcos-crypto/hash/Keccak256.h>  // keccak256Hash
 #include <bcos-framework/ledger/EVMAccount.h>
 #include <bcos-task/Wait.h>
@@ -117,18 +118,14 @@ void seedPreStateIntoView(View& view, Json::Value const& pre)
     }
 }
 
-/// Seeds the vector pre into MLS: fork -> seedPreStateIntoView -> mergeView.
-/// Precondition: the MLS deque must be empty here — mergeView merges the pushed layer only in
-/// that case (MultiLayerStorage's own WARNING). That holds for this helper's use (fresh MLS,
-/// single seed), so the seed lands in the backend immediately and the backend assertions can
-/// pass.
+/// Seeds the vector pre into a fresh finalized view, then attaches and finalizes that layer.
 template <class MLS>
 void seedPreState(MLS& multiLayerStorage, Json::Value const& pre)
 {
-    auto view = multiLayerStorage.fork();
+    auto view = multiLayerStorage.finalizedView();
     view.newMutable();
     seedPreStateIntoView(view, pre);
-    bcos::task::syncWait(multiLayerStorage.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(multiLayerStorage, view);
 }
 
 }  // namespace opstack_test

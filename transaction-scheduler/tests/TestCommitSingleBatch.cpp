@@ -19,10 +19,9 @@
  * BaselineScheduler::coCommitBlock funnels EVERYTHING a block commit persists
  * through exactly one backend merge: prewriteBlockToBuffer collects the ledger
  * rows (header, hash mappings, nonces, tx metadata) into prewriteStorage, and
- * mergeBackStorage(prewriteStorage) (BaselineScheduler.h) folds the block's
- * mutable layer PLUS that buffer into the backend via a single
- * storage2::merge(m_latestBackend, backStorage, extraStorages...)
- * (MultiLayerStorage.h, non-cache arm). MPT trie-node rows need no extra path:
+ * finalizeUpTo(blockHash) (BaselineScheduler.h) folds the block's
+ * mutable layer PLUS that buffer into a finalized delta, then performs one
+ * storage2::merge(m_latestBackend, finalizedDelta). MPT trie-node rows need no extra path:
  * they were written into the same mutable layer at execute time as ordinary
  * "/mpt/" state rows (MPTNodeStorage.h).
  *
@@ -39,7 +38,7 @@
  *
  * The counting backend intercepts the merge by shadowing MemoryStorage's
  * variadic `merge` member — storage2::merge is a member-function-first CPO
- * (Storage.h `Merge`), so the derived overload is what mergeBackStorage hits.
+ * (Storage.h `Merge`), so the derived overload is what mergeFinalized hits.
  *
  * Everything lives in an anonymous namespace with SB-prefixed storage types so
  * this TU's getLedgerConfig tag_invoke stub cannot collide with the other
@@ -90,10 +89,10 @@ using SBMutableStorage = memory_storage::MemoryStorage<StateKey, StateValue,
     memory_storage::Attribute(memory_storage::ORDERED | memory_storage::LOGICAL_DELETION)>;
 
 /// Backend that counts merge calls and records, per call, every key the merge
-/// lands — the block's mutable layer and all extra storages (prewriteStorage).
+/// lands — the finalized delta contains the block's state and ledger prewrite rows.
 /// storage2::merge dispatches to the member function (Storage.h `Merge` CPO), so
 /// shadowing MemoryStorage's variadic merge intercepts exactly the call
-/// MultiLayerStorage::mergeBackStorage makes on m_latestBackend; all other
+/// MultiLayerStorage::mergeFinalized makes on m_latestBackend; all other
 /// storage2 CPOs keep hitting the inherited MemoryStorage members. A distinct
 /// type (not an alias) also anchors this TU's getLedgerConfig tag_invoke stub
 /// for ADL through the ViewType — same reasoning as TestMPTSchedulerWiring.

@@ -274,7 +274,7 @@ OpEngineService<MemPoolType, GlobalStateStorageType, SchedulerType>::updateForkc
     if (didFinalize)
     {
         // Finalized transactions no longer count against the sender's pending budget.
-        auto committed = m_globalStateStorage.forkCommitted();
+        auto committed = m_globalStateStorage.finalizedView();
         m_memPool.remove(committed);
     }
 
@@ -326,7 +326,7 @@ OpEngineService<MemPoolType, GlobalStateStorageType, SchedulerType>::resolveBloc
         }
     }
     // The finalized plane only: no anonymous pending layers exist on this lane any more.
-    auto view = m_globalStateStorage.forkCommitted();
+    auto view = m_globalStateStorage.finalizedView();
     auto number = co_await bcos::ledger::getBlockNumber(view, blockHash, bcos::ledger::fromStorage);
     if (!number.has_value())
     {
@@ -348,7 +348,7 @@ OpEngineService<MemPoolType, GlobalStateStorageType, SchedulerType>::loadHeaderO
     {
         co_return block.header;
     }
-    auto view = m_globalStateStorage.forkCommitted();
+    auto view = m_globalStateStorage.finalizedView();
     auto const numberStr = boost::lexical_cast<std::string>(block.number);
     auto entry = co_await storage2::readOne(
         view, executor_v1::StateKeyView{ledger::SYS_NUMBER_2_BLOCK_HEADER, numberStr});
@@ -411,7 +411,7 @@ task::Task<bool> OpEngineService<MemPoolType, GlobalStateStorageType, SchedulerT
     // head's, when the ledger's own number→hash row names it (the backend holds finalized
     // blocks only, so that row IS canonicality; the current-number row is not consulted —
     // fixtures and freshly imported ledgers may lack it).
-    auto view = m_globalStateStorage.forkCommitted();
+    auto view = m_globalStateStorage.finalizedView();
     auto canonical =
         co_await bcos::ledger::getBlockHash(view, target.number, bcos::ledger::fromStorage);
     co_return canonical.has_value() && *canonical == target.hash;
@@ -421,7 +421,7 @@ template <class MemPoolType, class GlobalStateStorageType, class SchedulerType>
 task::Task<bcos::protocol::BlockNumber>
 OpEngineService<MemPoolType, GlobalStateStorageType, SchedulerType>::finalizedTipNumber()
 {
-    auto view = m_globalStateStorage.forkCommitted();
+    auto view = m_globalStateStorage.finalizedView();
     co_return co_await bcos::ledger::getCurrentBlockNumber(view, bcos::ledger::fromStorage);
 }
 
@@ -491,7 +491,7 @@ OpEngineService<MemPoolType, GlobalStateStorageType, SchedulerType>::buildOpPayl
         {
             chainView = co_await m_chainViewProvider(forkchoiceState.headBlockHash);
         }
-        auto sealView = chainView ? std::move(*chainView) : m_globalStateStorage.fork();
+        auto sealView = chainView ? std::move(*chainView) : m_globalStateStorage.finalizedView();
         // The pool fills what the forced transactions leave of the attributes' gasLimit
         // (the header field); see engine_common::poolGasBudget for the op-geth gasPool
         // rule and the system-deposit exemption. Undecodable forced envelopes take

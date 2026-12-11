@@ -89,7 +89,7 @@ BOOST_AUTO_TEST_CASE(SeedAccountsAndVerify)
 
     // Verify: fork a new view and read back through EVMAccount (the same access path the
     // executors use).
-    auto view = multiLayerStorage.fork();
+    auto view = multiLayerStorage.finalizedView();
     const auto addr = opstack_test::jsonAddress("0x7e5f4552091a69125d5dfcb7b8c2659029395bdf");
     auto acct = bcos::executor_v1::eth::ethViewAccount(view, addr);
     BOOST_REQUIRE(bcos::task::syncWait(acct.exists()));

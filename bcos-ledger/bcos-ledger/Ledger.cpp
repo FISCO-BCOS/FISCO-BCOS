@@ -113,8 +113,8 @@ task::Task<void> Ledger::preStoreBlockTxs(
     auto blockNumber = block->blockHeader()->number();
     // Select + encode the transactions not yet persisted (dedup via the storeToBackend
     // flag) — shared with storeTransactionsAndReceipts via
-    // LedgerMethods.h::encodeUnsavedBlockTransactions.
-    auto pending = encodeUnsavedBlockTransactions(block, _blockTxs);
+    // LedgerMethods.h::encodeBlockTransactionsForPersistence.
+    auto pending = encodeBlockTransactionsForPersistence(block, _blockTxs);
     if (pending.empty())
     {
         logResult("no_unstored", blockNumber, blockTxsSize, 0, nullptr);
@@ -468,8 +468,8 @@ bcos::Error::Ptr Ledger::storeTransactionsAndReceipts(
     RecursiveGuard guard(m_mutex);
     // Select + encode the transactions that are not yet persisted (dedup via the
     // storeToBackend flag) — shared with preStoreBlockTxs and the storage2
-    // prewriteBlockToBuffer path (LedgerMethods.h::encodeUnsavedBlockTransactions).
-    auto pending = encodeUnsavedBlockTransactions(block, blockTxs);
+    // prewriteBlockToBuffer path (LedgerMethods.h::encodeBlockTransactionsForPersistence).
+    auto pending = encodeBlockTransactionsForPersistence(block, blockTxs);
     size_t unstoredTxs = pending.size();
     std::vector<std::string_view> keys;
     std::vector<std::string_view> values;
@@ -484,7 +484,7 @@ bcos::Error::Ptr Ledger::storeTransactionsAndReceipts(
     }
     if (!keys.empty())
     {
-        // preStoreBlockTxs also write txs to DB, encodeUnsavedBlockTransactions is out of
+        // preStoreBlockTxs also write txs to DB, encodeBlockTransactionsForPersistence is out of
         // lock, so the transactions may be write twice
         error = getBlockStorage()->setRows(SYS_HASH_2_TX, keys, values);
         if (error)

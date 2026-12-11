@@ -18,6 +18,7 @@
  *        block N > 0 must read the parent's published state root and publish its own header.
  */
 
+#include "../../../../transaction-scheduler/tests/StorageTreeTestUtils.h"
 #include "engine/bcos-engine/EngineMPTStateRoot.h"
 #include "engine/test/unittests/engine/EthServiceStubs.h"
 
@@ -71,7 +72,7 @@ struct L2MptStorageFixture
 
     RealGlobalStateStorage::ViewType forkMutableView()
     {
-        auto view = globalStorage.fork();
+        auto view = globalStorage.finalizedView();
         view.newMutable();
         return view;
     }
@@ -166,7 +167,7 @@ BOOST_FIXTURE_TEST_CASE(l2BlocksChainParentRootAndPublishHeader, L2MptStorageFix
         root1 = resolve(view, *header, ledgerConfig);
         BOOST_CHECK_NE(root1, bcos::ledger::mpt::emptyRootHash());
         BOOST_CHECK_EQUAL(header->stateRoot().hex(), root1.hex());
-        task::syncWait(globalStorage.mergeView(std::move(view)));
+        bcos::test::finalizeTreeLayer(globalStorage, view);
     }
 
     {

@@ -305,6 +305,10 @@ void setForkchoiceBlockNumbers(Storage& storage, ForkchoiceState const& forkchoi
     writeNumberToBlockHeader(backend, headBlockNumber);
     writeNumberToBlockHeader(backend, safeBlockNumber);
     writeNumberToBlockHeader(backend, finalizedBlockNumber);
+    storage::Entry currentNumber{std::to_string(headBlockNumber)};
+    task::syncWait(storage2::writeOne(backend,
+        executor_v1::StateKey{ledger::SYS_CURRENT_STATE, ledger::SYS_KEY_CURRENT_NUMBER},
+        std::move(currentNumber)));
 }
 
 /// GateMergeStorage (and similar) have no fixture ctor: write executor config
@@ -340,6 +344,16 @@ struct RealGlobalStateStorageFixture
     {
         writeHashToNumber(backendStorage, blockHash, blockNumber);
         writeNumberToHash(backendStorage, blockNumber, blockHash);
+    }
+
+    void setCommittedTip(h256 const& blockHash, protocol::BlockNumber blockNumber)
+    {
+        setCanonicalBlock(blockHash, blockNumber);
+        writeNumberToBlockHeader(backendStorage, blockNumber);
+        storage::Entry currentNumber{std::to_string(blockNumber)};
+        task::syncWait(storage2::writeOne(backendStorage,
+            executor_v1::StateKey{ledger::SYS_CURRENT_STATE, ledger::SYS_KEY_CURRENT_NUMBER},
+            std::move(currentNumber)));
     }
 
     void setNonce(std::string_view sender, std::string nonce)

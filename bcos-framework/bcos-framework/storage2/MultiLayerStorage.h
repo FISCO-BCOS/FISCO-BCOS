@@ -15,26 +15,29 @@
  */
 
 /// @file MultiLayerStorage.h
-/// @brief Layered storage composition: mutable views over backend and cache layers
-/// with fork/merge semantics.
+/// @brief Layered views over a finalized backend and an in-memory versioned node tree.
 
 #pragma once
 #include "CheckpointStorage.h"
 #include "Storage.h"
-#include "bcos-task/TBBWait.h"
 #include "bcos-task/Trait.h"
 #include "bcos-utilities/Exceptions.h"
-#include "bcos-utilities/ITTAPI.h"
 #include "bcos-utilities/Overloaded.h"
-#include <oneapi/tbb/parallel_invoke.h>
 #include <boost/throw_exception.hpp>
+#include <algorithm>
 #include <concepts>
+#include <cstdint>
 #include <deque>
 #include <functional>
+#include <optional>
 #include <range/v3/view/indirect.hpp>
 #include <ranges>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <variant>
+#include <vector>
 
 namespace bcos::storage2
 {
@@ -43,8 +46,12 @@ DERIVE_BCOS_EXCEPTION(DuplicateMutableStorageError);
 DERIVE_BCOS_EXCEPTION(DuplicateMutableViewError);
 DERIVE_BCOS_EXCEPTION(NonExistsKeyIteratorError);
 DERIVE_BCOS_EXCEPTION(NotExistsMutableStorageError);
-DERIVE_BCOS_EXCEPTION(NotExistsImmutableStorageError);
 DERIVE_BCOS_EXCEPTION(UnexceptNotExistsValue);
+DERIVE_BCOS_EXCEPTION(UnknownStorageNodeError);
+DERIVE_BCOS_EXCEPTION(StorageNodeConflictError);
+DERIVE_BCOS_EXCEPTION(StaleStorageParentError);
+DERIVE_BCOS_EXCEPTION(InvalidStorageFinalizationError);
+DERIVE_BCOS_EXCEPTION(StorageTreeInitializedError);
 
 template <class Value>
 std::optional<Value> getValue(auto& input)
@@ -514,9 +521,43 @@ public:
     using ViewType =
         View<MutableStorageType, CachedStorage, std::remove_reference_t<OpenedStorage>>;
     using CheckpointName = typename std::remove_reference_t<BackendStorage>::CheckpointName;
+    using NodeId = CheckpointName;
+    using LayerPtr = std::shared_ptr<MutableStorageType>;
 
-    std::deque<std::shared_ptr<MutableStorageType>> m_storages;
-    std::mutex m_listMutex;
+    struct ExecutionView
+    {
+        NodeId parent;
+        uint64_t parentGeneration;
+        ViewType view;
+    };
+
+    struct FinalizationReport
+    {
+        std::vector<NodeId> finalized;
+        std::vector<NodeId> pruned;
+        NodeId finalizedTip;
+    };
+
+private:
+    struct TreeNode
+    {
+        NodeId parent;
+        std::vector<LayerPtr> layers;
+    };
+
+    NodeId m_finalized{};
+    uint64_t m_generation = 0;
+    std::unordered_map<NodeId, TreeNode> m_nodes;
+    std::unordered_map<NodeId, std::unordered_set<NodeId>> m_children;
+    std::optional<ViewType> m_preFinalizeView;
+    // Keep the last pruned branch readable during the scheduler's publication window.
+    std::optional<ViewType> m_retiredView;
+    NodeId m_retiredRoot{};
+    std::unordered_map<NodeId, TreeNode> m_retiredNodes;
+    std::mutex m_finalizeMutex;
+    std::mutex m_treeMutex;
+
+public:
     std::mutex m_mergeMutex;
 
     std::reference_wrapper<std::remove_reference_t<BackendStorage>> m_backendStorage;
@@ -551,48 +592,455 @@ public:
     MultiLayerStorage(MultiLayerStorage&&) noexcept = default;
     MultiLayerStorage& operator=(const MultiLayerStorage&) = delete;
     MultiLayerStorage& operator=(MultiLayerStorage&&) noexcept = default;
-    ~MultiLayerStorage() noexcept = default;
-
-    ViewType fork()
+    ~MultiLayerStorage() noexcept
     {
-        std::unique_lock lock(m_listMutex);
-        if constexpr (withCacheStorage)
+        // Snapshot deleters reference the live backend, so views must be released first.
+        m_retiredView.reset();
+        m_preFinalizeView.reset();
+    }
+
+    void initializeFinalized(const NodeId& id)
+    {
+        std::unique_lock finalizeLock(m_finalizeMutex);
+        std::unique_lock treeLock(m_treeMutex);
+        if (m_finalized == id)
         {
-            ViewType view(&m_latestBackend, m_cacheStorage);
-            view.m_immutableStorages = m_storages;
-            return view;
+            return;
         }
-        else
+        if (!m_nodes.empty())
         {
-            ViewType view(&m_latestBackend);
-            view.m_immutableStorages = m_storages;
-            return view;
+            BOOST_THROW_EXCEPTION(StorageTreeInitializedError{});
+        }
+        m_finalized = id;
+        m_children.clear();
+        m_retiredNodes.clear();
+        m_retiredView.reset();
+        ++m_generation;
+    }
+
+    NodeId finalizedTip()
+    {
+        std::unique_lock treeLock(m_treeMutex);
+        return m_finalized;
+    }
+
+    uint64_t generation()
+    {
+        std::unique_lock treeLock(m_treeMutex);
+        return m_generation;
+    }
+
+    bool contains(const NodeId& id)
+    {
+        std::unique_lock treeLock(m_treeMutex);
+        return containsLocked(id);
+    }
+
+    bool empty()
+    {
+        std::unique_lock treeLock(m_treeMutex);
+        return m_nodes.empty();
+    }
+
+    std::size_t size()
+    {
+        std::unique_lock treeLock(m_treeMutex);
+        return m_nodes.size();
+    }
+
+    ExecutionView forkMutable(const NodeId& parent)
+    {
+        std::unique_lock finalizeLock(m_finalizeMutex);
+        std::unique_lock treeLock(m_treeMutex);
+        auto view = viewAtLocked(parent);
+        if (!view)
+        {
+            BOOST_THROW_EXCEPTION(UnknownStorageNodeError{});
+        }
+        view->newMutable();
+        return ExecutionView{parent, m_generation, std::move(*view)};
+    }
+
+    std::optional<ViewType> viewAt(const NodeId& id)
+    {
+        std::unique_lock treeLock(m_treeMutex);
+        return viewAtLocked(id);
+    }
+
+    std::optional<std::vector<LayerPtr>> layersAt(const NodeId& id)
+    {
+        std::unique_lock treeLock(m_treeMutex);
+        if (auto it = m_nodes.find(id); it != m_nodes.end())
+        {
+            return it->second.layers;
+        }
+        if (auto it = m_retiredNodes.find(id); it != m_retiredNodes.end())
+        {
+            return it->second.layers;
+        }
+        return std::nullopt;
+    }
+
+    ViewType finalizedView()
+    {
+        std::unique_lock treeLock(m_treeMutex);
+        auto view = viewAtLocked(m_finalized);
+        if (!view)
+        {
+            BOOST_THROW_EXCEPTION(UnknownStorageNodeError{});
+        }
+        return std::move(*view);
+    }
+
+    void attach(const NodeId& id, const NodeId& parent, std::vector<LayerPtr> layers,
+        std::optional<uint64_t> expectedParentGeneration = std::nullopt)
+    {
+        std::unique_lock finalizeLock(m_finalizeMutex);
+        std::unique_lock treeLock(m_treeMutex);
+        if (expectedParentGeneration && *expectedParentGeneration != m_generation)
+        {
+            BOOST_THROW_EXCEPTION(StaleStorageParentError{});
+        }
+        if (!containsLocked(parent))
+        {
+            BOOST_THROW_EXCEPTION(UnknownStorageNodeError{});
+        }
+        if (id == m_finalized || id == parent)
+        {
+            BOOST_THROW_EXCEPTION(StorageNodeConflictError{});
+        }
+        if (auto it = m_nodes.find(id); it != m_nodes.end())
+        {
+            if (it->second.parent != parent)
+            {
+                BOOST_THROW_EXCEPTION(StorageNodeConflictError{});
+            }
+            return;
+        }
+        m_nodes.emplace(id, TreeNode{parent, std::move(layers)});
+        m_children[parent].insert(id);
+    }
+
+    std::vector<NodeId> pathTo(const NodeId& target)
+    {
+        std::unique_lock treeLock(m_treeMutex);
+        std::vector<NodeId> path;
+        auto cursor = target;
+        while (cursor != m_finalized)
+        {
+            auto it = m_nodes.find(cursor);
+            if (it == m_nodes.end())
+            {
+                BOOST_THROW_EXCEPTION(InvalidStorageFinalizationError{});
+            }
+            path.push_back(cursor);
+            cursor = it->second.parent;
+        }
+        std::ranges::reverse(path);
+        return path;
+    }
+
+    /// Add block-local metadata before finalization. Existing views keep their layer snapshot.
+    void appendLayer(const NodeId& id, LayerPtr layer)
+    {
+        std::unique_lock finalizeLock(m_finalizeMutex);
+        std::unique_lock treeLock(m_treeMutex);
+        auto it = m_nodes.find(id);
+        if (it == m_nodes.end())
+        {
+            BOOST_THROW_EXCEPTION(UnknownStorageNodeError{});
+        }
+        it->second.layers.push_back(std::move(layer));
+    }
+
+    task::Task<FinalizationReport> finalizeUpTo(const NodeId& target)
+    {
+        std::unique_lock finalizeLock(m_finalizeMutex);
+        FinalizationReport report;
+        std::vector<NodeId> path;
+        {
+            std::unique_lock treeLock(m_treeMutex);
+            report.finalizedTip = m_finalized;
+            auto cursor = target;
+            while (cursor != m_finalized)
+            {
+                auto it = m_nodes.find(cursor);
+                if (it == m_nodes.end())
+                {
+                    BOOST_THROW_EXCEPTION(InvalidStorageFinalizationError{});
+                }
+                path.push_back(cursor);
+                cursor = it->second.parent;
+            }
+            std::ranges::reverse(path);
+        }
+
+        for (auto const& id : path)
+        {
+            std::vector<LayerPtr> layers;
+            std::unordered_map<NodeId, TreeNode> previousNodes;
+            NodeId previousFinalized;
+            {
+                std::unique_lock treeLock(m_treeMutex);
+                previousNodes = m_nodes;
+                previousFinalized = m_finalized;
+                auto it = m_nodes.find(id);
+                if (it == m_nodes.end())
+                {
+                    BOOST_THROW_EXCEPTION(InvalidStorageFinalizationError{});
+                }
+                layers = it->second.layers;
+                auto snapshot = backendSnapshot();
+                m_preFinalizeView.emplace(std::move(snapshot));
+            }
+
+            try
+            {
+                if (!layers.empty())
+                {
+                    auto finalizedDelta = [&] {
+                        if constexpr (requires { m_latestBackend.m_buckets.size(); })
+                        {
+                            return MutableStorageType(m_latestBackend.m_buckets.size());
+                        }
+                        else
+                        {
+                            return MutableStorageType();
+                        }
+                    }();
+                    for (auto const& layer : layers)
+                    {
+                        if (!layer)
+                        {
+                            continue;
+                        }
+                        auto iterator = co_await storage2::range(*layer);
+                        while (auto item = co_await iterator.next())
+                        {
+                            auto& [key, value] = *item;
+                            if (std::holds_alternative<DELETED_TYPE>(value))
+                            {
+                                co_await storage2::removeOne(finalizedDelta, key);
+                            }
+                            else if (auto* entry = std::get_if<ValueType>(std::addressof(value)))
+                            {
+                                co_await storage2::writeOne(finalizedDelta, key, *entry);
+                            }
+                        }
+                    }
+                    co_await mergeFinalized(finalizedDelta);
+                }
+            }
+            catch (...)
+            {
+                std::unique_lock treeLock(m_treeMutex);
+                m_preFinalizeView.reset();
+                throw;
+            }
+
+            std::unique_lock treeLock(m_treeMutex);
+            m_finalized = id;
+            report.finalized.push_back(id);
+            report.finalizedTip = id;
+            auto survivors = descendantsLocked(id);
+            survivors.erase(id);
+            std::vector<NodeId> pruned;
+            for (auto it = m_nodes.begin(); it != m_nodes.end();)
+            {
+                auto nodeId = it->first;
+                if (!survivors.contains(nodeId))
+                {
+                    if (nodeId != id)
+                    {
+                        pruned.push_back(std::move(nodeId));
+                    }
+                    it = m_nodes.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+            rebuildChildrenLocked();
+            if (!pruned.empty())
+            {
+                m_retiredNodes.clear();
+                for (auto const& prunedId : pruned)
+                {
+                    if (auto it = previousNodes.find(prunedId); it != previousNodes.end())
+                    {
+                        m_retiredNodes.emplace(prunedId, std::move(it->second));
+                    }
+                }
+                m_retiredRoot = previousFinalized;
+                m_retiredView.emplace(std::move(*m_preFinalizeView));
+            }
+            m_preFinalizeView.reset();
+            report.pruned.insert(report.pruned.end(), pruned.begin(), pruned.end());
+            ++m_generation;
+        }
+        co_return report;
+    }
+
+    std::vector<NodeId> discardLeaf(const NodeId& id)
+    {
+        std::unique_lock finalizeLock(m_finalizeMutex);
+        std::unique_lock treeLock(m_treeMutex);
+        auto it = m_nodes.find(id);
+        if (it == m_nodes.end())
+        {
+            BOOST_THROW_EXCEPTION(UnknownStorageNodeError{});
+        }
+        if (auto children = m_children.find(id);
+            children != m_children.end() && !children->second.empty())
+        {
+            BOOST_THROW_EXCEPTION(StorageNodeConflictError{});
+        }
+        auto parent = it->second.parent;
+        m_nodes.erase(it);
+        eraseChildLocked(parent, id);
+        ++m_generation;
+        return {id};
+    }
+
+    std::vector<NodeId> discardBranch(const NodeId& id)
+    {
+        std::unique_lock finalizeLock(m_finalizeMutex);
+        std::unique_lock treeLock(m_treeMutex);
+        auto it = m_nodes.find(id);
+        if (it == m_nodes.end())
+        {
+            BOOST_THROW_EXCEPTION(UnknownStorageNodeError{});
+        }
+        auto discarded = descendantsLocked(id);
+        auto parent = it->second.parent;
+        std::vector<NodeId> result;
+        result.reserve(discarded.size());
+        for (auto const& nodeId : discarded)
+        {
+            m_nodes.erase(nodeId);
+            result.push_back(nodeId);
+        }
+        eraseChildLocked(parent, id);
+        ++m_generation;
+        return result;
+    }
+
+private:
+    bool containsLocked(const NodeId& id) const
+    {
+        return id == m_finalized || m_nodes.contains(id);
+    }
+
+    std::optional<ViewType> viewAtLocked(const NodeId& id)
+    {
+        if (!containsLocked(id))
+        {
+            return retiredViewAtLocked(id);
+        }
+        std::vector<TreeNode const*> chain;
+        auto cursor = id;
+        while (cursor != m_finalized)
+        {
+            auto it = m_nodes.find(cursor);
+            if (it == m_nodes.end())
+            {
+                return std::nullopt;
+            }
+            chain.push_back(std::addressof(it->second));
+            cursor = it->second.parent;
+        }
+
+        std::vector<LayerPtr> layers;
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+        {
+            auto const& nodeLayers = (*it)->layers;
+            layers.insert(layers.end(), nodeLayers.begin(), nodeLayers.end());
+        }
+        return makeLayeredView(
+            std::move(layers), m_preFinalizeView ? std::addressof(*m_preFinalizeView) : nullptr);
+    }
+
+    std::optional<ViewType> retiredViewAtLocked(const NodeId& id)
+    {
+        if (!m_retiredView || !m_retiredNodes.contains(id))
+        {
+            return std::nullopt;
+        }
+        std::vector<TreeNode const*> chain;
+        auto cursor = id;
+        while (cursor != m_retiredRoot)
+        {
+            auto it = m_retiredNodes.find(cursor);
+            if (it == m_retiredNodes.end())
+            {
+                return std::nullopt;
+            }
+            chain.push_back(std::addressof(it->second));
+            cursor = it->second.parent;
+        }
+
+        std::vector<LayerPtr> layers;
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+        {
+            auto const& nodeLayers = (*it)->layers;
+            layers.insert(layers.end(), nodeLayers.begin(), nodeLayers.end());
+        }
+        return makeLayeredView(std::move(layers), std::addressof(*m_retiredView));
+    }
+
+    std::unordered_set<NodeId> descendantsLocked(const NodeId& id) const
+    {
+        std::unordered_set<NodeId> result{id};
+        std::vector<NodeId> pending{id};
+        while (!pending.empty())
+        {
+            auto current = std::move(pending.back());
+            pending.pop_back();
+            if (auto it = m_children.find(current); it != m_children.end())
+            {
+                for (auto const& child : it->second)
+                {
+                    if (result.insert(child).second)
+                    {
+                        pending.push_back(child);
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    void eraseChildLocked(const NodeId& parent, const NodeId& child)
+    {
+        if (auto it = m_children.find(parent); it != m_children.end())
+        {
+            it->second.erase(child);
+            if (it->second.empty())
+            {
+                m_children.erase(it);
+            }
         }
     }
 
-    /// A fresh COMMITTED view (cache -> committed backend, NO in-flight pending layers).
-    /// Unlike fork(), the uncommitted layers of in-flight blocks stay invisible — the
-    /// "latest = last committed block" plane Ethereum state-read semantics require.
-    ViewType forkCommitted()
+    void rebuildChildrenLocked()
     {
-        std::unique_lock lock(m_listMutex);
-        if constexpr (withCacheStorage)
+        m_children.clear();
+        for (auto const& [id, node] : m_nodes)
         {
-            return ViewType(&m_latestBackend, m_cacheStorage);
-        }
-        else
-        {
-            return ViewType(&m_latestBackend);
+            m_children[node.parent].insert(id);
         }
     }
+
+private:
+    static_assert(
+        requires(std::remove_reference_t<OpenedStorage>& storage) { storage.readSnapshot(); },
+        "MultiLayerStorage requires point-in-time backend snapshots");
 
     /// Borrow the same pinned backend as @p pinned, or capture a point-in-time snapshot of the
-    /// currently committed backend. Owned snapshots bypass the mutable cache.
-    ViewType forkCommittedSnapshot(ViewType* pinned = nullptr)
+    /// current backend. Owned snapshots bypass the mutable cache.
+    ViewType backendSnapshot(ViewType* pinned = nullptr)
     {
-        static_assert(
-            requires(std::remove_reference_t<OpenedStorage>& storage) { storage.readSnapshot(); },
-            "MultiLayerStorage requires point-in-time backend snapshots");
         std::unique_lock mergeLock(m_mergeMutex);
         auto& backend = pinned ? pinned->backendStorageRef() : m_latestBackend;
         using SnapshotBackend = std::remove_reference_t<OpenedStorage>;
@@ -607,24 +1055,12 @@ public:
         }
     }
 
-    ViewType forkChainSnapshot(
+    ViewType makeLayeredView(
         std::vector<std::shared_ptr<MutableStorageType>> layers, ViewType* pinned = nullptr)
     {
-        return withLayers(forkCommittedSnapshot(pinned), std::move(layers));
+        return withLayers(backendSnapshot(pinned), std::move(layers));
     }
 
-    /// A view over the committed backend (and cache) plus an EXPLICIT ordered layer list,
-    /// ignoring the anonymous m_storages deque. @p layers is oldest first: layers.front()
-    /// sits directly on the backend, layers.back() is the newest and is read first. Null
-    /// entries are skipped. This is the read/execute view of one chain inside an unfinalized
-    /// block tree (OpScheduler's window, D1 §8.3): sibling branches keep their own layers and
-    /// are invisible to each other because only the requested ancestor chain is stacked.
-    ViewType forkChain(std::vector<std::shared_ptr<MutableStorageType>> layers)
-    {
-        return withLayers(forkCommitted(), std::move(layers));
-    }
-
-private:
     static ViewType withLayers(
         ViewType view, std::vector<std::shared_ptr<MutableStorageType>> layers)
     {
@@ -639,112 +1075,6 @@ private:
     }
 
 public:
-    void pushView(ViewType view)
-    {
-        if (!view.m_mutableStorage)
-        {
-            return;
-        }
-        std::unique_lock lock(m_listMutex);
-        m_storages.push_front(std::move(view.m_mutableStorage));
-    }
-
-    /// mergeView = pushView + mergeBackStorage combined: push first, then merge the oldest layer
-    /// (m_storages.back(), FIFO). If mergeBackStorage throws, the pushed layer stays queued for
-    /// retry (degraded semantics, exception propagation decided by caller). No-op on empty mutable.
-    ///
-    /// ⚠️ WARNING — FIFO merge target, NOT the pushed layer:
-    /// The push adds the view to the FRONT of the deque, but mergeBackStorage merges the BACK
-    /// (oldest pending). So the layer just pushed is NOT the one that gets merged this call —
-    /// it will be merged by a FUTURE mergeView/mergeBackStorage call when it becomes the oldest.
-    /// If the deque already has N pending layers, this call merges the Nth-oldest, not the (N+1)th
-    /// just pushed. Callers that need the pushed layer's writes to reach the backend immediately
-    /// must drain the deque first (call mergeBackStorage in a loop until empty).
-    ///
-    /// Caveats:
-    /// 1. NOT atomic: pushView and mergeBackStorage are independent critical sections.
-    /// 2. Empty-mutable no-op: a view with no writes does NOT advance the merge pipeline.
-    task::Task<void> mergeView(ViewType view)
-    {
-        if (!view.m_mutableStorage)
-            co_return;
-        pushView(std::move(view));
-        co_await mergeBackStorage();
-    }
-
-    void popFrontStorage()
-    {
-        std::unique_lock lock(m_listMutex);
-        if (!m_storages.empty())
-        {
-            m_storages.pop_front();
-        }
-    }
-
-private:
-    /// Shared merge body of mergeBackStorage / mergeToBackends — the only difference
-    /// between the two is whether a queued layer participates in the merge.
-    /// Private on purpose: every other public mutator on this class
-    /// self-locks; this body performs an unlocked storage2::merge into the backends,
-    /// so exposing it would let a caller race mergeBackStorage on m_latestBackend.
-    /// mergeBackStorage/mergeToBackends hold m_mergeMutex around the call.
-    task::Task<void> mergeIntoBackends(auto&... storages)
-    {
-        if constexpr (withCacheStorage)
-        {
-            tbb::parallel_invoke(
-                [&]() {
-                    ittapi::Report report(ittapi::ITT_DOMAINS::instance().STORAGE2,
-                        ittapi::ITT_DOMAINS::instance().MERGE_BACKEND);
-                    task::tbb::syncWait(storage2::merge(m_latestBackend, storages...));
-                },
-                [&]() {
-                    ittapi::Report report(ittapi::ITT_DOMAINS::instance().STORAGE2,
-                        ittapi::ITT_DOMAINS::instance().MERGE_CACHE);
-                    task::tbb::syncWait(storage2::merge(m_cacheStorage.get(), storages...));
-                });
-        }
-        else
-        {
-            ittapi::Report report(ittapi::ITT_DOMAINS::instance().STORAGE2,
-                ittapi::ITT_DOMAINS::instance().MERGE_BACKEND);
-            co_await storage2::merge(m_latestBackend, storages...);
-        }
-        co_return;
-    }
-
-public:
-    task::Task<std::shared_ptr<MutableStorage>> mergeBackStorage(auto&... extraStorages)
-    {
-        std::unique_lock mergeLock(m_mergeMutex);
-        std::unique_lock listLock(m_listMutex);
-        if (m_storages.empty())
-        {
-            BOOST_THROW_EXCEPTION(NotExistsImmutableStorageError{});
-        }
-        auto backStoragePtr = m_storages.back();
-        auto& backStorage = *backStoragePtr;
-        listLock.unlock();
-
-        co_await mergeIntoBackends(backStorage, extraStorages...);
-
-        listLock.lock();
-        m_storages.pop_back();
-
-        co_return backStoragePtr;
-    }
-
-    /// Merge the given storages into the latest backend (and the cache storage when
-    /// enabled) WITHOUT taking a queued layer — mergeBackStorage's counterpart for a
-    /// committer whose queued layer was already drained by someone else (mergeBackStorage
-    /// throws NotExistsImmutableStorageError on an empty deque; this helper never touches
-    /// the deque).
-    task::Task<void> mergeToBackends(auto&... fromStorage)
-    {
-        std::unique_lock mergeLock(m_mergeMutex);
-        co_await mergeIntoBackends(fromStorage...);
-    }
-
     /// Publish the durable block before touching the cache. If cache refresh fails, drop it
     /// so future non-snapshot reads fall through to disk.
     task::Task<void> mergeFinalized(auto&... fromStorage)
@@ -767,9 +1097,9 @@ public:
     /// Cache-layer read (nullopt when this composition has no cache layer — a caller
     /// cannot distinguish that from "key absent"; the intended consumer, the engine's
     /// canonicalize undo journal, is a follow-up (OpScheduler.h marks it so) and will
-    /// pair this with writeCacheLayer: mergeToBackends merges into backend AND cache,
+    /// pair this with writeCacheLayer: mergeFinalized merges into backend AND cache,
     /// so a failed batch must restore BOTH or the cache keeps half-applied canonical
-    /// state that fork()/forkCommitted() read first).
+    /// state visible through the live backend/cache plane).
     task::Task<std::optional<Value>> readCacheLayer(Key key)
     {
         if constexpr (withCacheStorage)

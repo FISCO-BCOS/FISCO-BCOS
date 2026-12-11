@@ -239,7 +239,7 @@ BOOST_AUTO_TEST_CASE(merge)
 }
 
 // merge() folds its sources into ONE WriteBatch in ARGUMENT ORDER, so when two sources carry
-// the same key the LAST one wins on disk. MultiLayerStorage::mergeBackStorage leans on exactly
+// the same key the LAST one wins on disk. MultiLayerStorage::mergeFinalized leans on exactly
 // this: it passes the committing block's own layer first and commit's prewrite storage second,
 // so a row both of them hold — SYS_NUMBER_2_BLOCK_HEADER, written unsigned at execute time and
 // signed at commit time — persists in the prewrite (signed) version. The MultiLayerStorage-level
@@ -314,7 +314,7 @@ BOOST_AUTO_TEST_CASE(readSnapshotIsPointInTime)
     }());
 }
 
-BOOST_AUTO_TEST_CASE(finalizedSnapshotsKeepTheOldBackendAndBypassTheCache)
+BOOST_AUTO_TEST_CASE(finalizedViewsKeepTheOldBackendAndBypassTheCache)
 {
     using namespace storage2::memory_storage;
     using Layer = MemoryStorage<StateKey, StateValue, ORDERED | LOGICAL_DELETION>;
@@ -329,22 +329,20 @@ BOOST_AUTO_TEST_CASE(finalizedSnapshotsKeepTheOldBackendAndBypassTheCache)
     Layer block;
     task::syncWait(storage2::writeOne(block, key, bcos::storage::Entry{"old"}));
     task::syncWait(storage.mergeFinalized(block));
-    auto before = storage.forkCommittedSnapshot();
+    auto before = storage.finalizedView();
 
     task::syncWait(storage2::writeOne(block, key, bcos::storage::Entry{"new"}));
     task::syncWait(storage2::writeOne(block, added, bcos::storage::Entry{"visible after publish"}));
     task::syncWait(storage.mergeFinalized(block));
-    auto during = storage.forkCommittedSnapshot(&before);
-    auto after = storage.forkCommittedSnapshot();
+    auto after = storage.finalizedView();
 
-    auto const old = task::syncWait(storage2::readOne(before, key));
-    auto const duringRows = task::syncWait(storage2::readSome(during, std::array{key, added}));
-    auto const current = task::syncWait(storage2::readOne(after, key));
-    BOOST_REQUIRE(old && duringRows[0] && current);
-    BOOST_CHECK_EQUAL(old->get(), "old");
-    BOOST_CHECK_EQUAL(duringRows[0]->get(), "old");
-    BOOST_CHECK(!duringRows[1]);
-    BOOST_CHECK_EQUAL(current->get(), "new");
+    auto const beforeRows = task::syncWait(storage2::readSome(before, std::array{key, added}));
+    auto const afterRows = task::syncWait(storage2::readSome(after, std::array{key, added}));
+    BOOST_REQUIRE(beforeRows[0] && afterRows[0] && afterRows[1]);
+    BOOST_CHECK_EQUAL(beforeRows[0]->get(), "old");
+    BOOST_CHECK(!beforeRows[1]);
+    BOOST_CHECK_EQUAL(afterRows[0]->get(), "new");
+    BOOST_CHECK_EQUAL(afterRows[1]->get(), "visible after publish");
     auto const cached = task::syncWait(storage2::readOne(cache, key));
     BOOST_REQUIRE(cached);
     BOOST_CHECK_EQUAL(cached->get(), "new");
@@ -426,7 +424,7 @@ BOOST_AUTO_TEST_CASE(failedFinalizedCacheRefreshClearsTheCache)
     BOOST_CHECK(!task::syncWait(storage2::readOne(cache, priorKey)));
     BOOST_CHECK(!task::syncWait(storage2::readOne(cache, updatedKey)));
 
-    auto view = mls.forkCommitted();
+    auto view = mls.finalizedView();
     auto const finalized = task::syncWait(storage2::readOne(view, updatedKey));
     BOOST_REQUIRE(finalized);
     BOOST_CHECK_EQUAL(finalized->get(), "finalized");

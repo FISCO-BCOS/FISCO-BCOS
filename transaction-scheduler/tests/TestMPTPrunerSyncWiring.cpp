@@ -425,7 +425,7 @@ BOOST_FIXTURE_TEST_CASE(prunerWiredIntoSyncCommitPath, MPSFixture)
             prodHeader.setGasLimit(u256(kGasLimit));
             prodHeader.calculateHash(*cryptoSuite->hashImpl());
 
-            auto view = prodStorage.fork();
+            auto view = prodStorage.finalizedView();
             view.newMutable();
             std::vector<protocol::Transaction::Ptr> txs{tx};
             auto receipts = co_await scheduler.executeBlock(
@@ -435,10 +435,9 @@ BOOST_FIXTURE_TEST_CASE(prunerWiredIntoSyncCommitPath, MPSFixture)
             auto comp = co_await Verifier::computeEthereumRoots(
                 receipts, txs | ::ranges::views::indirect, std::vector<bcos::bytes>{raw});
             // MPT state root from the parent's root; the trie nodes written by the previous
-            // block's build are reachable through the pushed production layers.
+            // block's committed state is available through the shared backend.
             auto stateRoot =
                 co_await Verifier::computeMptStateRoot(view, prevEthHeader.stateRoot, prodConfig);
-            prodStorage.pushView(std::move(view));
 
             auto ethHeader = MPSBaseHeader(number, timestamp, prevHash, kGasLimit, baseFee);
             ethHeader.stateRoot = stateRoot;
@@ -522,7 +521,7 @@ BOOST_FIXTURE_TEST_CASE(prunerWiredIntoSyncCommitPath, MPSFixture)
         BOOST_CHECK_EQUAL(pruner->trackedCount(), trackedBefore);
         BOOST_CHECK_EQUAL(co_await mptNodeRowCount(backend), nodeCounts[c_head]);
         {
-            auto headView = multiLayerStorage.fork();
+            auto headView = multiLayerStorage.finalizedView();
             auto head = co_await ledger::getCurrentBlockNumber(headView, ledger::fromStorage);
             BOOST_CHECK_EQUAL(head, c_head);
         }

@@ -168,7 +168,7 @@ BOOST_AUTO_TEST_CASE(scheduleBlock)
             BOOST_TEST(blockHeader->gasUsed() == 200);
 
             task::syncWait([&]() -> task::Task<void> {
-                auto view = multiLayerStorage.fork();
+                auto view = baselineScheduler.pendingView();
 
                 auto blockHash =
                     co_await ledger::getBlockHash(view, blockHeader->number(), ledger::fromStorage);
