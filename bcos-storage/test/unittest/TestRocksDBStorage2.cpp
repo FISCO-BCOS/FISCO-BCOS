@@ -1,6 +1,7 @@
 #include "bcos-framework/storage2/MemoryStorage.h"
 #include "bcos-framework/storage2/MultiLayerStorage.h"
 #include "bcos-framework/storage2/Storage.h"
+#include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-task/Wait.h"
 #include <bcos-framework/storage/Entry.h>
@@ -345,6 +346,44 @@ BOOST_AUTO_TEST_CASE(finalizedSnapshotsKeepTheOldBackendAndBypassTheCache)
     BOOST_CHECK_EQUAL(duringRows[0]->get(), "old");
     BOOST_CHECK(!duringRows[1]);
     BOOST_CHECK_EQUAL(current->get(), "new");
+    auto const cached = task::syncWait(storage2::readOne(cache, key));
+    BOOST_REQUIRE(cached);
+    BOOST_CHECK_EQUAL(cached->get(), "new");
+}
+
+BOOST_AUTO_TEST_CASE(versionedFinalizedViewsUseRocksSnapshots)
+{
+    using namespace storage2::memory_storage;
+    using Layer = MemoryStorage<StateKey, StateValue, ORDERED | LOGICAL_DELETION>;
+    using Cache = MemoryStorage<StateKey, StateValue, CONCURRENT | LRU>;
+    TestCheckpointStorage checkpoint(path + "/versioned-checkpoints");
+    Cache cache(1);
+    cache.setMaxCapacity(1024 * 1024);
+    storage2::VersionedMultiLayerStorage<Layer, Cache, TestCheckpointStorage> storage(
+        checkpoint, cache);
+
+    StateKey const key{"state"sv, "account"sv};
+    StateKey const added{"state"sv, "added-after-snapshot"sv};
+    auto first = std::make_shared<Layer>();
+    task::syncWait(storage2::writeOne(*first, key, storage::Entry{"old"}));
+    storage.attach(h256(1), storage.finalizedTip(), {first});
+    task::syncWait(storage.finalizeUpTo(h256(1)));
+    auto before = storage.finalizedView();
+
+    auto second = std::make_shared<Layer>();
+    task::syncWait(storage2::writeOne(*second, key, storage::Entry{"new"}));
+    task::syncWait(storage2::writeOne(*second, added, storage::Entry{"added"}));
+    storage.attach(h256(2), h256(1), {second});
+    task::syncWait(storage.finalizeUpTo(h256(2)));
+    auto after = storage.finalizedView();
+
+    auto const beforeRows = task::syncWait(storage2::readSome(before, std::array{key, added}));
+    auto const afterRows = task::syncWait(storage2::readSome(after, std::array{key, added}));
+    BOOST_REQUIRE(beforeRows[0] && afterRows[0] && afterRows[1]);
+    BOOST_CHECK_EQUAL(beforeRows[0]->get(), "old");
+    BOOST_CHECK(!beforeRows[1]);
+    BOOST_CHECK_EQUAL(afterRows[0]->get(), "new");
+    BOOST_CHECK_EQUAL(afterRows[1]->get(), "added");
     auto const cached = task::syncWait(storage2::readOne(cache, key));
     BOOST_REQUIRE(cached);
     BOOST_CHECK_EQUAL(cached->get(), "new");
