@@ -97,6 +97,7 @@ public:
     void setUnreachableDistance(int _unreachableDistance) override;
 
     std::string getNextHop(std::string const& _nodeID) override;
+    bool isReachable(std::string const& _nodeID) const override;
     std::set<std::string> getAllReachableNode() override;
 
     bool updateDstNodeEntry(
@@ -105,6 +106,11 @@ public:
         std::string const& _nextHop, int32_t _newDistance);
 
 private:
+    bool isReachable(const RouterTableEntryInterface& _entry) const
+    {
+        return _entry.distance() < m_unreachableDistance;
+    }
+
     std::string m_nodeID;
     std::function<bcostars::RouterTable*()> m_inner;
     std::map<std::string, RouterTableEntryInterface::Ptr> m_routerEntries;

@@ -84,14 +84,57 @@ void PeersRouterTable::updatePeerStatus(
     ROUTER_LOG(INFO) << LOG_DESC("updatePeerStatus")
                      << LOG_KV("gatewayUUID", _gatewayNodeStatus->uuid())
                      << LOG_KV("nodeList", nodeList.size());
-    // remove the old nodeList from the groupNodeList
-    removeP2PIDFromGroupNodeList(_p2pID);
-    // insert the new nodeList into the  groupNodeList
-    batchInsertNodeList(_p2pID, nodeList);
-    // update the peers status
-    updatePeerNodeList(_p2pID, _gatewayNodeStatus);
-    // update the gatewayInfo
-    updateGatewayInfo(_p2pID, _gatewayNodeStatus);
+    WriteGuard lock(x_peersStatus);
+
+    const auto& uuid = _gatewayNodeStatus->uuid();
+    auto previous = m_peersStatus.find(_p2pID);
+    const bool sameGateway = previous != m_peersStatus.end() && previous->second->uuid() == uuid;
+
+    auto gateway = m_gatewayInfos.find(uuid);
+    if (gateway == m_gatewayInfos.end())
+    {
+        auto status = m_gatewayStatusFactory->createGatewayInfo(uuid);
+        gateway = m_gatewayInfos.emplace(uuid, GatewayInfo{std::move(status)}).first;
+    }
+    if (sameGateway)
+    {
+        // A new snapshot also withdraws groups that the peer no longer advertises.
+        gateway->second.status->removeP2PNode(_p2pID);
+    }
+    try
+    {
+        gateway->second.status->update(_p2pID, _gatewayNodeStatus);
+        removeP2PIDFromGroupNodeList(_p2pID);
+        batchInsertNodeList(_p2pID, nodeList);
+        if (previous == m_peersStatus.end())
+        {
+            m_peersStatus.emplace(_p2pID, std::move(_gatewayNodeStatus));
+        }
+    }
+    catch (...)
+    {
+        if (!sameGateway)
+        {
+            gateway->second.status->removeP2PNode(_p2pID);
+            if (gateway->second.peerCount == 0)
+            {
+                m_gatewayInfos.erase(gateway);
+            }
+        }
+        throw;
+    }
+    if (previous != m_peersStatus.end())
+    {
+        if (!sameGateway)
+        {
+            removePeerFromGateway(_p2pID, previous->second->uuid());
+        }
+        previous->second = std::move(_gatewayNodeStatus);
+    }
+    if (!sameGateway)
+    {
+        ++gateway->second.peerCount;
+    }
 }
 
 void PeersRouterTable::batchInsertNodeList(
@@ -130,12 +173,13 @@ void PeersRouterTable::removeP2PID(const P2pID& _p2pID)
 {
     ROUTER_LOG(INFO) << LOG_DESC("PeersRouterTable: removeP2PID")
                      << LOG_KV("p2pID", printShortP2pID(_p2pID));
-    // remove p2pID from groupNodeList
+    WriteGuard lock(x_peersStatus);
     removeP2PIDFromGroupNodeList(_p2pID);
-    // remove p2pID from peerStatus
-    removePeerStatus(_p2pID);
-    // remove p2pID from the gatewayInfo
-    removeNodeFromGatewayInfo(_p2pID);
+    if (auto peer = m_peersStatus.find(_p2pID); peer != m_peersStatus.end())
+    {
+        removePeerFromGateway(_p2pID, peer->second->uuid());
+        m_peersStatus.erase(peer);
+    }
 }
 
 void PeersRouterTable::removeP2PIDFromGroupNodeList(const P2pID& _p2pID)
@@ -175,21 +219,6 @@ void PeersRouterTable::removeP2PIDFromGroupNodeList(const P2pID& _p2pID)
         }
     }
     m_p2pID2GroupNodes.erase(revIt);
-}
-
-void PeersRouterTable::updatePeerNodeList(P2pID const& _p2pNodeID, GatewayNodeStatus::Ptr _status)
-{
-    WriteGuard l(x_peersStatus);
-    m_peersStatus[_p2pNodeID] = _status;
-}
-
-void PeersRouterTable::removePeerStatus(P2pID const& _p2pNodeID)
-{
-    WriteGuard l(x_peersStatus);
-    if (auto it = m_peersStatus.find(_p2pNodeID); it != m_peersStatus.end())
-    {
-        m_peersStatus.erase(it);
-    }
 }
 
 PeersRouterTable::Group2NodeIDListType PeersRouterTable::peersNodeIDList(
@@ -235,31 +264,24 @@ std::set<P2pID> PeersRouterTable::getAllPeers() const
 
 GatewayStatus::Ptr PeersRouterTable::gatewayInfo(std::string const& _uuid)
 {
+    ReadGuard lock(x_peersStatus);
     if (auto it = m_gatewayInfos.find(_uuid); it != m_gatewayInfos.end())
     {
-        return it->second;
+        return it->second.status;
     }
     return nullptr;
 }
 
-void PeersRouterTable::updateGatewayInfo(P2pID const& _p2pNodeID, GatewayNodeStatus::Ptr _status)
+void PeersRouterTable::removePeerFromGateway(P2pID const& _p2pID, std::string const& _uuid)
 {
-    GatewayStatus::Ptr gatewayStatus;
-    auto [it, inserted] = m_gatewayInfos.emplace(_status->uuid(), GatewayStatus::Ptr{});
-    if (inserted)
+    auto gateway = m_gatewayInfos.find(_uuid);
+    if (gateway != m_gatewayInfos.end())
     {
-        it->second = m_gatewayStatusFactory->createGatewayInfo(_status->uuid());
-    }
-    gatewayStatus = it->second;
-
-    gatewayStatus->update(_p2pNodeID, _status);
-}
-
-void PeersRouterTable::removeNodeFromGatewayInfo(P2pID const& _p2pID)
-{
-    for (auto const& it : m_gatewayInfos)
-    {
-        it.second->removeP2PNode(_p2pID);
+        gateway->second.status->removeP2PNode(_p2pID);
+        if (--gateway->second.peerCount == 0)
+        {
+            m_gatewayInfos.erase(gateway);
+        }
     }
 }
 
@@ -269,18 +291,20 @@ bcos::task::Task<void> bcos::gateway::PeersRouterTable::broadcastMessage(uint16_
 {
     std::vector<std::string> selectedPeers;
 
-    selectedPeers.reserve(m_gatewayInfos.size());
-    for (auto const& it : m_gatewayInfos)
     {
-        // not broadcast message to the gateway-self
-        if (it.first == m_uuid || !it.second)
+        ReadGuard lock(x_peersStatus);
+        selectedPeers.reserve(m_gatewayInfos.size());
+        for (const auto& [uuid, info] : m_gatewayInfos)
         {
-            continue;
-        }
-        std::string p2pNodeID;
-        if (it.second->randomChooseP2PNode(p2pNodeID, type, group))
-        {
-            selectedPeers.emplace_back(std::move(p2pNodeID));
+            if (uuid == m_uuid)
+            {
+                continue;
+            }
+            std::string p2pNodeID;
+            if (info.status->randomChooseP2PNode(p2pNodeID, type, group))
+            {
+                selectedPeers.emplace_back(std::move(p2pNodeID));
+            }
         }
     }
 

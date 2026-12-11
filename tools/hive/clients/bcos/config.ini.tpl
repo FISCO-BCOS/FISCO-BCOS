@@ -45,7 +45,6 @@
     listen_ip=0.0.0.0
     listen_port=30300
     sm_ssl=false
-    enable_ssl_verify=false
     nodes_path=./
     nodes_file=nodes.json
 

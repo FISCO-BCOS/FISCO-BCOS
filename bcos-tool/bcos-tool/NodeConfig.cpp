@@ -2220,7 +2220,11 @@ void NodeConfig::loadTxPoolConfig(boost::property_tree::ptree const& _pt)
     }
     m_txsExpirationTime = std::max(
         {txsExpirationTime * 1000, (int64_t)DEFAULT_MIN_CONSENSUS_TIME_MS, (int64_t)m_minSealTime});
-    m_checkBlockLimit = _pt.get<bool>("txpool.check_block_limit", true);
+    if (!_pt.get<bool>("txpool.check_block_limit", true))
+    {
+        BOOST_THROW_EXCEPTION(
+            InvalidConfig() << errinfo_comment("txpool.check_block_limit must be enabled"));
+    }
 
     // enable free node to send transactions or not
     m_enableTxsFromFreeNode = _pt.get<bool>("txpool.enable_txs_from_free_node", false);
@@ -2234,7 +2238,6 @@ void NodeConfig::loadTxPoolConfig(boost::property_tree::ptree const& _pt)
     }
     m_preStoreMaxInflight = static_cast<size_t>(preStoreCap);
     NodeConfig_LOG(INFO) << LOG_DESC("loadTxPoolConfig") << LOG_KV("txpoolLimit", m_txpoolLimit)
-                         << LOG_KV("checkBlockLimit", m_checkBlockLimit)
                          << LOG_KV("txsExpirationTime(ms)", m_txsExpirationTime)
                          << LOG_KV("enableTxsFromFreeNode", m_enableTxsFromFreeNode)
                          << LOG_KV("preStoreBackpressureEnabled", m_preStoreBackpressureEnabled)
@@ -2670,7 +2673,12 @@ void NodeConfig::loadOthersConfig(boost::property_tree::ptree const& _pt)
     }
 
     m_checkTransactionSignature = _pt.get<bool>("experimental.check_transaction_signature", true);
-    m_singlePointConsensus = _pt.get<bool>("experimental.single_point_consensus", false);
+    if (_pt.get<bool>("experimental.single_point_consensus", false))
+    {
+        BOOST_THROW_EXCEPTION(InvalidConfig() << errinfo_comment(
+                                  "experimental.single_point_consensus is no longer supported. "
+                                  "Use a dedicated chain with one configured sealer for testing"));
+    }
     if (auto forceSender = _pt.get<std::string>("experimental.force_sender", {});
         !forceSender.empty())
     {
@@ -2683,7 +2691,6 @@ void NodeConfig::loadOthersConfig(boost::property_tree::ptree const& _pt)
                          << LOG_KV("tbbThreadCount", m_tbbThreadCount)
                          << LOG_KV("checkTransactionSignature", m_checkTransactionSignature)
                          << LOG_KV("eestReplayMode", m_eestReplayMode)
-                         << LOG_KV("singlePointConsensus", m_singlePointConsensus)
                          << LOG_KV("enableAuth", toHex(m_forceSender));
 }
 
@@ -2800,6 +2807,16 @@ void NodeConfig::loadLedgerConfig(boost::property_tree::ptree const& _genesisCon
     {
         BOOST_THROW_EXCEPTION(InvalidConfig() << errinfo_comment("Must set sealerList!"));
     }
+    uint64_t totalVoteWeight = 0;
+    for (const auto& node : consensusNodeList)
+    {
+        if (node.voteWeight > std::numeric_limits<uint64_t>::max() - totalVoteWeight)
+        {
+            BOOST_THROW_EXCEPTION(InvalidConfig() << errinfo_comment(
+                                      "The total consensus vote weight exceeds uint64_t"));
+        }
+        totalVoteWeight += node.voteWeight;
+    }
     m_ledgerConfig->setConsensusNodeList(consensusNodeList);
 
     // rpbft
@@ -2807,8 +2824,14 @@ void NodeConfig::loadLedgerConfig(boost::property_tree::ptree const& _genesisCon
     {
         m_genesisConfig.m_epochSealerNum =
             _genesisConfig.get<std::uint32_t>("consensus.epoch_sealer_num", 4);
-        m_genesisConfig.m_epochBlockNum =
-            _genesisConfig.get<std::uint32_t>("consensus.epoch_block_num", 1000);
+        const auto epochBlockNum = checkAndGetValue(
+            _genesisConfig, "consensus.epoch_block_num", std::to_string(DEFAULT_EPOCH_BLOCK_NUM));
+        if (epochBlockNum <= 0 || epochBlockNum > std::numeric_limits<uint32_t>::max())
+        {
+            BOOST_THROW_EXCEPTION(InvalidConfig() << errinfo_comment(
+                                      "consensus.epoch_block_num must be a positive uint32_t"));
+        }
+        m_genesisConfig.m_epochBlockNum = epochBlockNum;
     }
 
     // leaderSwitchPeriod
@@ -3047,11 +3070,6 @@ size_t NodeConfig::txpoolLimit() const
 int64_t NodeConfig::txsExpirationTime() const
 {
     return m_txsExpirationTime;
-}
-
-bool NodeConfig::checkBlockLimit() const
-{
-    return m_checkBlockLimit;
 }
 
 bool NodeConfig::smCryptoType() const
@@ -4160,10 +4178,6 @@ std::int64_t bcos::tool::NodeConfig::ethereumMempoolTxLifetimeMinutes() const
 size_t bcos::tool::NodeConfig::ethereumMempoolMaxTxsPerSender() const
 {
     return m_ethereumMempoolMaxTxsPerSender;
-}
-bool bcos::tool::NodeConfig::singlePointConsensus() const
-{
-    return m_singlePointConsensus;
 }
 const bytes& bcos::tool::NodeConfig::forceSender() const
 {
