@@ -16,7 +16,7 @@ public:
         const std::string& groupId, int filterTimeout, int maxBlockProcessPerReq, int maxBlockRange)
       : FilterSystem(_ioService, groupManager, groupId,
             std::make_shared<Web3FilterRequestFactory>(), filterTimeout, maxBlockProcessPerReq,
-            maxBlockRange)
+            maxBlockRange, /*trackLogReorgs=*/true)
     {}
 
     virtual int32_t InvalidParamsCode() override { return Web3JsonRpcError::Web3DefaultError; }
