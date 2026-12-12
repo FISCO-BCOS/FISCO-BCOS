@@ -38,6 +38,7 @@
 #include "bcos-framework/protocol/Exceptions.h"
 #include "bcos-framework/protocol/LogEntry.h"
 #include "bcos-framework/protocol/ProtocolTypeDef.h"
+#include "bcos-framework/protocol/TxGasModel.h"
 #include "bcos-framework/storage/Entry.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
 #include "bcos-framework/storage2/Storage.h"
@@ -321,6 +322,11 @@ public:
 
     constexpr evmc_message const& message() const& { return m_message; }
     constexpr evmc_message& mutableMessage() & { return m_message; }
+    constexpr evmc_revision revision() const noexcept { return m_revision; }
+    bool intrinsicGasEnabled() const
+    {
+        return m_ledgerConfig.get().features().get(ledger::Features::Flag::bugfix_tx_intrinsic_gas);
+    }
     constexpr ledger::LedgerConfig const& ledgerConfig() const& { return m_ledgerConfig.get(); }
 
     friend auto getAccount(HostContext& hostContext, const evmc_address& address)
@@ -635,9 +641,9 @@ public:
         if (evmResult->gas_left < 0)
         {
             HOST_CONTEXT_LOG(DEBUG) << "Execute gas < 0: " << evmResult->gas_left;
-            // FIB-88: fatal error consumes all gas when bugfix flag enabled
+            const bool consumeAllGas = fixErrorHandling || intrinsicGasEnabled();
             evmResult.emplace(makeErrorEVMCResult(m_hashImpl, protocol::TransactionStatus::OutOfGas,
-                EVMC_OUT_OF_GAS, fixErrorHandling ? 0 : ref->gas, "", fixErrorHandling));
+                EVMC_OUT_OF_GAS, consumeAllGas ? 0 : ref->gas, "", consumeAllGas));
         }
 
         if (evmResult->status_code != EVMC_SUCCESS)
@@ -734,7 +740,15 @@ private:
             {
                 co_await m_recipientAccount.setNonce("1");
             }
-            result.gas_left -= result.output_size * bcos::executor::VMSchedule().createDataGas;
+            if (intrinsicGasEnabled())
+            {
+                result.gas_left -=
+                    static_cast<int64_t>(result.output_size) * protocol::gas::CODE_DEPOSIT_GAS;
+            }
+            else
+            {
+                result.gas_left -= result.output_size * bcos::executor::VMSchedule().createDataGas;
+            }
             result.create_address = ref.code_address;
 
             // Clear the output
@@ -752,7 +766,7 @@ private:
 
     void consumeTransferGas(evmc_message& ref)
     {
-        if (m_level == 0)
+        if (m_level == 0 && !intrinsicGasEnabled())
         {
             if (ref.gas < executor::BALANCE_TRANSFER_GAS)
             {

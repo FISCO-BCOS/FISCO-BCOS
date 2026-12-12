@@ -34,6 +34,7 @@
 #include "bcos-framework/executor/PrecompiledTypeDef.h"
 #include "bcos-framework/ledger/EVMAccount.h"
 #include "bcos-framework/ledger/Features.h"
+#include "bcos-framework/protocol/TxGasModel.h"
 #include "bcos-table/src/ContractShardUtils.h"
 #include "bcos-utilities/Exceptions.h"
 #include <range/v3/view/reverse.hpp>
@@ -298,6 +299,29 @@ CallParameters::UniquePtr TransactionExecutive::execute(CallParameters::UniquePt
         callParameters->value = 0;
     }
 
+    const bool fixIntrinsicGas =
+        !m_blockContext.isWasm() &&
+        m_blockContext.features().get(ledger::Features::Flag::bugfix_tx_intrinsic_gas);
+    // The scheduler dispatches the first frame, including DAG send-backs, at seq 0.
+    const bool chargeIntrinsicGas = fixIntrinsicGas && callParameters->seq == 0;
+    if (chargeIntrinsicGas)
+    {
+        const auto charge =
+            protocol::gas::compute_tx_intrinsic_cost(toRevision(m_blockContext.vmSchedule()),
+                callParameters->create, {callParameters->data.data(), callParameters->data.size()});
+        if (callParameters->gas < charge)
+        {
+            callParameters->type = CallParameters::REVERT;
+            callParameters->status = static_cast<int32_t>(TransactionStatus::OutOfGas);
+            callParameters->evmStatus = EVMC_OUT_OF_GAS;
+            callParameters->gas = 0;
+            callParameters->create = false;
+            writeErrInfoToOutput("Intrinsic gas too low", *callParameters);
+            return callParameters;
+        }
+        callParameters->gas -= charge;
+    }
+
     if (m_blockContext.features().get(ledger::Features::Flag::feature_balance) &&
         callParameters->value > 0)
     {
@@ -315,7 +339,7 @@ CallParameters::UniquePtr TransactionExecutive::execute(CallParameters::UniquePt
 
 
         bool transferFromEVM = callParameters->seq != 0;
-        int64_t requiredGas = transferFromEVM ? 0 : BALANCE_TRANSFER_GAS;
+        int64_t requiredGas = (transferFromEVM || chargeIntrinsicGas) ? 0 : BALANCE_TRANSFER_GAS;
         auto currentContextAddress = callParameters->receiveAddress;
 
         // 启用policy2且sender和receiver都不在白名单，拒绝转账
@@ -1216,9 +1240,16 @@ CallParameters::UniquePtr TransactionExecutive::go(
             auto maxCodeSize = m_blockContext.isWasm() ?
                                    m_blockContext.vmSchedule().maxWasmCodeSize :
                                    hostContext.vmSchedule().maxEvmCodeSize;
+            const bool fixIntrinsicGas =
+                !m_blockContext.isWasm() &&
+                m_blockContext.features().get(ledger::Features::Flag::bugfix_tx_intrinsic_gas);
             if (outputRef.size() > maxCodeSize)
             {
                 revert();
+                if (fixIntrinsicGas)
+                {
+                    callResults->gas = 0;
+                }
                 callResults->type = CallParameters::REVERT;
                 callResults->status = (int32_t)TransactionStatus::OutOfGas;
                 callResults->message =
@@ -1255,6 +1286,10 @@ CallParameters::UniquePtr TransactionExecutive::go(
                                (int64_t)(outputRef.size() * hostContext.vmSchedule().createDataGas))
                         << LOG_KV("have", callResults->gas)
                         << LOG_KV("message", callResults->message);
+                    if (fixIntrinsicGas)
+                    {
+                        callResults->gas = 0;
+                    }
                     return callResults;
                 }
             }

@@ -1655,6 +1655,9 @@ DmcExecutor::Ptr BlockExecutive::registerAndGetDmcExecutor(std::string contractA
             dmcExecutor->setEnablePreFinishType(true);
         }
 
+        dmcExecutor->setRestartSeqOnSendBack(
+            !m_scheduler->m_isWasm && m_scheduler->ledgerConfig().features().get(
+                                          ledger::Features::Flag::bugfix_tx_intrinsic_gas));
         m_dmcExecutors.emplace(contractAddress, dmcExecutor);
 
         // register functions

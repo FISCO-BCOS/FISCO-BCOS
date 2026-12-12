@@ -201,6 +201,7 @@ BOOST_AUTO_TEST_CASE(feature)
         "feature_raw_address",
         "feature_rpbft_vrf_type_secp256k1",
         "feature_balance_policy2",
+        "bugfix_tx_intrinsic_gas",
     };
     // clang-format on
     for (size_t i = 0; i < keys.size(); ++i)
@@ -585,6 +586,18 @@ BOOST_AUTO_TEST_CASE(genesis)
         validFlags(features3_17_1).size(), expect3_16_5.size() + extra3_17_0.size() + 1);
     BOOST_CHECK(features3_17_1.get("bugfix_v1_eoa_as_contract"));
     BOOST_CHECK(!features3_17_0.get("bugfix_v1_eoa_as_contract"));
+
+    Features features3_17_2;
+    features3_17_2.setGenesisFeatures(bcos::protocol::BlockVersion::V3_17_2_VERSION);
+    BOOST_CHECK_EQUAL(validFlags(features3_17_2).size(), validFlags(features3_17_1).size() + 1);
+    BOOST_CHECK(!features3_17_1.get(Features::Flag::bugfix_tx_intrinsic_gas));
+    BOOST_CHECK(features3_17_2.get(Features::Flag::bugfix_tx_intrinsic_gas));
+
+    Features upgrade;
+    upgrade.setUpgradeFeatures(bcos::protocol::BlockVersion::V3_17_1_VERSION,
+        bcos::protocol::BlockVersion::V3_17_2_VERSION);
+    BOOST_CHECK_EQUAL(validFlags(upgrade).size(), 1);
+    BOOST_CHECK(upgrade.get(Features::Flag::bugfix_tx_intrinsic_gas));
 }
 
 

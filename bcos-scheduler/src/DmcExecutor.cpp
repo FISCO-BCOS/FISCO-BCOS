@@ -92,6 +92,11 @@ void DmcExecutor::setEnablePreFinishType(bool enable)
     m_enablePreFinishType = enable;
 }
 
+void DmcExecutor::setRestartSeqOnSendBack(bool enable)
+{
+    m_restartSeqOnSendBack = enable;
+}
+
 bool DmcExecutor::isCall()
 {
     return m_isCall;
@@ -406,6 +411,11 @@ void DmcExecutor::handleCreateMessage(ExecutiveState::Ptr executiveState)
     {
         // must clear callstack
         executiveState->callStack = std::stack<int64_t, std::list<int64_t>>();
+        // The DAG pass advanced currentSeq without executing this transaction.
+        if (m_restartSeqOnSendBack)
+        {
+            executiveState->currentSeq = 0;
+        }
 
         if (message->transactionHash() != h256(0))
         {

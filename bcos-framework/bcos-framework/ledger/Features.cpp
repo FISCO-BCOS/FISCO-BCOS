@@ -206,7 +206,9 @@ void Features::setUpgradeFeatures(
                         Flag::bugfix_nonce_ordering,
                     }},
             {.to = protocol::BlockVersion::V3_17_1_VERSION,
-                .flags = {Flag::bugfix_v1_eoa_as_contract}}});
+                .flags = {Flag::bugfix_v1_eoa_as_contract}},
+            {.to = protocol::BlockVersion::V3_17_2_VERSION,
+                .flags = {Flag::bugfix_tx_intrinsic_gas}}});
     for (const auto& upgradeFeatures : upgradeRoadmap)
     {
         if (((toVersion < protocol::BlockVersion::V3_2_7_VERSION) &&

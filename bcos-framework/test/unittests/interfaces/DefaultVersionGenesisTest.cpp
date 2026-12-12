@@ -20,7 +20,7 @@ BOOST_AUTO_TEST_SUITE(DefaultVersionGenesisTest)
 
 // Regression for issue #5586: a release that registers a flag at a new BlockVersion must
 // move DEFAULT_VERSION with it, or a chain created with default settings never activates
-// the fix. Pins DEFAULT_VERSION to the newest data version and to the 3.17.1 flag.
+// the fix. Pins DEFAULT_VERSION to the newest data version and its flags.
 BOOST_AUTO_TEST_CASE(defaultVersionActivatesLatestFlags)
 {
     BOOST_CHECK_EQUAL(static_cast<uint32_t>(bcos::protocol::DEFAULT_VERSION),
@@ -29,6 +29,7 @@ BOOST_AUTO_TEST_CASE(defaultVersionActivatesLatestFlags)
     Features features;
     features.setGenesisFeatures(bcos::protocol::DEFAULT_VERSION);
     BOOST_CHECK(features.get(Features::Flag::bugfix_v1_eoa_as_contract));
+    BOOST_CHECK(features.get(Features::Flag::bugfix_tx_intrinsic_gas));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
