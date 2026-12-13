@@ -51,7 +51,9 @@ scenario_12_amop()
     local message="hello from ${chain}"
     local work
     work=$(mktemp -d "${TMPDIR:-/tmp}/ci-amop-${chain}.XXXXXX") || return 1
-    "${fisco_bcos_path}" amop sub "${topic}" --count 1 --wait 30 --node-dir "${node_dir}" --json \
+    # Keep the session alive until the publisher has consumed the echo. Exiting after one
+    # message can disconnect the subscriber while that echo is still being routed back.
+    "${fisco_bcos_path}" amop sub "${topic}" --count 0 --wait 30 --node-dir "${node_dir}" --json \
         > "${work}/sub.out" 2> "${work}/sub.err" &
     local sub_pid=$!
     if ! amop_wait_subscribed "${work}/sub.err" "${topic}" 10; then
@@ -81,6 +83,12 @@ scenario_12_amop()
     assert_jq "${published}" '.ok == true' "amop pub ok" || { kill "${sub_pid}" 2>/dev/null; rm -rf "${work}"; return 1; }
     # the subscriber echoes the payload back as the reply
     assert_jq "${published}" '.response == "'"${message}"'"' "amop pub got the subscriber's echo" || { kill "${sub_pid}" 2>/dev/null; rm -rf "${work}"; return 1; }
+    if ! kill -INT "${sub_pid}" 2>/dev/null; then
+        scenario_fail "amop sub exited before the publisher returned"
+        amop_diagnose "${work}" "${sub_pid}" "${node_dir}"
+        rm -rf "${work}"
+        return 1
+    fi
     if ! wait "${sub_pid}"; then
         scenario_fail "amop sub exited non-zero: $(cat "${work}/sub.out") $(cat "${work}/sub.err")"
         rm -rf "${work}"
@@ -93,7 +101,7 @@ scenario_12_amop()
     local refused
     refused=$(ops_expect_exit 2 "${node_dir}" amop pub "${topic}-nobody" x --wait 5) || { rm -rf "${work}"; return 1; }
     assert_jq "${refused}" '.error.code == 3001' "amop pub without subscriber is refused with 3001" || { rm -rf "${work}"; return 1; }
-    # the subscriber exited after its one message (unsubscribe): the first topic is gone too.
+    # the interrupted subscriber has exited (unsubscribe): the first topic is gone too.
     # This relies on the node's onClientDisconnect (bcos-gateway libamop AMOPClient.cpp:423)
     # dropping the topic before the next `amop pub` process connects; locally that always held
     refused=$(ops_expect_exit 2 "${node_dir}" amop pub "${topic}" "again" --wait 5) || { rm -rf "${work}"; return 1; }
