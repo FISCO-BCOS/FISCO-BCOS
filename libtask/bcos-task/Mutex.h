@@ -68,9 +68,12 @@ namespace bcos::task
 //    while its grant is IN FLIGHT, i.e. the releaser has already claimed the resume and is about
 //    to run it.
 //  - unlock() resumes the next waiter INLINE, so the continuation runs on the unlocking thread,
-//    inside the destructor that released the guard. A chain of N hand-offs unwinds N frames deep;
-//    that is fine for coarse-grained locks (a merge, a commit) and is why this is not advertised
-//    as a hot-path spinlock.
+//    inside the destructor that released the guard. If that waiter unlocks as well, the next
+//    hand-off nests: the stack depth of a chain is the number of waiters that were suspended in
+//    the queue at that moment (not a constant, and not something this class bounds).
+//    async_simple::coro::Mutex and coro::mutex recurse the same way. Keep the number of
+//    concurrent waiters small — this is a coarse-grained lock (a merge, a commit), not a
+//    hot-path spinlock.
 //  - An exception escaping a resumed DETACHED root task (task::Task with no continuation) is
 //    rethrown by resumeDetached() out of unlock(); unlock() is noexcept and normally runs in a
 //    destructor, so that case terminates. A normally awaited chain stores the exception in its
@@ -269,6 +272,12 @@ private:
 
         if (next != nullptr)
         {
+            // The handle is copied by value before the call and `next` is not touched afterwards:
+            // the resumed coroutine may destroy its LockAwaitable — and its whole frame — before
+            // resumeDetached() returns (a syncWait wrapper destroys the inner Task once the chain
+            // completes). That is safe because WOKEN was published above, under the lock and
+            // before the resume, so the awaiter's destructor takes its lock-free path.
+            //
             // Resume OUTSIDE the internal lock: the woken coroutine runs arbitrary code, and it
             // may lock() (or unlock()) again immediately. It is resumed on THIS thread — which is
             // the whole point: the new owner need not be the thread that locked.

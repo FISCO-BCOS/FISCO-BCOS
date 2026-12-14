@@ -23,10 +23,10 @@
 #include "bcos-task/Wait.h"
 #include <boost/test/unit_test.hpp>
 #include <atomic>
-#include <chrono>
 #include <cstdlib>
 #include <memory>
 #include <new>
+#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -116,12 +116,11 @@ Task<void> lockAndCount(Mutex& mutex, std::atomic<int>& granted)
     granted.fetch_add(1, std::memory_order_relaxed);
 }
 
-Task<void> lockParkAndReport(Mutex& mutex, OneShot<int>::Ptr release, std::atomic<bool>& locked,
+Task<void> lockParkAndReport(Mutex& mutex, OneShot<int>::Ptr release,
     std::thread::id& lockThread, std::thread::id& resumeThread)
 {
     auto guard = co_await mutex.lock();
     lockThread = std::this_thread::get_id();
-    locked = true;
     co_await *release;  // resumes on whichever thread settles the slot
     resumeThread = std::this_thread::get_id();
 }
@@ -139,22 +138,6 @@ Task<int> lockThrowThenLock(Mutex& mutex)
 
     auto guard = co_await mutex.lock();
     co_return 42;
-}
-
-// Spin (not sleep) until pred() holds; the tests only ever wait for work that is already running.
-template <class Pred>
-bool waitFor(Pred pred)
-{
-    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (!pred())
-    {
-        if (std::chrono::steady_clock::now() > deadline)
-        {
-            return false;
-        }
-        std::this_thread::yield();
-    }
-    return true;
 }
 }  // namespace
 
@@ -212,24 +195,34 @@ BOOST_AUTO_TEST_CASE(AbandonedWaiterIsDeregistered)
 // Releasing from a thread other than the locking one. This is the property a std::mutex does not
 // have: with one, the guard below would be destroyed on the main thread after having been locked
 // on the worker thread (undefined behavior).
+//
+// The handshake matters. "start() has returned" is the only proof that the coroutine really
+// suspended, so the slot is settled only after that. A flag set in the body BEFORE the co_await
+// would let the main thread complete the slot first, and OneShot would then take its
+// completed-value fast path (await_ready() == DONE): the coroutine would never suspend, the
+// asserted thread change would silently not happen, and the test would fail nondeterministically.
 BOOST_AUTO_TEST_CASE(ReleasedFromAnotherThread)
 {
     Mutex mutex;
     auto releaseHolder = std::make_shared<OneShot<int>>();
-    std::atomic<bool> locked{false};
     std::thread::id lockThread;
     std::thread::id resumeThread;
     auto const mainThread = std::this_thread::get_id();
+    std::binary_semaphore parked{0};
+    std::binary_semaphore done{0};
 
     std::thread worker([&] {
-        syncWait(lockParkAndReport(
-            mutex, releaseHolder, locked, lockThread, resumeThread));
+        auto task = lockParkAndReport(mutex, releaseHolder, lockThread, resumeThread);
+        task.start();      // runs until the coroutine parks on *release
+        parked.release();  // suspended for real: only now may the main thread settle the slot
+        done.acquire();    // keep the frame alive until the whole resume has finished
     });
 
-    BOOST_REQUIRE(waitFor([&] { return locked.load(); }));
+    parked.acquire();
     BOOST_CHECK(lockThread != mainThread);
 
     releaseHolder->complete(0);  // main thread: resumes the holder and releases the guard here
+    done.release();
     worker.join();
 
     BOOST_CHECK(resumeThread == mainThread);
