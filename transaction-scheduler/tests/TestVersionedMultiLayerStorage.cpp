@@ -10,6 +10,7 @@
 #include <chrono>
 #include <coroutine>
 #include <future>
+#include <memory>
 #include <semaphore>
 #include <thread>
 
@@ -98,51 +99,62 @@ BOOST_AUTO_TEST_CASE(finalizedViewCopiesDerivedBackend)
 
 BOOST_AUTO_TEST_CASE(finalizeCanResumeOnAnotherThread)
 {
-    struct ThreadSwitchBackend : BackendStorage
+    struct ThreadSwitchState
     {
-        ThreadSwitchBackend() = default;
-        ThreadSwitchBackend(ThreadSwitchBackend const& other) : BackendStorage(other) {}
+        std::thread::id threadId;
+        std::binary_semaphore returned{0};
+    };
+
+    // Switch while finalizeUpTo() is in a layer range(), after it has acquired the outer
+    // finalization semaphore and before it enters mergeFinalized(). This verifies cross-thread
+    // semaphore release without releasing the base class's thread-affine std::mutex elsewhere.
+    struct ThreadSwitchMutableStorage : MutableStorage
+    {
+        using Base = MutableStorage;
+        using Base::Base;
+        explicit ThreadSwitchMutableStorage(ThreadSwitchState& state) : m_state(&state) {}
 
         struct SwitchToNewThread
         {
-            ThreadSwitchBackend& backend;
+            ThreadSwitchState* state;
 
             static bool await_ready() noexcept { return false; }
             void await_suspend(std::coroutine_handle<> handle)
             {
-                auto& backendRef = backend;
-                std::thread([handle, &backendRef] {
+                auto* statePtr = state;
+                std::thread([handle, statePtr] {
+                    statePtr->threadId = std::this_thread::get_id();
                     handle.resume();
-                    backendRef.mergeReturned.release();
+                    statePtr->returned.release();
                 }).detach();
             }
             static void await_resume() noexcept {}
         };
 
-        task::Task<void> merge(MutableStorage& fromStorage)
+        task::Task<Base::Iterator> range()
         {
-            co_await SwitchToNewThread{*this};
-            mergeThread = std::this_thread::get_id();
-            co_await BackendStorage::merge(fromStorage);
+            co_await SwitchToNewThread{m_state};
+            co_return co_await Base::range();
         }
 
-        std::binary_semaphore mergeReturned{0};
-        std::thread::id mergeThread{};
+        ThreadSwitchState* m_state;
     };
 
-    ThreadSwitchBackend backend;
-    TrivialCheckpointStorage<StateKey, StateValue, ThreadSwitchBackend> checkpoint(backend);
-    VersionedMultiLayerStorage<MutableStorage, void, decltype(checkpoint)> storage(checkpoint);
+    ThreadSwitchState switchState;
+    BackendStorage backend;
+    TrivialCheckpointStorage<StateKey, StateValue, BackendStorage> checkpoint(backend);
+    VersionedMultiLayerStorage<ThreadSwitchMutableStorage, void, decltype(checkpoint)> storage(
+        checkpoint);
     auto next = storage.finalizedView();
-    next.newMutable();
+    next.m_mutableStorage = std::make_shared<ThreadSwitchMutableStorage>(switchState);
     StateKey const key{"test_table"sv, "cross_thread_finalize"sv};
     task::syncWait(storage2::writeOne(next, key, storage::Entry{"committed"}));
     auto const nodeId = bcos::test::attachTreeLayer(storage, next);
     auto const callerThread = std::this_thread::get_id();
 
     BOOST_CHECK_NO_THROW(task::syncWait(storage.finalizeUpTo(nodeId)));
-    backend.mergeReturned.acquire();
-    BOOST_CHECK(backend.mergeThread != callerThread);
+    switchState.returned.acquire();
+    BOOST_CHECK(switchState.threadId != callerThread);
     BOOST_CHECK_NO_THROW(storage.forkMutable(storage.finalizedTip()));
     auto committed = task::syncWait(storage2::readOne(storage.latestBackend(), key));
     BOOST_REQUIRE(committed);

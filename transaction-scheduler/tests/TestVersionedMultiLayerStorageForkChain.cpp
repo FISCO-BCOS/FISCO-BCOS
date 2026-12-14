@@ -25,11 +25,14 @@
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-task/Wait.h"
 #include <boost/test/unit_test.hpp>
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <ostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -37,6 +40,47 @@ using namespace bcos;
 using namespace bcos::storage2;
 using namespace bcos::executor_v1;
 using namespace std::string_view_literals;
+
+struct PublicationFailureNodeId
+{
+    uint64_t value = 0;
+    bool operator==(PublicationFailureNodeId const&) const = default;
+};
+
+inline std::ostream& operator<<(std::ostream& out, PublicationFailureNodeId const& id)
+{
+    return out << id.value;
+}
+
+struct PublicationHashState
+{
+    static inline int failAt = 0;
+    static inline int calls = 0;
+
+    static void arm(int call) noexcept
+    {
+        calls = 0;
+        failAt = call;
+    }
+    static void disarm() noexcept { failAt = 0; }
+};
+
+namespace std
+{
+template <>
+struct hash<PublicationFailureNodeId>
+{
+    size_t operator()(PublicationFailureNodeId const& id) const
+    {
+        auto const call = ++PublicationHashState::calls;
+        if (PublicationHashState::failAt > 0 && call == PublicationHashState::failAt)
+        {
+            throw std::runtime_error("injected finalization preparation failure");
+        }
+        return std::hash<uint64_t>{}(id.value);
+    }
+};
+}  // namespace std
 
 namespace
 {
@@ -120,6 +164,49 @@ public:
         task::syncWait(storage2::writeOne(*layer, StateKey{"t"sv, key}, std::move(entry)));
         return layer;
     }
+
+    std::optional<std::string> readRow(auto& view, std::string_view key)
+    {
+        auto entry = task::syncWait(storage2::readOne(view, StateKeyView{"t"sv, key}));
+        if (!entry)
+        {
+            return std::nullopt;
+        }
+        return std::string(entry->get());
+    }
+
+    BackendStorage backendStorage;
+    CheckpointBackend checkpointBackend;
+    MLS multiLayerStorage;
+};
+
+struct ArmingBackendStorage : VersionedForkChainFixture::BackendStorage
+{
+    using Base = VersionedForkChainFixture::BackendStorage;
+    using Base::Base;
+
+    template <class... FromStorages>
+    task::Task<void> merge(FromStorages&... fromStorages)
+    {
+        ++mergeCalls;
+        co_await Base::merge(fromStorages...);
+    }
+
+    int mergeCalls = 0;
+};
+
+class VersionedPreparationFixture
+{
+public:
+    using MutableStorage = VersionedForkChainFixture::MutableStorage;
+    using BackendStorage = ArmingBackendStorage;
+    using CheckpointBackend =
+        TrivialCheckpointStorage<StateKey, StateValue, BackendStorage, PublicationFailureNodeId>;
+    using MLS = VersionedMultiLayerStorage<MutableStorage, void, CheckpointBackend>;
+
+    VersionedPreparationFixture()
+      : checkpointBackend(backendStorage), multiLayerStorage(checkpointBackend)
+    {}
 
     std::optional<std::string> readRow(auto& view, std::string_view key)
     {
@@ -424,6 +511,75 @@ BOOST_AUTO_TEST_CASE(treeDiscardBranchRemovesInternalChildIndexes)
     multiLayerStorage.attach(a, finalized, {layerWith("a", "reattached")});
     BOOST_CHECK_NO_THROW(multiLayerStorage.discardLeaf(a));
     BOOST_CHECK(!multiLayerStorage.contains(a));
+}
+
+BOOST_AUTO_TEST_CASE(treeFinalizeHoldsTargetById)
+{
+    using MLS = VersionedForkChainFixture::MLS;
+    static_assert(std::is_same_v<decltype(&MLS::finalizeUpTo),
+        task::Task<MLS::FinalizationReport> (MLS::*)(MLS::NodeId)>);
+
+    auto const finalized = h256(200);
+    auto const target = h256(201);
+    multiLayerStorage.initializeFinalized(finalized);
+    multiLayerStorage.attach(target, finalized, {layerWith("target", "landed")});
+
+    // Task is lazy: the temporary argument dies when this statement ends, while the finalization
+    // runs later. The coroutine frame must own the target.
+    auto pending = multiLayerStorage.finalizeUpTo(h256(201));
+    BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), finalized);
+
+    auto report = task::syncWait(std::move(pending));
+    BOOST_REQUIRE_EQUAL(report.finalized.size(), 1U);
+    BOOST_CHECK_EQUAL(report.finalized.front(), target);
+    BOOST_CHECK_EQUAL(report.finalizedTip, target);
+    BOOST_CHECK_EQUAL(readRow(multiLayerStorage.latestBackend(), "target").value(), "landed");
+}
+
+BOOST_AUTO_TEST_CASE(treeFinalizationPreparationFailureDoesNotWrite)
+{
+    PublicationFailureNodeId const finalized{1};
+    PublicationFailureNodeId const target{2};
+    StateKey const key{"t"sv, "prep"sv};
+
+    // Inject a failure into each NodeId hash call that precedes the durable merge. Any failure
+    // must leave the segment unwritten, the tip in place, and the generation unchanged. A
+    // post-merge publication lookup would make mergeCalls() != 0 and fail this test.
+    for (int failAt = 1; failAt < 1024; ++failAt)
+    {
+        VersionedPreparationFixture fixture;
+        fixture.multiLayerStorage.initializeFinalized(finalized);
+        auto layer = std::make_shared<VersionedPreparationFixture::MutableStorage>();
+        task::syncWait(storage2::writeOne(*layer, key, storage::Entry{"prepared"}));
+        fixture.multiLayerStorage.attach(target, finalized, {layer});
+        auto const generation = fixture.multiLayerStorage.generation();
+
+        PublicationHashState::arm(failAt);
+        try
+        {
+            auto report = task::syncWait(fixture.multiLayerStorage.finalizeUpTo(target));
+            PublicationHashState::disarm();
+            BOOST_CHECK_EQUAL(fixture.backendStorage.mergeCalls, 1);
+            BOOST_CHECK_EQUAL(report.finalizedTip, target);
+            auto committed = fixture.readRow(fixture.multiLayerStorage.latestBackend(), "prep");
+            BOOST_REQUIRE(committed.has_value());
+            BOOST_CHECK_EQUAL(committed.value(), "prepared");
+            return;
+        }
+        catch (std::runtime_error const&)
+        {
+            PublicationHashState::disarm();
+            BOOST_CHECK_EQUAL(fixture.backendStorage.mergeCalls, 0);
+            BOOST_CHECK_EQUAL(fixture.multiLayerStorage.finalizedTip(), finalized);
+            BOOST_CHECK(fixture.multiLayerStorage.contains(target));
+            BOOST_CHECK_EQUAL(fixture.multiLayerStorage.generation(), generation);
+            auto committed = fixture.multiLayerStorage.finalizedView();
+            BOOST_CHECK(!fixture.readRow(committed, "prep").has_value());
+            BOOST_CHECK(
+                !fixture.readRow(fixture.multiLayerStorage.latestBackend(), "prep").has_value());
+        }
+    }
+    BOOST_FAIL("no successful finalization iteration");
 }
 
 BOOST_FIXTURE_TEST_CASE(treeFailedFinalizeKeepsTreeForRetry, VersionedFailingFinalizeFixture)

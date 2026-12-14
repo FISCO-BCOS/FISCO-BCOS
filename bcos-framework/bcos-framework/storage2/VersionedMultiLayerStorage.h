@@ -39,14 +39,14 @@ DERIVE_BCOS_EXCEPTION(StorageTreeInitializedError);
 template <class MutableStorageType, class CachedStorage, class BackendStorage>
     requires MutableStorageType::withLogicalDeletion &&
              CheckpointStorage<std::remove_reference_t<BackendStorage>,
-                 typename MutableStorageType::Key, typename MutableStorageType::Value>
+                 typename MutableStorageType::Key, typename MutableStorageType::Value,
+                 typename std::remove_reference_t<BackendStorage>::CheckpointName>
 class VersionedMultiLayerStorage
   : public MultiLayerStorage<MutableStorageType, CachedStorage, BackendStorage>
 {
 public:
     using Base = MultiLayerStorage<MutableStorageType, CachedStorage, BackendStorage>;
     using Base::Base;
-    using OpenedStorage = typename Base::OpenedStorage;
     using ValueType = typename Base::ValueType;
     using ViewType = typename Base::ViewType;
     using CheckpointName = typename Base::CheckpointName;
@@ -74,6 +74,23 @@ private:
         std::vector<LayerPtr> layers;
     };
 
+    using NodeMap = std::unordered_map<NodeId, TreeNode>;
+    using ChildrenMap = std::unordered_map<NodeId, std::unordered_set<NodeId>>;
+    static_assert(std::is_nothrow_swappable_v<NodeMap>);
+    static_assert(std::is_nothrow_swappable_v<ChildrenMap>);
+
+    struct PublicationPlan
+    {
+        // Iterators stay valid while the finalization semaphore excludes tree mutations. Erasing
+        // by iterator keeps the post-merge publication free of hashing and allocation.
+        std::vector<typename NodeMap::iterator> eraseNodes;
+        std::vector<NodeId> pruned;
+        ChildrenMap children;
+        NodeMap retiredNodes;
+        NodeMap retiredAncestors;
+        bool startsRetirement = false;
+    };
+
     class FinalizationGuard
     {
     public:
@@ -91,14 +108,14 @@ private:
 
     NodeId m_finalized{};
     uint64_t m_generation = 0;
-    std::unordered_map<NodeId, TreeNode> m_nodes;
-    std::unordered_map<NodeId, std::unordered_set<NodeId>> m_children;
+    NodeMap m_nodes;
+    ChildrenMap m_children;
     std::optional<ViewType> m_preFinalizeView;
     // Keep pruned branches readable during the scheduler's publication window.
     std::optional<ViewType> m_retiredView;
     NodeId m_retiredRoot{};
-    std::unordered_map<NodeId, TreeNode> m_retiredNodes;
-    std::unordered_map<NodeId, TreeNode> m_retiredAncestors;
+    NodeMap m_retiredNodes;
+    NodeMap m_retiredAncestors;
     std::binary_semaphore m_finalizeSemaphore{1};
     std::mutex m_treeMutex;
 
@@ -269,13 +286,15 @@ public:
         ++m_generation;
     }
 
-    task::Task<FinalizationReport> finalizeUpTo(const NodeId& target)
+    // Task is lazy, so own the target in the coroutine frame rather than holding a reference to
+    // the argument. Otherwise awaiting a stored Task after the original temporary is gone dangles.
+    task::Task<FinalizationReport> finalizeUpTo(NodeId target)
     {
         FinalizationGuard finalizeGuard(m_finalizeSemaphore);
         FinalizationReport report;
         std::vector<NodeId> path;
         NodeId finalizationRoot;
-        std::unordered_map<NodeId, TreeNode> finalizationNodes;
+        NodeMap finalizationNodes;
         std::optional<ViewType> finalizationView;
         bool retirementStarted = false;
         {
@@ -295,11 +314,13 @@ public:
                 cursor = it->second.parent;
             }
             std::ranges::reverse(path);
+            report.finalized.reserve(path.size());
         }
 
         for (auto const& id : path)
         {
             std::vector<LayerPtr> layers;
+            PublicationPlan plan;
             {
                 std::unique_lock treeLock(m_treeMutex);
                 auto it = m_nodes.find(id);
@@ -308,7 +329,76 @@ public:
                     BOOST_THROW_EXCEPTION(InvalidStorageFinalizationError{});
                 }
                 layers = it->second.layers;
-                auto snapshot = backendSnapshot();
+
+                auto survivors = descendantsLocked(id);
+                survivors.erase(id);
+                plan.children.reserve(survivors.size());
+                for (auto nodeIt = m_nodes.begin(); nodeIt != m_nodes.end(); ++nodeIt)
+                {
+                    if (!survivors.contains(nodeIt->first))
+                    {
+                        plan.eraseNodes.push_back(nodeIt);
+                        if (nodeIt->first != id)
+                        {
+                            plan.pruned.push_back(nodeIt->first);
+                        }
+                    }
+                    else
+                    {
+                        plan.children[nodeIt->second.parent].insert(nodeIt->first);
+                    }
+                }
+
+                if (!plan.pruned.empty())
+                {
+                    plan.startsRetirement = !retirementStarted;
+                    if (retirementStarted)
+                    {
+                        plan.retiredNodes = m_retiredNodes;
+                        plan.retiredAncestors = m_retiredAncestors;
+                    }
+                    else
+                    {
+                        plan.retiredNodes.reserve(plan.pruned.size());
+                    }
+                    for (auto const& prunedId : plan.pruned)
+                    {
+                        auto retired = finalizationNodes.find(prunedId);
+                        if (retired != finalizationNodes.end())
+                        {
+                            plan.retiredNodes.emplace(prunedId, retired->second);
+                        }
+                    }
+                    for (auto const& prunedId : plan.pruned)
+                    {
+                        auto retired = finalizationNodes.find(prunedId);
+                        if (retired == finalizationNodes.end())
+                        {
+                            continue;
+                        }
+                        auto ancestorCursor = retired->second.parent;
+                        while (ancestorCursor != finalizationRoot)
+                        {
+                            auto ancestor = finalizationNodes.find(ancestorCursor);
+                            if (ancestor == finalizationNodes.end())
+                            {
+                                break;
+                            }
+                            if (!plan.retiredNodes.contains(ancestorCursor) &&
+                                !plan.retiredAncestors.contains(ancestorCursor))
+                            {
+                                plan.retiredAncestors.emplace(ancestorCursor, ancestor->second);
+                            }
+                            ancestorCursor = ancestor->second.parent;
+                        }
+                    }
+                }
+
+                report.finalized.push_back(id);
+                report.finalizedTip = id;
+                report.pruned.insert(report.pruned.end(), plan.pruned.begin(), plan.pruned.end());
+
+                auto snapshot = this->forkCommittedSnapshot();
                 m_preFinalizeView.emplace(std::move(snapshot));
             }
 
@@ -358,69 +448,34 @@ public:
 
             std::unique_lock treeLock(m_treeMutex);
             m_finalized = id;
-            report.finalized.push_back(id);
-            report.finalizedTip = id;
-            auto survivors = descendantsLocked(id);
-            survivors.erase(id);
-            std::vector<NodeId> pruned;
-            for (auto it = m_nodes.begin(); it != m_nodes.end();)
+            // Every container and report entry is prepared before mergeFinalized(). Publishing
+            // below performs only noexcept erases, swaps and moves.
+            for (auto nodeIt : plan.eraseNodes)
             {
-                auto nodeId = it->first;
-                if (!survivors.contains(nodeId))
-                {
-                    if (nodeId != id)
-                    {
-                        pruned.push_back(std::move(nodeId));
-                    }
-                    it = m_nodes.erase(it);
-                }
-                else
-                {
-                    ++it;
-                }
+                m_nodes.erase(nodeIt);
             }
-            rebuildChildrenLocked();
-            if (!finalizationView)
+            m_children.swap(plan.children);
+
+            if (!finalizationView && !retirementStarted)
             {
                 finalizationView.emplace(std::move(*m_preFinalizeView));
             }
             m_preFinalizeView.reset();
-            if (!pruned.empty())
+
+            if (plan.startsRetirement)
             {
-                if (!retirementStarted)
-                {
-                    m_retiredNodes.clear();
-                    m_retiredAncestors.clear();
-                    m_retiredRoot = finalizationRoot;
-                    m_retiredView.emplace(std::move(*finalizationView));
-                    finalizationView.reset();
-                    retirementStarted = true;
-                }
-                for (auto const& prunedId : pruned)
-                {
-                    auto it = finalizationNodes.find(prunedId);
-                    if (it == finalizationNodes.end())
-                    {
-                        continue;
-                    }
-                    m_retiredNodes.emplace(prunedId, it->second);
-                    auto cursor = it->second.parent;
-                    while (cursor != finalizationRoot)
-                    {
-                        auto ancestor = finalizationNodes.find(cursor);
-                        if (ancestor == finalizationNodes.end())
-                        {
-                            break;
-                        }
-                        if (!m_retiredNodes.contains(cursor))
-                        {
-                            m_retiredAncestors.emplace(cursor, ancestor->second);
-                        }
-                        cursor = ancestor->second.parent;
-                    }
-                }
+                m_retiredRoot = finalizationRoot;
+                m_retiredNodes.swap(plan.retiredNodes);
+                m_retiredAncestors.swap(plan.retiredAncestors);
+                m_retiredView.emplace(std::move(*finalizationView));
+                finalizationView.reset();
+                retirementStarted = true;
             }
-            report.pruned.insert(report.pruned.end(), pruned.begin(), pruned.end());
+            else if (!plan.pruned.empty())
+            {
+                m_retiredNodes.swap(plan.retiredNodes);
+                m_retiredAncestors.swap(plan.retiredAncestors);
+            }
             ++m_generation;
         }
         co_return report;
@@ -502,7 +557,7 @@ private:
             auto const& nodeLayers = (*it)->layers;
             layers.insert(layers.end(), nodeLayers.begin(), nodeLayers.end());
         }
-        return makeLayeredView(
+        return this->forkChainSnapshot(
             std::move(layers), m_preFinalizeView ? std::addressof(*m_preFinalizeView) : nullptr);
     }
 
@@ -539,7 +594,7 @@ private:
             auto const& nodeLayers = (*it)->layers;
             layers.insert(layers.end(), nodeLayers.begin(), nodeLayers.end());
         }
-        return makeLayeredView(std::move(layers), std::addressof(*m_retiredView));
+        return this->forkChainSnapshot(std::move(layers), std::addressof(*m_retiredView));
     }
 
     std::unordered_set<NodeId> descendantsLocked(const NodeId& id) const
@@ -574,54 +629,6 @@ private:
                 m_children.erase(it);
             }
         }
-    }
-
-    void rebuildChildrenLocked()
-    {
-        m_children.clear();
-        for (auto const& [id, node] : m_nodes)
-        {
-            m_children[node.parent].insert(id);
-        }
-    }
-
-    static_assert(
-        requires(std::remove_reference_t<OpenedStorage>& storage) { storage.readSnapshot(); },
-        "VersionedMultiLayerStorage requires point-in-time backend snapshots");
-
-    ViewType backendSnapshot(ViewType* pinned = nullptr)
-    {
-        std::unique_lock mergeLock(this->m_mergeMutex);
-        auto& backend = pinned ? pinned->backendStorageRef() : this->m_latestBackend;
-        using SnapshotBackend = std::remove_reference_t<OpenedStorage>;
-        if constexpr (std::same_as<decltype(backend.readSnapshot()), SnapshotBackend>)
-        {
-            return ViewType(backend.readSnapshot());
-        }
-        else
-        {
-            // A derived memory backend keeps its concrete type through its snapshot copy.
-            return ViewType(backend);
-        }
-    }
-
-    ViewType makeLayeredView(
-        std::vector<std::shared_ptr<MutableStorageType>> layers, ViewType* pinned = nullptr)
-    {
-        return withLayers(backendSnapshot(pinned), std::move(layers));
-    }
-
-    static ViewType withLayers(
-        ViewType view, std::vector<std::shared_ptr<MutableStorageType>> layers)
-    {
-        for (auto it = layers.rbegin(); it != layers.rend(); ++it)
-        {
-            if (*it)
-            {
-                view.m_immutableStorages.push_back(std::move(*it));
-            }
-        }
-        return view;
     }
 };
 
