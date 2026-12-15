@@ -31,7 +31,7 @@
 #include "bcos-framework/ledger/LedgerTypeDef.h"
 #include "bcos-framework/storage/Entry.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
-#include "bcos-framework/storage2/MultiLayerStorage.h"
+#include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-ledger/LedgerMethods.h"
 #include "bcos-tars-protocol/protocol/BlockFactoryImpl.h"
 #include "bcos-tars-protocol/protocol/BlockHeaderFactoryImpl.h"
@@ -69,8 +69,8 @@ using namespace bcos::scheduler_v1;
 using HCMutableStorage = bcos::test::sharedmock::SharedMutableStorage;
 using HCBackendStorage = bcos::test::sharedmock::SharedBackendStorage;
 using HCCheckpointBackend = bcos::test::sharedmock::SharedCheckpointBackend;
-using HCMultiLayerStorage = bcos::test::sharedmock::SharedMultiLayerStorage;
-using HCViewType = HCMultiLayerStorage::ViewType;
+using HCVersionedMultiLayerStorage = bcos::test::sharedmock::SharedVersionedMultiLayerStorage;
+using HCViewType = HCVersionedMultiLayerStorage::ViewType;
 using HCHistoricalBackend = HistoricalStateBackend<HCViewType>;
 using HCHistoricalView = View<HCMutableStorage, void, HCHistoricalBackend>;
 
@@ -339,7 +339,7 @@ public:
     bcos::test::sharedmock::SharedMockScheduler mockScheduler;
     fakeit::Mock<ledger::LedgerInterface> mockLedger;
     fakeit::Mock<txpool::TxPoolInterface> mockTxPool;
-    HCMultiLayerStorage multiLayerStorage;
+    HCVersionedMultiLayerStorage multiLayerStorage;
     bcos::test::sharedmock::SharedMockExecutor probeExecutor;
     // Resets the shared g_stubFeatures / g_stubExecutorVersion at fixture teardown
     // (SharedBaselineSchedulerMock.h).
@@ -366,7 +366,7 @@ BOOST_AUTO_TEST_CASE(historicalBackendResolvesAccountRows)
     auto headers = runCanonicalChain();
     auto const table = ledger::account::hexAccountTableName(hcAddress());
 
-    auto latestView = multiLayerStorage.fork();
+    auto latestView = multiLayerStorage.finalizedView();
     HCHistoricalBackend backendAt1(
         latestView, headers[0]->stateRoot(), ledger::account::AddressTableMode::Hex);
 
@@ -426,7 +426,7 @@ BOOST_AUTO_TEST_CASE(historicalViewReadYourWrites)
     auto headers = runCanonicalChain();
     auto const table = ledger::account::hexAccountTableName(hcAddress());
 
-    auto latestView = multiLayerStorage.fork();
+    auto latestView = multiLayerStorage.finalizedView();
     HCHistoricalBackend historicalBackend(
         latestView, headers[0]->stateRoot(), ledger::account::AddressTableMode::Hex);
     HCHistoricalView historicalView(std::addressof(historicalBackend));
@@ -458,7 +458,7 @@ BOOST_AUTO_TEST_CASE(historicalViewReadYourWrites)
 BOOST_AUTO_TEST_CASE(ethereumHistoricalStorageUsesParentTrieAndClearsUnvisitedSlots)
 {
     auto headers = runCanonicalChain();
-    auto latestView = multiLayerStorage.fork();
+    auto latestView = multiLayerStorage.finalizedView();
     HCHistoricalBackend backend(
         latestView, headers[0]->stateRoot(), ledger::account::AddressTableMode::Hex, true);
     HCHistoricalView replay(std::addressof(backend));
@@ -591,7 +591,7 @@ BOOST_AUTO_TEST_CASE(writeThenReadInsideHistoricalCall)
     BOOST_CHECK(outputOf(readReceipt) == toBytes(hcEvmcValue(0x01)));
 
     // And the live chain state is untouched.
-    auto latestView = multiLayerStorage.fork();
+    auto latestView = multiLayerStorage.finalizedView();
     auto liveValue = task::syncWait(storage2::readOne(latestView,
         StateKeyView{ledger::account::hexAccountTableName(hcAddress()), hcSlotRowKey()}));
     BOOST_REQUIRE(liveValue);
@@ -660,7 +660,7 @@ BOOST_AUTO_TEST_CASE(executableCacheBypassForHistoricalStorage)
         std::make_shared<hostcontext::Executable>(bytesConstRef{fakeCode.data(), fakeCode.size()});
     task::syncWait(storage2::writeOne(hostcontext::getCacheExecutables(), cachedAddress, poisoned));
 
-    auto latestView = multiLayerStorage.fork();
+    auto latestView = multiLayerStorage.finalizedView();
     HCHistoricalBackend historicalBackend(
         latestView, headers[0]->stateRoot(), ledger::account::AddressTableMode::Hex);
     HCHistoricalView historicalView(std::addressof(historicalBackend));
@@ -675,7 +675,7 @@ BOOST_AUTO_TEST_CASE(executableCacheBypassForHistoricalStorage)
 
     // Positive control: a latest-state storage IS served from the cache for the same
     // address, proving the bypass above is what made the difference.
-    auto plainView = multiLayerStorage.fork();
+    auto plainView = multiLayerStorage.finalizedView();
     plainView.newMutable();
     Rollbackable<decltype(plainView)> plainRollbackable(plainView);
     auto latestResult = task::syncWait(hostcontext::getExecutable(

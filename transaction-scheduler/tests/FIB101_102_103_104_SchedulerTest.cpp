@@ -58,7 +58,7 @@ using namespace bcos::scheduler_v1;
 
 using bcos::test::sharedmock::SharedBackendStorage;
 using bcos::test::sharedmock::SharedCheckpointBackend;
-using bcos::test::sharedmock::SharedMultiLayerStorage;
+using bcos::test::sharedmock::SharedVersionedMultiLayerStorage;
 
 bcos::task::Task<std::vector<bcos::protocol::Transaction::ConstPtr>> emptyTxsTaskFIB()
 {
@@ -182,7 +182,7 @@ public:
     bcos::test::sharedmock::SharedMockScheduler mockScheduler;
     fakeit::Mock<ledger::LedgerInterface> mockLedger;
     fakeit::Mock<txpool::TxPoolInterface> mockTxPool;
-    SharedMultiLayerStorage multiLayerStorage;
+    SharedVersionedMultiLayerStorage multiLayerStorage;
     bcos::test::sharedmock::SharedMockExecutor mockExecutor;
     // Resets the shared g_stubFeatures at fixture teardown (SharedBaselineSchedulerMock.h).
     bcos::test::sharedmock::ScopedStubFeatures m_featuresGuard;

@@ -124,7 +124,7 @@ public:
     MLS multiLayerStorage;
 };
 
-struct FailingBackendStorage : VersionedForkChainFixture::BackendStorage
+struct VersionedFailingBackendStorage : VersionedForkChainFixture::BackendStorage
 {
     using Base = VersionedForkChainFixture::BackendStorage;
     using Base::Base;
@@ -148,7 +148,7 @@ class VersionedFailingFinalizeFixture
 {
 public:
     using MutableStorage = VersionedForkChainFixture::MutableStorage;
-    using BackendStorage = FailingBackendStorage;
+    using BackendStorage = VersionedFailingBackendStorage;
     using CheckpointBackend = TrivialCheckpointStorage<StateKey, StateValue, BackendStorage>;
     using MLS = VersionedMultiLayerStorage<MutableStorage, void, CheckpointBackend>;
 

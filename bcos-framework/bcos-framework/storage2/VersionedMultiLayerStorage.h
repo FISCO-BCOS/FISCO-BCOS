@@ -16,6 +16,7 @@
 #pragma once
 
 #include "MultiLayerStorage.h"
+#include "StorageTreeErrors.h"
 #include <algorithm>
 #include <concepts>
 #include <cstdint>
@@ -30,12 +31,6 @@
 
 namespace bcos::storage2
 {
-DERIVE_BCOS_EXCEPTION(UnknownStorageNodeError);
-DERIVE_BCOS_EXCEPTION(StorageNodeConflictError);
-DERIVE_BCOS_EXCEPTION(StaleStorageParentError);
-DERIVE_BCOS_EXCEPTION(InvalidStorageFinalizationError);
-DERIVE_BCOS_EXCEPTION(StorageTreeInitializedError);
-
 template <class MutableStorageType, class CachedStorage, class BackendStorage>
     requires MutableStorageType::withLogicalDeletion &&
              CheckpointStorage<std::remove_reference_t<BackendStorage>,

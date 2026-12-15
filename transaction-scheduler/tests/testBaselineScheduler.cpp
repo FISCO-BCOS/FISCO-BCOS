@@ -7,7 +7,7 @@
 #include "bcos-framework/protocol/Transaction.h"
 #include "bcos-framework/storage/Entry.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
-#include "bcos-framework/storage2/MultiLayerStorage.h"
+#include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-framework/txpool/TxPoolInterface.h"
 #include "bcos-ledger/LedgerMethods.h"
@@ -31,7 +31,7 @@ using namespace bcos::scheduler_v1;
 
 using bcos::test::sharedmock::SharedBackendStorage;
 using bcos::test::sharedmock::SharedCheckpointBackend;
-using bcos::test::sharedmock::SharedMultiLayerStorage;
+using bcos::test::sharedmock::SharedVersionedMultiLayerStorage;
 
 // Helper: empty task returning no transactions
 static bcos::task::Task<std::vector<bcos::protocol::Transaction::ConstPtr>> emptyTxsTask()
@@ -132,7 +132,7 @@ public:
     // FakeIt mocks for ledger and txpool
     fakeit::Mock<bcos::ledger::LedgerInterface> mockLedger;
     fakeit::Mock<bcos::txpool::TxPoolInterface> mockTxPool;
-    SharedMultiLayerStorage multiLayerStorage;
+    SharedVersionedMultiLayerStorage multiLayerStorage;
     bcos::test::sharedmock::SharedMockExecutor mockExecutor;
     // Resets the shared g_stubFeatures at fixture teardown (SharedBaselineSchedulerMock.h).
     bcos::test::sharedmock::ScopedStubFeatures m_featuresGuard;
@@ -168,7 +168,7 @@ BOOST_AUTO_TEST_CASE(scheduleBlock)
             BOOST_TEST(blockHeader->gasUsed() == 200);
 
             task::syncWait([&]() -> task::Task<void> {
-                auto view = multiLayerStorage.fork();
+                auto view = baselineScheduler.pendingView();
 
                 auto blockHash =
                     co_await ledger::getBlockHash(view, blockHeader->number(), ledger::fromStorage);
