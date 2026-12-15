@@ -34,6 +34,9 @@
  *              stale replay throws StaleOrOutOfOrderBlock;
  *          (f) a rolled-back blob block's SYS_NUMBER_2_BLOBS row is deleted with the rest
  *              of the number-keyed rows, and a fork block at the same height lands its own.
+ *          (g) with the real Ledger implementation, a nonempty pending parent followed by
+ *              an empty candidate child keeps its parent-relative total/failed counters
+ *              through finalization, and rollback restores the pre-block counters.
  */
 
 #include "EthereumBlockHashLookup.h"
@@ -50,9 +53,11 @@
 #include "bcos-framework/testutils/faker/FakeLedger.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-ledger/GenesisStateRoot.h"
+#include "bcos-ledger/Ledger.h"
 #include "bcos-ledger/LedgerMethods.h"
 #include "bcos-ledger/mpt/EthTrieRoots.h"
 #include "bcos-rlp-protocol/EthBlockHeader.h"
+#include "bcos-table/src/LegacyStorageWrapper.h"
 #include "bcos-tars-protocol/protocol/TransactionImpl.h"
 #include "bcos-tars-protocol/protocol/Web3RawTransaction.h"
 #include "bcos-task/Wait.h"
@@ -152,6 +157,31 @@ task::Task<void> RBWriteSystemConfig(
     entry.set(storage::serialize::encode(ledger::SystemConfigEntry{value, 0}));
     co_await storage2::writeOne(
         storage, StateKey{ledger::SYS_CONFIG, std::string(key)}, std::move(entry));
+}
+
+/// Seed the SYS_TABLES metadata row the real Ledger's table-open path needs when it reads
+/// SYS_CURRENT_STATE through its legacy StorageInterface.
+task::Task<void> RBSeedCurrentStateTable(RBBackendStorage& storage)
+{
+    storage::Entry meta;
+    meta.set(std::string(ledger::SYS_VALUE));
+    co_await storage2::writeOne(
+        storage, StateKey{ledger::SYS_TABLES, ledger::SYS_CURRENT_STATE}, std::move(meta));
+}
+
+/// Deploy a tiny REVERT program at @p addr, so a transfer to it lands a failed receipt and
+/// gives the pending parent a non-zero failed-transaction counter.
+task::Task<void> RBDeployRevertContract(RBBackendStorage& storage, evmc_address const& addr)
+{
+    using namespace bcos::ledger::account;
+    EVMAccount<RBBackendStorage> acc(storage, addr, nodeAddressTableMode());
+    if (!co_await acc.exists())
+    {
+        co_await acc.create();
+    }
+    bcos::bytes code{0x60, 0x00, 0x60, 0x00, 0xfd};
+    auto codeHash = bcos::crypto::keccak256Hash(bcos::bytesConstRef(code.data(), code.size()));
+    co_await acc.setCode(std::move(code), std::string{}, codeHash);
 }
 
 /// Web3-shaped EIP-1559 value-transfer tx (same builder idiom as TestMPTPrunerSyncWiring).
@@ -710,6 +740,136 @@ BOOST_FIXTURE_TEST_CASE(rollbackDeletesBlobRows, RBFixture)
         // lingers underneath it.
         co_await writeBlobRow(3, {bcos::byte{0xB3}});
         BOOST_CHECK((co_await readBlobRow(3)) == bcos::bytes{bcos::byte{0xB3}});
+    }());
+}
+
+// (g) The real Ledger's legacy prewrite reads its counters from the finalized backend. With
+// block 1 still pending, an empty block 2 must still inherit the parent-relative counters
+// from block 1's view rather than the finalized (0, 0) pair. Finalization lands the true
+// (total, failed) pair, and rollback restores the genesis counters.
+BOOST_FIXTURE_TEST_CASE(realLedgerParentTotalsAcrossPendingEmptyChild, RBFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testRBRealLedgerTotals");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        RBChain chain;
+        co_await RBSetupGenesis(*this, chain);
+
+        co_await RBSeedCurrentStateTable(backendStorage);
+        co_await RBDeployRevertContract(backendStorage, chain.recipient);
+
+        auto legacyLedgerStorage =
+            std::make_shared<bcos::storage::LegacyStorageWrapper<RBBackendStorage>>(backendStorage);
+        auto realLedger =
+            std::make_shared<bcos::ledger::Ledger>(blockFactory, legacyLedgerStorage, 1000);
+
+        constexpr int64_t c_reorgWindow = 4;
+        using Verifier = EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor>;
+        Verifier verifier(scheduler, *executor, *blockFactory, nullptr, c_reorgWindow);
+
+        scheduler_v1::EvmcForkTimestamps forks;
+        forks.londonTime = 0;
+        forks.parisTime = 0;
+        forks.shanghaiTime = 0;
+        using ViewType = RBVersionedMultiLayerStorage::ViewType;
+        Verifier::StateRootCalculator<ViewType> stateRootCalc =
+            [](ViewType&, uint32_t) -> task::Task<crypto::HashType> {
+            BOOST_THROW_EXCEPTION(
+                std::runtime_error{"legacy state-root fold must not run for executor v2"});
+        };
+        auto decoder = [&chain](bcos::bytes const& raw) -> protocol::Transaction::Ptr {
+            return chain.rawToTx.at(raw);
+        };
+
+        // ---- Produce block 1 with one reverting transaction ----
+        auto tx = RBMakeWeb3TransferTx(chain.sender, chain.recipient, 100, "0", 1000000000);
+        auto raw = bcostars::protocol::reassembleWeb3RawTransaction(
+            tx->extraTransactionBytes(), tx->signatureData());
+        chain.rawToTx[raw] = tx;
+        auto const baseFee1 = bcos::devp2p::sync::computeNextBaseFee(chain.genesisHeader);
+
+        ledger::LedgerConfig prodConfig;
+        prodConfig.setExecutorVersion(ledger::ETHEREUM_EXECUTOR_VERSION);
+        prodConfig.setEVMCRevision(EVMC_SHANGHAI);
+        prodConfig.setGasLimit({kGasLimit, 1});
+        prodConfig.setGasPrice({scheduler_v1::u256ToHexString(baseFee1), 1});
+        prodConfig.setDifficulty(0);
+
+        bcostars::protocol::BlockHeaderImpl prodHeader;
+        prodHeader.setNumber(1);
+        prodHeader.setTimestamp((chain.genesisHeader.timestamp + 1) * 1000L);
+        prodHeader.setParentInfo({0, chain.genesisHash});
+        prodHeader.setGasLimit(u256(kGasLimit));
+        prodHeader.calculateHash(*cryptoSuite->hashImpl());
+
+        auto view = multiLayerStorage.finalizedView();
+        view.newMutable();
+        std::vector<protocol::Transaction::Ptr> txs{tx};
+        auto receipts = co_await scheduler.executeBlock(
+            view, *executor, prodHeader, txs | ::ranges::views::indirect, prodConfig);
+        BOOST_REQUIRE_EQUAL(receipts.size(), 1u);
+        BOOST_CHECK(receipts[0]->status() != 0);
+
+        auto comp = co_await Verifier::computeEthereumRoots(
+            receipts, txs | ::ranges::views::indirect, std::vector<bcos::bytes>{raw});
+        auto const stateRoot1 =
+            co_await Verifier::computeMptStateRoot(view, chain.genesisHeader.stateRoot, prodConfig);
+
+        auto ethHeader1 = RBBaseHeader(
+            1, chain.genesisHeader.timestamp + 1, chain.genesisHash, kGasLimit, baseFee1);
+        ethHeader1.stateRoot = stateRoot1;
+        ethHeader1.txsRoot = comp.txsRoot;
+        ethHeader1.receiptsRoot = comp.receiptsRoot;
+        ethHeader1.gasUsed = comp.gasUsed;
+        ethHeader1.logsBloom = comp.logsBloom;
+
+        auto result1 = co_await verifier.verifyAndCommit(multiLayerStorage, *realLedger, ethHeader1,
+            chain.genesisHeader, std::vector<bcos::bytes>{raw}, std::vector<bcos::bytes>{}, forks,
+            1, std::vector<bcos::bytes>{}, 0, decoder, stateRootCalc, /*finalize=*/false);
+        BOOST_REQUIRE_MESSAGE(result1.valid, "block 1 invalid: " << result1.error);
+
+        // ---- Verify the empty child while block 1 is still a pending candidate ----
+        auto ethHeader2 = RBEmptyChildHeader(ethHeader1, kGasLimit);
+        auto const hash2 = bcos::protocol::ethHeaderHash(ethHeader2);
+        auto result2 = co_await verifier.verifyAndCommit(multiLayerStorage, *realLedger, ethHeader2,
+            ethHeader1, std::vector<bcos::bytes>{}, std::vector<bcos::bytes>{}, forks, 1,
+            std::vector<bcos::bytes>{}, 0, decoder, stateRootCalc, /*finalize=*/false);
+        BOOST_REQUIRE_MESSAGE(result2.valid, "block 2 invalid: " << result2.error);
+
+        {
+            auto pendingView = multiLayerStorage.viewAt(hash2);
+            BOOST_REQUIRE(pendingView);
+            auto pending = co_await ledger::getTransactionCount(*pendingView, ledger::fromStorage);
+            BOOST_CHECK_EQUAL(pending.total, 1);
+            BOOST_CHECK_EQUAL(pending.failed, 1);
+            BOOST_CHECK_EQUAL(pending.blockNumber, 2);
+        }
+        {
+            auto [total, failed, number] = co_await realLedger->getTotalTransactionCount();
+            BOOST_CHECK_EQUAL(total, 0);
+            BOOST_CHECK_EQUAL(failed, 0);
+            BOOST_CHECK_EQUAL(number, 0);
+        }
+
+        auto finalized = co_await verifier.finalizeUpTo(multiLayerStorage, hash2);
+        BOOST_REQUIRE_EQUAL(finalized.finalized.size(), 2U);
+        {
+            auto [total, failed, number] = co_await realLedger->getTotalTransactionCount();
+            BOOST_CHECK_EQUAL(total, 1);
+            BOOST_CHECK_EQUAL(failed, 1);
+            BOOST_CHECK_EQUAL(number, 2);
+        }
+
+        auto rollback = co_await verifier.rollbackChain(multiLayerStorage, 0);
+        BOOST_CHECK_EQUAL(rollback.oldHead, 2);
+        BOOST_CHECK_EQUAL(rollback.newHead, 0);
+        BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), chain.genesisHash);
+        {
+            auto [total, failed, number] = co_await realLedger->getTotalTransactionCount();
+            BOOST_CHECK_EQUAL(total, 0);
+            BOOST_CHECK_EQUAL(failed, 0);
+            BOOST_CHECK_EQUAL(number, 0);
+        }
     }());
 }
 
