@@ -124,8 +124,11 @@ ForkchoiceApplyResult EngineTracker::applyForkchoice(const ResolvedForkchoice& r
         }
         else if (headBlockNumber < trackedHeadBlock.blockNumber)
         {
-            // No window to rewind in: leave the tracker alone and let the caller decide.
-            return ForkchoiceApplyResult::Rewind;
+            if (!(resolved.allowCanonicalHeadJump && resolved.headCanonical))
+            {
+                // Only the external L1 verifier can rewind the ledger to a canonical head.
+                return ForkchoiceApplyResult::Rewind;
+            }
         }
         else if (headBlockNumber == trackedHeadBlock.blockNumber)
         {
