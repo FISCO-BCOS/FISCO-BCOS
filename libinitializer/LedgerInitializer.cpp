@@ -102,6 +102,11 @@ std::shared_ptr<bcos::ledger::Ledger> bcos::initializer::LedgerInitializer::buil
     {
         auto const onChain = readOnChainExecutorVersion(*ledger, nodeConfig->executorVersion());
         bcos::scheduler_v1::validateOpModeGenesisOnly(onChain.version, onChain.activation);
+        // validateELModeInvariants() only sees config.genesis; re-check against the on-chain
+        // executor_version so a genesis-v0 chain upgraded on-chain to >= 1 refuses to start with
+        // storage_security.enable=true instead of mixing plaintext commits with encrypted reads.
+        nodeConfig->validateStorageSecurityForExecutorVersion(
+            onChain.version, "on-chain executor_version");
     }
 
     return ledger;

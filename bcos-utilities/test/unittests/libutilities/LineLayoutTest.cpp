@@ -17,13 +17,14 @@
 #include <boost/property_tree/ini_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <boost/test/unit_test.hpp>
-#include <atomic>
+#include <chrono>
+#include <future>
+#include <latch>
 #include <mutex>
 #include <regex>
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -104,14 +105,16 @@ struct LayoutGatedBackend
 {
     std::mutex mutex;
     std::vector<std::pair<LogLevel, std::string>> lines;
-    std::atomic<bool> gate{true};
+    std::promise<void> firstConsume;
+    std::latch releaseFirstConsume{1};
+    std::once_flag firstConsumeFlag;
 
     void consumeLine(LogLevel _level, std::string const& _line)
     {
-        while (!gate.load(std::memory_order_acquire))
-        {
-            std::this_thread::yield();
-        }
+        std::call_once(firstConsumeFlag, [this] {
+            firstConsume.set_value();
+            releaseFirstConsume.wait();
+        });
         std::lock_guard lock(mutex);
         lines.emplace_back(_level, _line);
     }
@@ -391,22 +394,34 @@ BOOST_AUTO_TEST_CASE(droppedMarkerFollowsCustomLayout)
     LayoutLogStateGuard guard;
     installTestLayout("MARK %Severity% %Message%");
     auto backend = boost::make_shared<LayoutGatedBackend>();
+    auto firstConsume = backend->firstConsume.get_future();
     {
         bcos::log::LineAsyncSink<LayoutGatedBackend, 2> sink(backend);
-        // hold the feeding thread inside consumeLine so both slots stay in
-        // flight and the third write deterministically overflows the pool
-        backend->gate.store(false, std::memory_order_release);
-        sink.writeLine(LogLevel::INFO, "MARK info one", "");
-        sink.writeLine(LogLevel::INFO, "MARK info two", "");
-        sink.writeLine(LogLevel::INFO, "MARK info three", "");
-        backend->gate.store(true, std::memory_order_release);
+        {
+            struct ReleaseFeeder
+            {
+                std::latch& gate;
+                ~ReleaseFeeder() { gate.count_down(); }
+            } release{backend->releaseFirstConsume};
+
+            // Ring slots are freed before consumeLine(). Park the feeder on a seed
+            // line so both slots are available and no burst line is drained early.
+            sink.writeLine(LogLevel::INFO, "MARK info seed", "");
+            BOOST_REQUIRE(
+                firstConsume.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+            sink.writeLine(LogLevel::INFO, "MARK info one", "");
+            sink.writeLine(LogLevel::INFO, "MARK info two", "");
+            sink.writeLine(LogLevel::INFO, "MARK info three", "");
+            BOOST_CHECK_EQUAL(sink.droppedTotal(), 1U);
+        }
         sink.flush();  // drains the backlog, then emits the dropped marker
     }
     auto const lines = backend->snapshot();
-    BOOST_REQUIRE_EQUAL(lines.size(), 3u);
-    BOOST_CHECK_EQUAL(lines[0], "MARK info one");
-    BOOST_CHECK_EQUAL(lines[1], "MARK info two");
-    BOOST_CHECK_EQUAL(lines[2], "MARK warning [log] dropped 1 log line(s): ring buffer full");
+    BOOST_REQUIRE_EQUAL(lines.size(), 4u);
+    BOOST_CHECK_EQUAL(lines[0], "MARK info seed");
+    BOOST_CHECK_EQUAL(lines[1], "MARK info one");
+    BOOST_CHECK_EQUAL(lines[2], "MARK info two");
+    BOOST_CHECK_EQUAL(lines[3], "MARK warning [log] dropped 1 log line(s): ring buffer full");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

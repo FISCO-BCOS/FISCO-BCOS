@@ -163,6 +163,7 @@ BOOST_AUTO_TEST_CASE(loopbackHandshakeAndMessageExchange)
     // Verify the peer identity and status.
     BOOST_REQUIRE(established.peerHello.id.size() == 64);
     BOOST_CHECK(established.peerHello.id == serverKey.publicKey());
+    BOOST_CHECK_EQUAL(established.peerHello.version, 5);
     BOOST_CHECK_EQUAL(established.peerStatus.networkId, 11155111u);
     BOOST_CHECK(established.peerStatus.genesisHash == config.genesisHash);
     BOOST_CHECK_EQUAL(established.peerStatus.protocolVersion, eth::kProtocolVersion);

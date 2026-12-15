@@ -42,6 +42,7 @@
 #include <bcos-utilities/FixedBytes.h>
 #include <servant/Application.h>
 #include <functional>
+#include <optional>
 #include <utility>
 
 namespace bcos::txpool
@@ -234,6 +235,12 @@ public:
     void setExecutorVersion(int _version) noexcept { m_executorVersion = _version; }
     int executorVersion() const noexcept { return m_executorVersion; }
 
+    void setDevp2pProtocolVersion(uint64_t version) noexcept { m_devp2pProtocolVersion = version; }
+    std::optional<uint64_t> devp2pProtocolVersion() const noexcept
+    {
+        return m_devp2pProtocolVersion;
+    }
+
     /// The chain's EIP-7840 blob fork schedule (cancun/prague/bpo1/bpo2 activation times, in
     /// seconds), wired by AirNodeInitializer from [fork_timestamps]. eth_blobBaseFee needs it to
     /// pick the base-fee update fraction for the head block: the per-block schedule the block
@@ -286,6 +293,7 @@ private:
     bool m_ethereumELMode = false;
     /// The chain's executor_version; see setExecutorVersion. 0 = unknown / pre-Ethereum.
     int m_executorVersion = 0;
+    std::optional<uint64_t> m_devp2pProtocolVersion;
     bcos::protocol::BlobForkTimes m_blobForkTimes{};
 
     /// Shared, unlike the mempool above: the validator is built for this path alone and nothing

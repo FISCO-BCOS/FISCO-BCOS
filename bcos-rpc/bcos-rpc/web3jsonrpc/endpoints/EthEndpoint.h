@@ -24,6 +24,7 @@
 #include <bcos-rpc/groupmgr/GroupManager.h>
 #include <bcos-rpc/jsonrpc/JsonRpcInterface.h>
 #include <bcos-rpc/web3jsonrpc/Web3FilterSystem.h>
+#include <bcos-tool/NodeConfig.h>
 #include <json/json.h>
 
 namespace bcos::rpc
@@ -35,7 +36,8 @@ namespace bcos::rpc
 class EthEndpoint
 {
 public:
-    EthEndpoint(NodeService::Ptr nodeService, FilterSystem::Ptr filterSystem, bool syncTransaction);
+    EthEndpoint(NodeService::Ptr nodeService, FilterSystem::Ptr filterSystem, bool syncTransaction,
+        uint64_t gasCap = tool::NodeConfig::DEFAULT_WEB3_RPC_GAS_CAP);
     virtual ~EthEndpoint() = default;
 
     task::Task<void> protocolVersion(const Json::Value&, Json::Value&);
@@ -96,6 +98,7 @@ private:
     NodeService::Ptr m_nodeService;
     FilterSystem::Ptr m_filterSystem;
     bool m_syncTransaction;
+    uint64_t const m_callGasCap;
 
     /// eth_getTransactionReceipt's result for @p hash; throws when the tx or receipt is absent.
     task::Task<Json::Value> receiptJson(crypto::HashType const& hash);

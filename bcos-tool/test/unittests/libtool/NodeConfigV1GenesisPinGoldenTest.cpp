@@ -34,8 +34,9 @@
 // never reaches the pin at any compat; its column makes a change that starts pinning it go red.
 //
 // Baseline quirks locked on purpose:
-// - every genesis sets leader_period=5, yet sectioned (>= 3.1) pins print leader_period:1 while
-//   the legacy pin prints 5 (#5690);
+// - every genesis sets leader_period=5. The recorded sectioned pins print leader_period:1,
+//   and the legacy (< 3.1) pin prints 5. From 3.18, the test requires the configured period
+//   in the pin and keeps every other byte equal to the recorded pin (#5690).
 // - pbft genesis files set epoch_sealer_num=7/epoch_block_num=333, yet sectioned pins at
 //   compat >= 3.5 print the defaults 4/1000, because the loader reads the epoch keys only for
 //   rpbft.
@@ -598,7 +599,15 @@ BOOST_AUTO_TEST_CASE(v1GenesisPinIsByteIdentical)
             }
             BOOST_REQUIRE(cfg.ledgerConfig());
             auto const pin = generateGenesisData(cfg.genesisConfig(), *cfg.ledgerConfig());
-            BOOST_CHECK_EQUAL(pin, std::string(pinCase.golden));
+            std::string expected(pinCase.golden);
+            if (std::string_view(pinCase.compat) == "3.18.0")
+            {
+                constexpr std::string_view legacyPeriod = "\nleader_period:1\n";
+                const auto position = expected.find(legacyPeriod);
+                BOOST_REQUIRE(position != std::string::npos);
+                expected.replace(position, legacyPeriod.size(), "\nleader_period:5\n");
+            }
+            BOOST_CHECK_EQUAL(pin, expected);
         }
     }
 }

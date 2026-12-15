@@ -278,6 +278,42 @@ BOOST_AUTO_TEST_CASE(mergeAppliesSourcesInArgumentOrder)
     }());
 }
 
+BOOST_AUTO_TEST_CASE(readSnapshotIsPointInTime)
+{
+    task::syncWait([this]() -> task::Task<void> {
+        RocksDBStorage2<StateKey, StateValue, StateKeyResolver, StateValueResolver> storage(
+            *originRocksDB, StateKeyResolver{}, StateValueResolver{});
+        StateKey const key{"state"sv, "account"sv};
+        StateKey const added{"state"sv, "added-after-snapshot"sv};
+        co_await storage2::writeOne(storage, key, storage::Entry{"old"});
+        auto before = storage.readSnapshot();
+
+        co_await storage2::writeOne(storage, key, storage::Entry{"new"});
+        co_await storage2::writeOne(storage, added, storage::Entry{"added"});
+        auto pinned = before.readSnapshot();
+        auto after = storage.readSnapshot();
+
+        auto const beforeRows = co_await storage2::readSome(before, std::array{key, added});
+        auto const pinnedRows = co_await storage2::readSome(pinned, std::array{key, added});
+        auto const afterRows = co_await storage2::readSome(after, std::array{key, added});
+        BOOST_REQUIRE(beforeRows[0] && pinnedRows[0] && afterRows[0] && afterRows[1]);
+        BOOST_CHECK_EQUAL(beforeRows[0]->get(), "old");
+        BOOST_CHECK(!beforeRows[1]);
+        BOOST_CHECK_EQUAL(pinnedRows[0]->get(), "old");
+        BOOST_CHECK(!pinnedRows[1]);
+        BOOST_CHECK_EQUAL(afterRows[0]->get(), "new");
+        BOOST_CHECK_EQUAL(afterRows[1]->get(), "added");
+
+        auto iterator = co_await storage2::range(before);
+        auto row = co_await iterator.next();
+        BOOST_REQUIRE(row);
+        auto const& value = std::get<1>(*row);
+        BOOST_REQUIRE(std::holds_alternative<storage::Entry>(value));
+        BOOST_CHECK_EQUAL(std::get<storage::Entry>(value).get(), "old");
+        BOOST_CHECK(!(co_await iterator.next()));
+    }());
+}
+
 BOOST_AUTO_TEST_CASE(finalizedSnapshotsKeepTheOldBackendAndBypassTheCache)
 {
     using namespace storage2::memory_storage;

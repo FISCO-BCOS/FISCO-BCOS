@@ -586,17 +586,24 @@ public:
         }
     }
 
-    /// Borrow the same pinned backend as @p pinned, or capture the currently committed version.
+    /// Borrow the same pinned backend as @p pinned, or capture a point-in-time snapshot of the
+    /// currently committed backend. Owned snapshots bypass the mutable cache.
     ViewType forkCommittedSnapshot(ViewType* pinned = nullptr)
     {
-        if constexpr (requires { m_latestBackend.readSnapshot(); })
+        static_assert(
+            requires(std::remove_reference_t<OpenedStorage>& storage) { storage.readSnapshot(); },
+            "MultiLayerStorage requires point-in-time backend snapshots");
+        std::unique_lock mergeLock(m_mergeMutex);
+        auto& backend = pinned ? pinned->backendStorageRef() : m_latestBackend;
+        using SnapshotBackend = std::remove_reference_t<OpenedStorage>;
+        if constexpr (std::same_as<decltype(backend.readSnapshot()), SnapshotBackend>)
         {
-            auto& backend = pinned ? pinned->backendStorageRef() : m_latestBackend;
             return ViewType(backend.readSnapshot());
         }
         else
         {
-            return forkCommitted();
+            // A derived memory backend keeps its concrete type through its snapshot copy.
+            return ViewType(backend);
         }
     }
 

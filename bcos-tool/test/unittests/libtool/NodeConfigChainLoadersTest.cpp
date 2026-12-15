@@ -63,6 +63,24 @@ BOOST_AUTO_TEST_CASE(ledgerConfigRejectsNonPositiveConsensusCounts)
     BOOST_CHECK_THROW(d.loadLedgerConfig(cfg("1000", "-1")), bcos::tool::InvalidConfig);
 }
 
+BOOST_AUTO_TEST_CASE(ethAndOpGenesisKeepTheHistoricalLeaderPeriodPin)
+{
+    auto keyFactory = std::make_shared<bcos::crypto::KeyFactoryImpl>();
+    const std::string node =
+        "1234567890123456789012345678901234567890123456789012345678901234"
+        "1234567890123456789012345678901234567890123456789012345678901234";
+    for (const auto version : {2, 3})
+    {
+        LoaderProbe config(keyFactory);
+        config.loadLedgerConfig(
+            fromIni("[executor]\nversion=" + std::to_string(version) +
+                    "\n[version]\ncompatibility_version=3.18.0\n"
+                    "[consensus]\nconsensus_type=pbft\nleader_period=7\nnode.0=" +
+                    node + ":1:0\n[tx]\ngas_limit=3000000000\n"));
+        BOOST_CHECK_EQUAL(config.genesisConfig().m_leaderSwitchPeriod, 1);
+    }
+}
+
 
 BOOST_AUTO_TEST_CASE(txPoolConfigValidAndInvalid)
 {

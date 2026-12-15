@@ -24,6 +24,7 @@
 #include "libinitializer/EthereumSyncInitializer.h"
 #include "libinitializer/MemPoolInitializer.h"
 #include <bcos-crypto/signature/key/KeyFactoryImpl.h>
+#include <bcos-devp2p/rlpx/Messages.h>
 #include <bcos-framework/protocol/GlobalConfig.h>
 #include <bcos-gateway/GatewayFactory.h>
 #include <bcos-gateway/libamop/AirTopicManager.h>
@@ -146,6 +147,11 @@ void AirNodeInitializer::init(std::string const& _configFilePath, std::string co
     // gate keys on it (RpcChainPolicy admits blob transactions only on executor_version == 2).
     // EL-mode sidecar handling stays keyed on the EL flag above.
     nodeService->setExecutorVersion(m_nodeInitializer->executorVersion());
+    if (bcos::ledger::isOpLaneVersion(nodeService->executorVersion()))
+    {
+        // op-reth exposes the local RLPx Hello version via eth_protocolVersion.
+        nodeService->setDevp2pProtocolVersion(bcos::devp2p::rlpx::HelloMessage::c_protocolVersion);
+    }
 
     // EIP-7840 blob schedule ([fork_timestamps] cancun/prague/bpo1/bpo2): eth_blobBaseFee picks
     // the base-fee update fraction from the head block's timestamp. The block verifier stamps

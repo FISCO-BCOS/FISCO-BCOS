@@ -24,11 +24,14 @@
 #include "bcos-ledger/LedgerMethods.h"
 #include "bcos-task/Wait.h"
 #include "bcos-tool/NodeConfig.h"
+#include <bcos-crypto/signature/key/KeyFactoryImpl.h>
 #include <bcos-framework/testutils/faker/FakeBlock.h>
 #include <boost/test/unit_test.hpp>
 #include <future>
 #include <memory>
 #include <set>
+#include <string_view>
+#include <tuple>
 
 using namespace bcos;
 using namespace bcos::ledger;
@@ -160,6 +163,36 @@ struct GenesisLaneFixture
 
     BlockFactory::Ptr m_blockFactory;
 };
+
+tool::NodeConfig loadFiscoGenesis(
+    std::string_view compatibility, int executorVersion, std::string_view leaderPeriod)
+{
+    const std::string node =
+        "1234567890123456789012345678901234567890123456789012345678901234"
+        "1234567890123456789012345678901234567890123456789012345678901234";
+    std::string input = "[version]\ncompatibility_version=" + std::string(compatibility) +
+                        "\n[chain]\nsm_crypto=false\ngroup_id=group0\nchain_id=chain0\n"
+                        "[consensus]\nconsensus_type=pbft\nblock_tx_count_limit=1000\nnode.0=" +
+                        node + ":1:0\n";
+    if (!leaderPeriod.empty())
+    {
+        input += "leader_period=" + std::string(leaderPeriod) + "\n";
+    }
+    input += "[tx]\ngas_limit=3000000000\n[executor]\nversion=" + std::to_string(executorVersion) +
+             "\nis_auth_check=false\n"
+             "auth_admin_account=0x0000000000000000000000000000000000000001\n";
+    tool::NodeConfig config(std::make_shared<KeyFactoryImpl>());
+    config.loadGenesisConfigFromString(input);
+    return config;
+}
+
+std::string storedLeaderPeriod(Ledger& chain)
+{
+    const auto setting =
+        task::syncWait(ledger::getSystemConfig(chain, SYSTEM_KEY_CONSENSUS_LEADER_PERIOD));
+    BOOST_REQUIRE(setting.has_value());
+    return std::get<0>(*setting);
+}
 }  // namespace
 
 BOOST_FIXTURE_TEST_SUITE(GenesisLaneSysConfigRowsTest, GenesisLaneFixture)
@@ -175,6 +208,62 @@ BOOST_AUTO_TEST_CASE(V1WritesBaselineRowSet)
     auto const keys = sysConfigKeys(*storage);
     BOOST_CHECK_EQUAL_COLLECTIONS(
         keys.begin(), keys.end(), c_v1BaselineKeys.begin(), c_v1BaselineKeys.end());
+}
+
+BOOST_AUTO_TEST_CASE(FiscoGenesisPinAndLedgerUseConfiguredLeaderPeriodFrom318)
+{
+    for (int executorVersion : {0, 1})
+    {
+        for (const auto& [compatibility, configured, expected] : {std::tuple{"3.17.0", "7", "1"},
+                 std::tuple{"3.18.0", "", "1"}, std::tuple{"3.18.0", "7", "7"}})
+        {
+            BOOST_TEST_CONTEXT("executor=" << executorVersion << " compatibility=" << compatibility
+                                           << " leader_period=" << configured)
+            {
+                auto config = loadFiscoGenesis(compatibility, executorVersion, configured);
+                auto storage = makeL2GenesisTestStorage();
+                Ledger chain(m_blockFactory, storage, 1);
+                BOOST_REQUIRE(task::syncWait(ledger::buildGenesisBlock(
+                    chain, config.genesisConfig(), *config.ledgerConfig())));
+                const auto block = task::syncWait(ledger::getBlockData(chain, 0, HEADER));
+                BOOST_REQUIRE(block);
+                const auto extraData = block->blockHeader()->extraData().toStringView();
+                BOOST_CHECK(extraData.contains(std::string("\nleader_period:") + expected + "\n"));
+                BOOST_CHECK_EQUAL(storedLeaderPeriod(chain), expected);
+            }
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(FiscoGenesisRestartAcceptsExactLegacyLeaderPin)
+{
+    auto legacy = loadFiscoGenesis("3.18.0", 1, "1");
+    auto configured = loadFiscoGenesis("3.18.0", 1, "7");
+    auto storage = makeL2GenesisTestStorage();
+    Ledger chain(m_blockFactory, storage, 1);
+    BOOST_REQUIRE(task::syncWait(
+        ledger::buildGenesisBlock(chain, legacy.genesisConfig(), *legacy.ledgerConfig())));
+    const auto initial = task::syncWait(ledger::getBlockData(chain, 0, HEADER));
+    BOOST_REQUIRE(initial);
+    BOOST_CHECK_EQUAL(storedLeaderPeriod(chain), "1");
+
+    storage::Entry updated;
+    updated.set(storage::serialize::encode(SystemConfigEntry{"3", 0}));
+    task::syncWait(storage2::writeOne(*storage,
+        executor_v1::StateKey{SYS_CONFIG, SYSTEM_KEY_CONSENSUS_LEADER_PERIOD}, std::move(updated)));
+
+    BOOST_REQUIRE(task::syncWait(
+        ledger::buildGenesisBlock(chain, configured.genesisConfig(), *configured.ledgerConfig())));
+    const auto reopened = task::syncWait(ledger::getBlockData(chain, 0, HEADER));
+    BOOST_REQUIRE(reopened);
+    BOOST_CHECK_EQUAL(initial->blockHeader()->hash(), reopened->blockHeader()->hash());
+    BOOST_CHECK_EQUAL(storedLeaderPeriod(chain), "3");
+
+    auto changedGasLimit = configured.genesisConfig();
+    ++changedGasLimit.m_txGasLimit;
+    BOOST_CHECK_THROW(task::syncWait(ledger::buildGenesisBlock(
+                          chain, changedGasLimit, *configured.ledgerConfig())),
+        tool::InvalidConfig);
 }
 
 BOOST_AUTO_TEST_CASE(EthLanesWriteNoFeaturesOrCompatRows)

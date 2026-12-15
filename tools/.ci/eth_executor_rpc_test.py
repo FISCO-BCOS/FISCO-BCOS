@@ -60,14 +60,31 @@ def load_fixture_params(fixture_dir, secret, to, sender, require_fixture=False):
     raise RuntimeError("EEST fixture found but no matching transaction entry")
 
 
-def rpc_call(url, method, params, timeout=15):
+def rpc_call(url, method, params, timeout=15, *, expected_error=None):
     resp = requests.post(url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
                          timeout=timeout)
     resp.raise_for_status()
     body = resp.json()
+    if expected_error is not None:
+        error = body.get("error", {})
+        assert (error.get("code"), error.get("message")) == expected_error, (
+            f"{method} expected {expected_error}, got {body}")
+        return None
     if "error" in body:
         raise RuntimeError(f"{method} error: {body['error']}")
     return body.get("result")
+
+
+def mine_transfer(url, tx, secret):
+    raw_tx = Account.sign_transaction(tx, secret).raw_transaction.hex()
+    tx_hash = rpc_call(url, "eth_sendRawTransaction", [raw_tx])
+    for _ in range(90):
+        time.sleep(1)
+        receipt = rpc_call(url, "eth_getTransactionReceipt", [tx_hash])
+        if receipt:
+            assert receipt["status"] == "0x1", f"transaction failed: {receipt}"
+            return receipt
+    raise RuntimeError(f"receipt for {tx_hash} not found after 90s")
 
 
 def main():
@@ -107,25 +124,10 @@ def main():
         "value": 1,
         "data": b"",
     }
-    signed = Account.sign_transaction(tx, secret)
-    raw_tx = signed.raw_transaction.hex()
-    print(f"[eth-executor] submitting raw tx {raw_tx[:66]}...")
-
-    tx_hash = rpc_call(args.rpc, "eth_sendRawTransaction", [raw_tx])
-
-    receipt = None
-    for _ in range(90):
-        time.sleep(1)
-        receipt = rpc_call(args.rpc, "eth_getTransactionReceipt", [tx_hash])
-        if receipt:
-            break
-    if not receipt:
-        raise RuntimeError("receipt not found after 90s — block was not produced/sealed")
-
+    receipt = mine_transfer(args.rpc, tx, secret)
     status = receipt.get("status")
     print(f"[eth-executor] receipt status={status} block={receipt.get('blockNumber')} "
           f"gasUsed={receipt.get('gasUsed')}")
-    assert status == "0x1", f"transaction failed: {receipt}"
 
     # Sender must have been debited (value + intrinsic gas).
     bal_after = int(rpc_call(args.rpc, "eth_getBalance", [sender, "latest"]), 16)
@@ -157,6 +159,19 @@ def main():
     est_gas = rpc_call(args.rpc, "eth_estimateGas", [call_req, "latest"])
     print(f"[eth-executor] eth_estimateGas: {est_gas}")
     assert int(est_gas, 16) >= 21000, f"eth_estimateGas too low: {est_gas}"
+
+    # Commit a second block to ensure the pool has pruned the first nonce reservation.
+    next_receipt = mine_transfer(args.rpc, {**tx, "nonce": nonce + 1}, secret)
+    assert int(next_receipt["blockNumber"], 16) > int(receipt["blockNumber"], 16)
+
+    # A distinct signed transaction with the used nonce must fail at admission.
+    # A changed value gives it a different hash from the committed transaction.
+    used_nonce_tx = Account.sign_transaction({**tx, "value": 2}, secret)
+    rpc_call(args.rpc, "eth_sendRawTransaction", [used_nonce_tx.raw_transaction.hex()],
+             expected_error=(-32000, "NonceCheckFail"))
+
+    final_receipt = mine_transfer(args.rpc, {**tx, "nonce": nonce + 2}, secret)
+    assert int(final_receipt["blockNumber"], 16) > int(next_receipt["blockNumber"], 16)
 
     print("[eth-executor] PASS: simple Ethereum value-transfer executed via RPC on "
           "executor_version=2")

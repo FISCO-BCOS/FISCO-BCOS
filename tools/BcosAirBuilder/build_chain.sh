@@ -1408,6 +1408,9 @@ generate_config_ini() {
     listen_ip=0.0.0.0
     listen_port=8545
     request_body_size_limit=10240000
+    ; node-local gas budget for eth_call and eth_estimateGas simulated transactions
+    ; Eth and Op executors enforce this cap during execution
+    ; gas_cap=50000000
     ; cors config for web3 rpc
     enable_cors=true
     cors_allow_credentials=true
@@ -1619,6 +1622,9 @@ generate_sm_config_ini() {
     listen_ip=0.0.0.0
     listen_port=8545
     request_body_size_limit=10240000
+    ; node-local gas budget for eth_call and eth_estimateGas simulated transactions
+    ; Eth and Op executors enforce this cap during execution
+    ; gas_cap=50000000
     ; cors config for web3 rpc
     enable_cors=true
     cors_allow_credentials=true

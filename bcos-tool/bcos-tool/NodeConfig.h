@@ -35,6 +35,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -76,6 +77,7 @@ public:
     constexpr static ssize_t DEFAULT_MIN_CONSENSUS_TIME_MS = 3000;
     constexpr static ssize_t DEFAULT_MAX_SEAL_TIME_MS = 600000;
     constexpr static ssize_t DEFAULT_PIPELINE_SIZE = 50;
+    constexpr static uint64_t DEFAULT_WEB3_RPC_GAS_CAP = 50'000'000;
     using Ptr = std::shared_ptr<NodeConfig>;
     NodeConfig();
 
@@ -243,6 +245,7 @@ public:
     uint32_t web3MaxBlockRange() const;
     uint32_t web3BatchRequestSizeLimit() const;
     uint32_t web3HttpBodySizeLimit() const;
+    uint64_t web3GasCap() const { return m_web3GasCap; }
     bool web3EnableCors() const;
     std::string web3CorsAllowedOrigins() const;
     std::string web3CorsAllowedMethods() const;
@@ -367,7 +370,7 @@ public:
     // storage.mpt_prune_window to be -1 or >= this value (validated in
     // validateELModeInvariants). Default 256.
     std::int64_t ethereumReorgWindow() const;
-    // EL-mode engine mempool sizing ([ethereum] mempool_capacity /
+    // Ethereum-lane (L1 and OP) engine mempool sizing ([ethereum] mempool_capacity /
     // mempool_tx_lifetime_minutes in config.ini): how many transactions the in-process
     // pool holds and how many minutes one lives before expiry. Defaults 5120 / 30.
     size_t ethereumMempoolCapacity() const;
@@ -518,6 +521,13 @@ public:
     // load config.ini before config.genesis.
     void validateELModeInvariants() const;
 
+    // Reject storage_security.enable=true on executor_version >= 1 (RocksDBStorage2 commits
+    // unencrypted rows while the legacy Ledger reads the same RocksDB through RocksDBStorage and
+    // attempts decryption). Shared by validateELModeInvariants() (config.genesis) and
+    // LedgerInitializer::build() (on-chain executor_version for upgraded v0 chains).
+    void validateStorageSecurityForExecutorVersion(
+        int executorVersion, std::string_view source = "executor.version") const;
+
 private:
     bcos::consensus::ConsensusNodeList parseConsensusNodeList(
         boost::property_tree::ptree const& _pt, std::string const& _sectionName,
@@ -658,6 +668,7 @@ private:
     uint32_t m_web3MaxBlockRange{};
     uint32_t m_web3BatchRequestSizeLimit{};
     uint32_t m_web3HttpBodySizeLimit{};
+    uint64_t m_web3GasCap = DEFAULT_WEB3_RPC_GAS_CAP;
     // cors config for web3 rpc
     bool m_web3EnableCors = true;
     std::string m_web3CorsAllowedOrigins = "*";
@@ -710,7 +721,7 @@ private:
     // [ethereum] reorg_window: EL shallow-reorg depth bound (see ethereumReorgWindow()).
     std::int64_t m_ethereumReorgWindow = 256;
     // [ethereum] mempool_capacity / mempool_tx_lifetime_minutes: engine mempool sizing
-    // (EL mode only; see ethereumMempoolCapacity()).
+    // (the L1 and OP lanes; see ethereumMempoolCapacity()).
     size_t m_ethereumMempoolCapacity = 5120;
     std::int64_t m_ethereumMempoolTxLifetimeMinutes = 30;
     size_t m_ethereumMempoolMaxTxsPerSender = 64;

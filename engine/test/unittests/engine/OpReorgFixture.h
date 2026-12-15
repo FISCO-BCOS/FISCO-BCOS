@@ -117,7 +117,7 @@ struct StubMemPool
         ++removeCalls;
     }
     template <class View, class OutputIt>
-    void seal(int64_t, View& view, OutputIt)
+    void seal(int64_t, View& view, OutputIt, bcos::u256 const&)
     {
         if (onSeal)
         {

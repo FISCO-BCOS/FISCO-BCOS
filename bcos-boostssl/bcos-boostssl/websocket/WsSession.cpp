@@ -141,6 +141,12 @@ std::size_t WsSession::writeQueueSize()
     return m_writeQueue.size();
 }
 
+bool WsSession::hasPendingWrites() const
+{
+    bcos::Guard lockGuard(x_writeQueue);
+    return m_writing.load() || !m_writeQueue.empty();
+}
+
 std::size_t WsSession::callbackQueueSize()
 {
     bcos::Guard lockGuard(x_callback);

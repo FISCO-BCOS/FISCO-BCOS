@@ -96,8 +96,9 @@ enum class Check : uint32_t
     ChainId = 1U << 10,
     SenderIsEOA = 1U << 11,
     NonceNotMax = 1U << 12,
-    /// Lower bound and queue depth from the OP head or Web3NonceChecker's cached committed
-    /// nonce on the other lanes. The proposal column drops this node-local check.
+    /// Lower bound and queue depth from the OP head or Web3NonceChecker's committed nonce on the
+    /// other lanes (cached on PBFT, read from committed state on Engine/mempool lanes). The
+    /// proposal column drops this node-local check.
     Web3NonceWindow = 1U << 13,
     InitCodeSize = 1U << 14,
     Balance = 1U << 15,

@@ -22,92 +22,54 @@
 #include <bcos-utilities/IOServicePool.h>
 #include <bcos-utilities/Timer.h>
 #include <bcos-utilities/testutils/TestPromptFixture.h>
+#include <boost/asio/post.hpp>
 #include <boost/test/unit_test.hpp>
 #include <chrono>
-#include <thread>
 
 using namespace bcos;
 using namespace bcos::consensus;
 
 namespace bcos::test
 {
-class FakeTimer : public Timer
-{
-public:
-    explicit FakeTimer(boost::asio::io_context& _ioService, uint64_t _timeout)
-      : Timer(_ioService, _timeout, "fakeTimer")
-    {}
-    ~FakeTimer() override {}
-    void setTriggerTimeout(bool _triggerTimeout) { m_triggerTimeout = _triggerTimeout; }
-    bool triggerTimeout() { return m_triggerTimeout; }
-    void registerTimeoutHandler(std::function<void()>) override {}
-
-protected:
-    // invoked everytime when it reaches the timeout
-    void run() override
-    {
-        std::cout << "### run timeout handler now" << std::endl;
-        m_triggerTimeout = true;
-    }
-
-private:
-    std::atomic_bool m_triggerTimeout = false;
-};
-
 BOOST_FIXTURE_TEST_SUITE(TimerTest, TestPromptFixture)
 
 BOOST_AUTO_TEST_CASE(testTimer)
 {
-    uint64_t timeoutInterval = 200;
-    auto ioServicePool = std::make_shared<IOServicePool>(1, "testTimer");
-    auto timer = std::make_shared<FakeTimer>(*ioServicePool->getIOService(), timeoutInterval);
-    auto startT = utcTime();
-    for (size_t i = 0; i < 4; i++)
+    constexpr auto runLimit = std::chrono::seconds(5);
+    boost::asio::io_context io;
+    size_t timeoutCalls = 0;
+    auto timer = std::make_shared<Timer>(io, 20, "testTimer");
+    timer->registerTimeoutHandler([&timeoutCalls] { ++timeoutCalls; });
+
+    // Run the timer and its callback on this thread, then inspect the completed work.
+    for (size_t expected = 1; expected <= 4; ++expected)
     {
-        timer->setTriggerTimeout(false);
-        // start the timer
         timer->start();
-        // sleep longer than the timeout to ensure the timer expires
-        startT = utcTime();
-        std::this_thread::sleep_for(std::chrono::milliseconds(timeoutInterval + 200));
-        std::cout << "#### sleep eclipse:" << utcTime() - startT;
-        // stop the timer
+        io.run_for(runLimit);
+        BOOST_REQUIRE(io.stopped());
+        BOOST_REQUIRE_EQUAL(timeoutCalls, expected);
+        io.restart();
         timer->stop();
-        // check the value
-        std::cout << "##### testTimer: index" << i << std::endl;
-        std::cout << std::endl;
-        auto eclipse = utcTime() - startT;
-        if (eclipse > timeoutInterval)
-        {
-            BOOST_CHECK(timer->triggerTimeout() == true);
-        }
     }
 
-    std::cout << std::endl;
-    std::cout << "#### case1" << std::endl;
-    timer->setTriggerTimeout(false);
-    timer->start();
-    startT = utcTime();
-    std::this_thread::sleep_for(std::chrono::milliseconds(timeoutInterval - 100));
-    std::cout << "#### sleep eclipse:" << utcTime() - startT;
-    auto eclipse = utcTime() - startT;
-    if (eclipse < timeoutInterval)
-    {
-        BOOST_CHECK(timer->triggerTimeout() == false);
-    }
-    timer->stop();
+    // Arm and cancel before the executor can dispatch the timeout.
+    timer->setTimeout(60'000);
+    boost::asio::post(io, [&timer] {
+        timer->start();
+        timer->stop();
+    });
+    io.run_for(runLimit);
+    BOOST_REQUIRE(io.stopped());
+    BOOST_CHECK_EQUAL(timeoutCalls, 4U);
 
-    std::cout << std::endl;
-    std::cout << "#### case2" << std::endl;
-    // reset the timer
-    timer->setTriggerTimeout(false);
-    timer->reset(60);
-    timer->start();
-    startT = utcTime();
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    std::cout << "#### sleep eclipse:" << utcTime() - startT;
-    BOOST_CHECK(timer->triggerTimeout() == true);
-    timer->stop();
+    io.restart();
+    boost::asio::post(io, [&timer] {
+        timer->start();
+        timer->reset(20);
+    });
+    io.run_for(runLimit);
+    BOOST_REQUIRE(io.stopped());
+    BOOST_CHECK_EQUAL(timeoutCalls, 5U);
 }
 
 BOOST_AUTO_TEST_CASE(testPBFTTimer)
