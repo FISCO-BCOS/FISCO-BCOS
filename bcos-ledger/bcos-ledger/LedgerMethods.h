@@ -242,29 +242,12 @@ task::Task<void> tag_invoke(ledger::tag_t<prewriteBlockToBuffer> /*unused*/,
         storage, blockHashOverride, writeNonces);
 
     auto txSize = std::max(block->transactionsSize(), block->transactionsMetaDataSize());
-    if (txSize == 0)
-    {
-        co_return;
-    }
-
-    auto inlineTxs = block->transactions();
     auto blockReceipts = block->receipts();
 
-    // SYS_HASH_2_RECEIPT — encoded receipts keyed by tx hash.
-    for (size_t i = 0; i < block->receiptsSize(); ++i)
-    {
-        bytes encodedReceipt;
-        blockReceipts[i]->encode(encodedReceipt);
-
-        auto txHash = blockTxs ? blockTxs->at(i)->hash() : inlineTxs[i]->hash();
-
-        storage::Entry receiptEntry;
-        receiptEntry.set(std::move(encodedReceipt));
-        co_await storage2::writeOne(storage,
-            executor_v1::StateKey{SYS_HASH_2_RECEIPT, bcos::concepts::bytebuffer::toView(txHash)},
-            std::move(receiptEntry));
-    }
-
+    // Parent-relative counters must be written even for an empty block: the legacy
+    // prewrite above already wrote the counters from the finalized backend, so an empty
+    // candidate whose parent is still pending would otherwise inherit (and overwrite its
+    // parent's state with) the finalized totals.
     if (parentTotals)
     {
         auto const failed = static_cast<int64_t>(std::ranges::count_if(
@@ -279,6 +262,28 @@ task::Task<void> tag_invoke(ledger::tag_t<prewriteBlockToBuffer> /*unused*/,
                 executor_v1::StateKey{SYS_CURRENT_STATE, SYS_KEY_TOTAL_FAILED_TRANSACTION},
                 storage::Entry{boost::lexical_cast<std::string>(parentTotals->second + failed)});
         }
+    }
+
+    if (txSize == 0)
+    {
+        co_return;
+    }
+
+    auto inlineTxs = block->transactions();
+
+    // SYS_HASH_2_RECEIPT — encoded receipts keyed by tx hash.
+    for (size_t i = 0; i < block->receiptsSize(); ++i)
+    {
+        bytes encodedReceipt;
+        blockReceipts[i]->encode(encodedReceipt);
+
+        auto txHash = blockTxs ? blockTxs->at(i)->hash() : inlineTxs[i]->hash();
+
+        storage::Entry receiptEntry;
+        receiptEntry.set(std::move(encodedReceipt));
+        co_await storage2::writeOne(storage,
+            executor_v1::StateKey{SYS_HASH_2_RECEIPT, bcos::concepts::bytebuffer::toView(txHash)},
+            std::move(receiptEntry));
     }
 
     // SYS_HASH_2_TX — every candidate writes a full copy of its transactions, so pruning

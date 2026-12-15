@@ -285,6 +285,17 @@ public:
     // the argument. Otherwise awaiting a stored Task after the original temporary is gone dangles.
     task::Task<FinalizationReport> finalizeUpTo(NodeId target)
     {
+        co_return co_await finalizeUpToWithExtraLayers(std::move(target), {});
+    }
+
+    /// Like finalizeUpTo, additionally merging @p extraLayers on top of @p target's own layers.
+    /// The extra layers participate in the same finalization WriteBatch but are NOT attached to
+    /// the tree. A failed backend merge therefore leaves no extra layer in the node, so a retry
+    /// can pass freshly prepared layers without mutating any attached, reader-visible layer.
+    /// Extra layers are ignored when @p target is already the finalized tip (empty path).
+    task::Task<FinalizationReport> finalizeUpToWithExtraLayers(
+        NodeId target, std::vector<LayerPtr> extraLayers)
+    {
         FinalizationGuard finalizeGuard(m_finalizeSemaphore);
         FinalizationReport report;
         std::vector<NodeId> path;
@@ -324,6 +335,16 @@ public:
                     BOOST_THROW_EXCEPTION(InvalidStorageFinalizationError{});
                 }
                 layers = it->second.layers;
+                if (id == target)
+                {
+                    for (auto& layer : extraLayers)
+                    {
+                        if (layer)
+                        {
+                            layers.push_back(std::move(layer));
+                        }
+                    }
+                }
 
                 auto survivors = descendantsLocked(id);
                 survivors.erase(id);
@@ -476,6 +497,8 @@ public:
         co_return report;
     }
 
+    /// NOTE: callers that keep per-node side metadata (e.g. a pending MPT delta keyed by node
+    /// id) must also release their entries for the returned/discarded ids.
     std::vector<NodeId> discardLeaf(const NodeId& id)
     {
         FinalizationGuard finalizeGuard(m_finalizeSemaphore);
@@ -497,6 +520,7 @@ public:
         return {id};
     }
 
+    /// NOTE: as with discardLeaf, external per-node side metadata is not notified.
     std::vector<NodeId> discardBranch(const NodeId& id)
     {
         FinalizationGuard finalizeGuard(m_finalizeSemaphore);

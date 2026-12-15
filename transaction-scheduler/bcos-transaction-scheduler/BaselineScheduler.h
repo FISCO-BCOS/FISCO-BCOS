@@ -146,7 +146,6 @@ private:
         /// consensus-path data flows through.
         std::optional<ledger::mpt::MPTDeltaLayer> m_mptDelta;
         std::shared_ptr<typename MultiLayerStorage::MutableStorage> m_state;
-        bool m_prewriteAttached = false;
         /// elapsed ms of this block's execution; the commit-time BlockStat prints it
         int64_t m_executeMs{-1};
     };

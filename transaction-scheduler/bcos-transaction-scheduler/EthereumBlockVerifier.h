@@ -1256,9 +1256,12 @@ public:
                             std::move(prewriteStorage))});
                 if (mptDelta)
                 {
-                    m_pending[blockHash] = PendingCommit{ethHeader.number,
-                        std::make_shared<ledger::mpt::MPTDeltaLayer>(std::move(*mptDelta)), nullptr,
-                        false};
+                    // A failed finalization leaves the candidate node in the tree. A retried
+                    // verification reuses that node, so keep the PendingCommit (delta, number)
+                    // that belongs to the layers already attached instead of replacing it.
+                    m_pending.try_emplace(blockHash,
+                        PendingCommit{ethHeader.number,
+                            std::make_shared<ledger::mpt::MPTDeltaLayer>(std::move(*mptDelta))});
                 }
             }
             if (finalize)
@@ -1453,8 +1456,7 @@ public:
         storage.attach(blockHash, parentHash, std::move(layers));
         if (delta)
         {
-            m_pending.try_emplace(
-                blockHash, PendingCommit{number, std::move(delta), nullptr, false});
+            m_pending.try_emplace(blockHash, PendingCommit{number, std::move(delta)});
         }
     }
 
@@ -1466,47 +1468,54 @@ public:
             return;
         }
         std::unique_lock commitLock(m_commitMutex);
-        m_pending.try_emplace(blockHash, PendingCommit{number, std::move(delta), nullptr, false});
+        m_pending.try_emplace(blockHash, PendingCommit{number, std::move(delta)});
     }
 
     template <class GlobalStateStorage>
     task::Task<typename GlobalStateStorage::FinalizationReport> finalizeUpTo(
-        GlobalStateStorage& globalStateStorage, bcos::crypto::HashType const& target)
+        GlobalStateStorage& globalStateStorage, bcos::crypto::HashType target)
     {
         std::unique_lock commitLock(m_commitMutex);
-        co_return co_await finalizeUpToLocked(globalStateStorage, target, commitLock);
+        co_return co_await finalizeUpToLocked(globalStateStorage, std::move(target), commitLock);
     }
 
 private:
     template <class GlobalStateStorage>
     task::Task<typename GlobalStateStorage::FinalizationReport> finalizeUpToLocked(
-        GlobalStateStorage& globalStateStorage, bcos::crypto::HashType const& target,
+        GlobalStateStorage& globalStateStorage, bcos::crypto::HashType target,
         std::unique_lock<std::mutex> const&)
     {
+        auto const path = globalStateStorage.pathTo(target);
         typename GlobalStateStorage::FinalizationReport report;
         report.finalizedTip = globalStateStorage.finalizedTip();
-        for (auto const& blockHash : globalStateStorage.pathTo(target))
+        if (path.empty())
+        {
+            co_return report;
+        }
+        // Prepare every report vector before the first durable merge. Publishing the observer
+        // after a node lands must not allocate: a throw here would leave the node finalized
+        // but its observer/pending entry un-notified, and a retry would see an empty path.
+        report.finalized.reserve(path.size());
+        // Each node is pruned at most once across the whole path, so the tree size is an upper
+        // bound on the total number of report entries.
+        report.pruned.reserve(globalStateStorage.size());
+        for (auto const& blockHash : path)
         {
             auto pending = m_pending.find(blockHash);
+            std::vector<typename GlobalStateStorage::LayerPtr> extraLayers;
             if (pending != m_pending.end())
             {
-                if (!pending->second.pruneLayer)
-                {
-                    pending->second.pruneLayer =
-                        std::make_shared<typename GlobalStateStorage::MutableStorage>();
-                }
-                auto pruneLayer =
-                    std::static_pointer_cast<typename GlobalStateStorage::MutableStorage>(
-                        pending->second.pruneLayer);
+                // Prepare pruning into a fresh, unattached layer every attempt. Passing it to
+                // finalizeUpToWithExtraLayers keeps it out of the candidate tree, so a failed
+                // merge cannot leave an attached layer that a retry would mutate while reader
+                // snapshots (or the tree's own views) may still reference it.
+                auto pruneLayer = std::make_shared<typename GlobalStateStorage::MutableStorage>();
                 co_await prepareMPTPruneRows(
                     *m_commitObserver, pending->second.number, *pending->second.delta, *pruneLayer);
-                if (!pending->second.layerAppended)
-                {
-                    globalStateStorage.appendLayer(blockHash, std::move(pruneLayer));
-                    pending->second.layerAppended = true;
-                }
+                extraLayers.emplace_back(std::move(pruneLayer));
             }
-            auto one = co_await globalStateStorage.finalizeUpTo(blockHash);
+            auto one = co_await globalStateStorage.finalizeUpToWithExtraLayers(
+                blockHash, std::move(extraLayers));
             report.finalized.insert(
                 report.finalized.end(), one.finalized.begin(), one.finalized.end());
             report.pruned.insert(report.pruned.end(), one.pruned.begin(), one.pruned.end());
@@ -1721,9 +1730,11 @@ private:
     {
         bcos::protocol::BlockNumber number;
         std::shared_ptr<const ledger::mpt::MPTDeltaLayer> delta;
-        std::shared_ptr<void> pruneLayer;
-        bool layerAppended = false;
     };
+    // Per-candidate MPT deltas. Entries are erased when the node finalizes or is reported
+    // pruned. There is no storage callback for an explicit candidate discarding: any future
+    // caller of VersionedMultiLayerStorage::discardLeaf/discardBranch must also erase the
+    // discarded ids here while holding m_commitMutex.
     std::unordered_map<bcos::crypto::HashType, PendingCommit> m_pending;
     // EL shallow-reorg window (EthereumChainRollback.h): 0 disables journaling and the
     // stale-reorg retry entirely (the default, keeping pre-Phase-3 behavior and cost);

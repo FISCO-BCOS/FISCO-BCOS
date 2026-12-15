@@ -706,21 +706,16 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
                 {
                     m_multiLayerStorage.get().initializeFinalized(parentHash);
                 }
-                if (m_multiLayerStorage.get().contains(header->hash()))
+                if (!m_multiLayerStorage.get().contains(header->hash()))
                 {
-                    if (!result->m_prewriteAttached)
-                    {
-                        m_multiLayerStorage.get().appendLayer(header->hash(), prewriteStorage);
-                        result->m_prewriteAttached = true;
-                    }
+                    m_multiLayerStorage.get().attach(header->hash(), parentHash, {result->m_state});
                 }
-                else
-                {
-                    m_multiLayerStorage.get().attach(
-                        header->hash(), parentHash, {result->m_state, prewriteStorage});
-                    result->m_prewriteAttached = true;
-                }
-                co_await m_multiLayerStorage.get().finalizeUpTo(header->hash());
+                // The prewrite (and the prune deletions it carries) stays out of the tree and
+                // is merged only by this call. A failed finalization therefore leaves no
+                // attached prewrite/prune layer that a retry would have to mutate or dedup.
+                std::vector<typename MultiLayerStorage::LayerPtr> extraLayers{prewriteStorage};
+                co_await m_multiLayerStorage.get().finalizeUpToWithExtraLayers(
+                    header->hash(), std::move(extraLayers));
             }
             else
             {

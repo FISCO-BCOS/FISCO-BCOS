@@ -54,6 +54,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <iterator>
 #include <limits>
 #include <magic_enum/magic_enum.hpp>
 #include <memory>
@@ -78,7 +79,27 @@ using EEBVMutableStorage = memory_storage::MemoryStorage<StateKey, StateValue,
 using EEBVBackendStorage = memory_storage::MemoryStorage<StateKey, StateValue,
     memory_storage::Attribute(memory_storage::ORDERED | memory_storage::CONCURRENT),
     std::hash<StateKey>>;
-using EEBVCheckpointBackend = TrivialCheckpointStorage<StateKey, StateValue, EEBVBackendStorage>;
+struct EEBVFailingBackendStorage : EEBVBackendStorage
+{
+    using Base = EEBVBackendStorage;
+    using Base::Base;
+
+    template <class... FromStorages>
+    task::Task<void> merge(FromStorages&... fromStorages)
+    {
+        ++mergeCalls;
+        if (mergeCalls == failOnMergeCall)
+        {
+            BOOST_THROW_EXCEPTION(std::runtime_error("injected finalized merge failure"));
+        }
+        co_await Base::merge(fromStorages...);
+    }
+
+    int mergeCalls = 0;
+    int failOnMergeCall = 0;
+};
+using EEBVCheckpointBackend =
+    TrivialCheckpointStorage<StateKey, StateValue, EEBVFailingBackendStorage>;
 using EEBVVersionedMultiLayerStorage =
     VersionedMultiLayerStorage<EEBVMutableStorage, void, EEBVCheckpointBackend>;
 
@@ -410,7 +431,7 @@ public:
     bcos::crypto::CryptoSuite::Ptr cryptoSuite = std::make_shared<bcos::crypto::CryptoSuite>(
         std::make_shared<bcos::crypto::Keccak256>(), nullptr, nullptr);
     bcostars::protocol::TransactionReceiptFactoryImpl receiptFactory{cryptoSuite};
-    EEBVBackendStorage backendStorage;
+    EEBVFailingBackendStorage backendStorage;
     EEBVCheckpointBackend checkpointBackend{backendStorage};
     EEBVVersionedMultiLayerStorage multiLayerStorage{checkpointBackend};
     eth::BlockHashLookup blockHashLookup;
@@ -557,6 +578,66 @@ public:
         blockFactory = bcos::test::createBlockFactory(bcos::test::createNormalCryptoSuite());
     }
 };
+
+/// A report vector that fails publication unless capacity was reserved before the durable
+/// finalization. This pins the prepare/write/onCommit boundary: the verifier wrapper must not
+/// allocate while publishing a report entry after the storage merge has landed.
+struct EEBVGuardedReportVector
+{
+    void reserve(size_t capacity)
+    {
+        values.reserve(capacity);
+        m_capacity = std::max(m_capacity, capacity);
+    }
+
+    template <class Iterator>
+    void insert(
+        std::vector<bcos::crypto::HashType>::const_iterator position, Iterator first, Iterator last)
+    {
+        auto const count = static_cast<size_t>(std::distance(first, last));
+        if (values.size() + count > m_capacity)
+        {
+            BOOST_THROW_EXCEPTION(
+                std::runtime_error("report publication allocated after finalization"));
+        }
+        values.insert(position, first, last);
+    }
+
+    auto begin() const { return values.begin(); }
+    auto end() const { return values.end(); }
+
+    std::vector<bcos::crypto::HashType> values;
+    size_t m_capacity{};
+};
+
+/// Minimal storage double for the verifier's finalization publication boundary. It exposes only
+/// the members finalizeUpToLocked touches and hands back a report whose vector refuses to grow
+/// after the "durable" merge.
+struct EEBVReportGuardStorage
+{
+    using NodeId = bcos::crypto::HashType;
+    using MutableStorage = EEBVMutableStorage;
+    using LayerPtr = std::shared_ptr<MutableStorage>;
+
+    struct FinalizationReport
+    {
+        EEBVGuardedReportVector finalized;
+        EEBVGuardedReportVector pruned;
+        NodeId finalizedTip;
+    };
+
+    std::vector<NodeId> pathTo(NodeId const& target) { return {target}; }
+    NodeId finalizedTip() const { return {}; }
+    size_t size() const { return 1; }
+
+    task::Task<FinalizationReport> finalizeUpToWithExtraLayers(NodeId target, std::vector<LayerPtr>)
+    {
+        FinalizationReport report;
+        report.finalized.values.push_back(target);
+        report.finalizedTip = target;
+        co_return report;
+    }
+};
 }  // namespace
 
 BOOST_AUTO_TEST_SUITE(EthereumBlockVerifierTest)
@@ -694,9 +775,14 @@ BOOST_FIXTURE_TEST_CASE(verifyAndCommitValidExternalBlock, EEBVFixture)
                 std::runtime_error{"legacy state-root fold must not run for executor v2"});
         };
 
-        auto result = co_await verifier.verifyAndCommit(multiLayerStorage, *fakeLedger, ethHeader,
-            parentHeader, std::vector<bcos::bytes>{raw}, std::vector<bcos::bytes>{}, forks, 1, {},
-            0, decoder, stateRootCalc, /*finalize=*/false);
+        auto runVerify =
+            [&](bool finalize) -> task::Task<scheduler_v1::EthereumBlockVerificationResult> {
+            co_return co_await verifier.verifyAndCommit(multiLayerStorage, *fakeLedger, ethHeader,
+                parentHeader, std::vector<bcos::bytes>{raw}, std::vector<bcos::bytes>{}, forks, 1,
+                {}, 0, decoder, stateRootCalc, finalize);
+        };
+
+        auto result = co_await runVerify(/*finalize=*/false);
 
         BOOST_CHECK(result.valid);
         BOOST_CHECK(result.error.empty());
@@ -705,15 +791,90 @@ BOOST_FIXTURE_TEST_CASE(verifyAndCommitValidExternalBlock, EEBVFixture)
         BOOST_CHECK_EQUAL(
             co_await EEBVReadBalance(multiLayerStorage.latestBackend(), recipient), u256(0));
 
-        auto finalized = co_await verifier.finalizeUpTo(
-            multiLayerStorage, bcos::protocol::ethHeaderHash(ethHeader));
-        BOOST_REQUIRE_EQUAL(finalized.finalized.size(), 1U);
+        auto const blockHash = bcos::protocol::ethHeaderHash(ethHeader);
+        auto const candidateLayers = multiLayerStorage.layersAt(blockHash);
+        BOOST_REQUIRE(candidateLayers);
+        auto const candidateLayerCount = candidateLayers->size();
+
+        // A failed finalization must leave the candidate's attached layers unchanged. Retrying
+        // verifyAndCommit must not reset the pending entry or append another prune layer.
+        backendStorage.failOnMergeCall = 1;
+        BOOST_CHECK_THROW(co_await runVerify(/*finalize=*/true), std::runtime_error);
+        BOOST_CHECK(multiLayerStorage.contains(blockHash));
+        BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), genesisHash);
+        auto const layersAfterFailure = multiLayerStorage.layersAt(blockHash);
+        BOOST_REQUIRE(layersAfterFailure);
+        BOOST_CHECK_EQUAL(layersAfterFailure->size(), candidateLayerCount);
+        BOOST_CHECK_EQUAL(
+            co_await EEBVReadBalance(multiLayerStorage.latestBackend(), recipient), u256(0));
+
+        backendStorage.failOnMergeCall = backendStorage.mergeCalls + 1;
+        BOOST_CHECK_THROW(co_await runVerify(/*finalize=*/true), std::runtime_error);
+        BOOST_CHECK(multiLayerStorage.contains(blockHash));
+        BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), genesisHash);
+        auto const layersAfterSecondFailure = multiLayerStorage.layersAt(blockHash);
+        BOOST_REQUIRE(layersAfterSecondFailure);
+        BOOST_CHECK_EQUAL(layersAfterSecondFailure->size(), candidateLayerCount);
+        BOOST_CHECK_EQUAL(
+            co_await EEBVReadBalance(multiLayerStorage.latestBackend(), recipient), u256(0));
+
+        auto retried = co_await runVerify(/*finalize=*/true);
+        BOOST_CHECK(retried.valid);
+        BOOST_CHECK(retried.error.empty());
+        BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), blockHash);
+        BOOST_CHECK_EQUAL(multiLayerStorage.size(), 0U);
         auto recipientBalance =
             co_await EEBVReadBalance(multiLayerStorage.latestBackend(), recipient);
         BOOST_CHECK_EQUAL(recipientBalance, u256(100));
         auto senderBalance = co_await EEBVReadBalance(multiLayerStorage.latestBackend(), sender);
         // 1 ETH - 100 value - 21000 gas * 1e9 base fee (EIP-1559).
         BOOST_CHECK_EQUAL(senderBalance, EEBVFunding - 100 - u256(21000) * u256(1000000000));
+    }());
+}
+
+// The lazy finalization wrapper must own a temporary target hash in its coroutine frame:
+// storing the Task and awaiting it later must not dereference a destroyed temporary.
+BOOST_FIXTURE_TEST_CASE(finalizeUpToOwnsTemporaryTarget, EEBVFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testEBVFinalizeTarget");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(
+            scheduler, *executor, *blockFactory);
+
+        auto const finalized = bcos::h256(300);
+        auto const target = bcos::h256(301);
+        multiLayerStorage.initializeFinalized(finalized);
+        auto layer = std::make_shared<EEBVMutableStorage>();
+        storage::Entry entry;
+        entry.set(std::string("kept"));
+        co_await storage2::writeOne(*layer, StateKey{"t", "k"}, std::move(entry));
+        multiLayerStorage.attach(target, finalized, {layer});
+
+        auto pending = verifier.finalizeUpTo(multiLayerStorage, bcos::h256(301));
+        auto report = co_await std::move(pending);
+        BOOST_REQUIRE_EQUAL(report.finalized.size(), 1U);
+        BOOST_CHECK_EQUAL(report.finalized.front(), target);
+        BOOST_CHECK_EQUAL(report.finalizedTip, target);
+    }());
+}
+
+// A report must be publishable without allocating after the durable merge. The storage double
+// throws unless the wrapper reserved every report vector before calling into it.
+BOOST_FIXTURE_TEST_CASE(finalizeReportFollowsCommitBoundary, EEBVFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testEBVReportBoundary");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(
+            scheduler, *executor, *blockFactory);
+
+        EEBVReportGuardStorage storage;
+        auto const target = bcos::h256(401);
+        auto report = co_await verifier.finalizeUpTo(storage, target);
+        BOOST_REQUIRE_EQUAL(report.finalized.values.size(), 1U);
+        BOOST_CHECK_EQUAL(report.finalized.values.front(), target);
+        BOOST_CHECK(report.pruned.values.empty());
     }());
 }
 

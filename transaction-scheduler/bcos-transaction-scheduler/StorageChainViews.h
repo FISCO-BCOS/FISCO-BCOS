@@ -31,6 +31,9 @@ concept VersionedStorage =
         storage.viewAt(id);
         storage.attach(id, id, std::move(layers));
         storage.finalizeUpTo(id);
+        storage.finalizeUpToWithExtraLayers(id, std::move(layers));
+        storage.pathTo(id);
+        storage.size();
         storage.finalizedView();
     };
 

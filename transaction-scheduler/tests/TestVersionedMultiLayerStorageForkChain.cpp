@@ -605,6 +605,35 @@ BOOST_FIXTURE_TEST_CASE(treeFailedFinalizeKeepsTreeForRetry, VersionedFailingFin
     BOOST_CHECK(!multiLayerStorage.contains(b));
 }
 
+BOOST_FIXTURE_TEST_CASE(treeExtraLayersStayOffTreeOnFailure, VersionedFailingFinalizeFixture)
+{
+    auto const finalized = h256(170);
+    auto const target = h256(171);
+    multiLayerStorage.initializeFinalized(finalized);
+    multiLayerStorage.attach(target, finalized, {layerWith("base", "base")});
+    auto const layersBefore = multiLayerStorage.layersAt(target);
+    BOOST_REQUIRE(layersBefore);
+    auto const layerCount = layersBefore->size();
+    backendStorage.failOnMergeCall = 1;
+
+    BOOST_CHECK_THROW(task::syncWait(multiLayerStorage.finalizeUpToWithExtraLayers(
+                          target, {layerWith("prune", "pruned")})),
+        std::runtime_error);
+    BOOST_CHECK(multiLayerStorage.contains(target));
+    BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), finalized);
+    auto const layersAfter = multiLayerStorage.layersAt(target);
+    BOOST_REQUIRE(layersAfter);
+    BOOST_CHECK_EQUAL(layersAfter->size(), layerCount);
+    BOOST_CHECK(!readRow(multiLayerStorage.latestBackend(), "prune").has_value());
+
+    auto retried = task::syncWait(
+        multiLayerStorage.finalizeUpToWithExtraLayers(target, {layerWith("prune", "pruned")}));
+    BOOST_REQUIRE_EQUAL(retried.finalized.size(), 1U);
+    BOOST_CHECK_EQUAL(readRow(multiLayerStorage.latestBackend(), "prune").value(), "pruned");
+    BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), target);
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 0U);
+}
+
 BOOST_FIXTURE_TEST_CASE(treeFinalizeResumesAfterSuccessfulPrefix, VersionedFailingFinalizeFixture)
 {
     auto const finalized = h256(160);
