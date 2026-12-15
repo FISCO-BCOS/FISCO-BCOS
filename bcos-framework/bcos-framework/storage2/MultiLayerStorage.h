@@ -20,6 +20,7 @@
 #pragma once
 #include "CheckpointStorage.h"
 #include "Storage.h"
+#include "StorageTreeErrors.h"
 #include "bcos-task/Trait.h"
 #include "bcos-utilities/Exceptions.h"
 #include "bcos-utilities/Overloaded.h"
@@ -47,11 +48,6 @@ DERIVE_BCOS_EXCEPTION(DuplicateMutableViewError);
 DERIVE_BCOS_EXCEPTION(NonExistsKeyIteratorError);
 DERIVE_BCOS_EXCEPTION(NotExistsMutableStorageError);
 DERIVE_BCOS_EXCEPTION(UnexceptNotExistsValue);
-DERIVE_BCOS_EXCEPTION(UnknownStorageNodeError);
-DERIVE_BCOS_EXCEPTION(StorageNodeConflictError);
-DERIVE_BCOS_EXCEPTION(StaleStorageParentError);
-DERIVE_BCOS_EXCEPTION(InvalidStorageFinalizationError);
-DERIVE_BCOS_EXCEPTION(StorageTreeInitializedError);
 
 template <class Value>
 std::optional<Value> getValue(auto& input)
@@ -510,7 +506,8 @@ public:
 template <class MutableStorageType, class CachedStorage, class BackendStorage>
     requires MutableStorageType::withLogicalDeletion &&
              CheckpointStorage<std::remove_reference_t<BackendStorage>,
-                 typename MutableStorageType::Key, typename MutableStorageType::Value>
+                 typename MutableStorageType::Key, typename MutableStorageType::Value,
+                 typename std::remove_reference_t<BackendStorage>::CheckpointName>
 class MultiLayerStorage
 {
 public:
