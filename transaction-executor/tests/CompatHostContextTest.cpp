@@ -22,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 
 using namespace bcos::task;
 using namespace bcos::storage2;
@@ -183,6 +184,64 @@ BOOST_AUTO_TEST_CASE(TE_FC_7_calldata_floor_overflow_guard_saturates)
     BOOST_CHECK_EQUAL(calcEip7623CalldataGas(hugeRef), std::numeric_limits<int64_t>::max());
 }
 
+BOOST_AUTO_TEST_CASE(TE_FC_call_state_gas)
+{
+    struct Host
+    {
+        bool fault = false;
+        int calls = 0;
+        evmc_status_code status = EVMC_SUCCESS;
+        bool hasHostFault() const { return fault; }
+        void recordHostFault(std::string) { fault = true; }
+        EVMCResult externalCall(const evmc_message&)
+        {
+            ++calls;
+            if (status == EVMC_INTERNAL_ERROR)
+            {
+                throw std::runtime_error("child host fault");
+            }
+            evmc_result result{};
+            result.status_code = status;
+            result.gas_left = 333;
+            result.state_gas = {.left = 0, .spilled = 3};
+            return EVMCResult(result);
+        }
+    } host;
+    using Interface = EVMHostInterface<Host, [](EVMCResult result) { return result; }>;
+    evmc_message message{};
+    message.state_gas = 37;
+    auto call = [&] {
+        return Interface::call(reinterpret_cast<evmc_host_context*>(&host), &message);
+    };
+    auto checkFailure = [&](evmc_status_code status) {
+        auto result = call();
+        BOOST_CHECK_EQUAL(result.status_code, status);
+        BOOST_CHECK_EQUAL(result.state_gas.left, message.state_gas);
+        BOOST_CHECK_EQUAL(result.state_gas.spilled, 0);
+        BOOST_CHECK_EQUAL(result.gas_left, status == EVMC_REVERT ? 333 : 0);
+    };
+
+    message.gas = -1;
+    checkFailure(EVMC_OUT_OF_GAS);
+    BOOST_CHECK_EQUAL(host.calls, 0);
+
+    message.gas = 1000;
+    auto success = call();
+    BOOST_CHECK_EQUAL(success.status_code, EVMC_SUCCESS);
+    BOOST_CHECK_EQUAL(success.state_gas.left, 0);
+    BOOST_CHECK_EQUAL(success.state_gas.spilled, 3);
+
+    host.status = EVMC_REVERT;
+    checkFailure(EVMC_REVERT);
+    BOOST_CHECK(!host.hasHostFault());
+    host.status = EVMC_INTERNAL_ERROR;
+    checkFailure(EVMC_INTERNAL_ERROR);
+    BOOST_CHECK(host.hasHostFault());
+    message.state_gas = 41;
+    checkFailure(EVMC_INTERNAL_ERROR);
+    BOOST_CHECK_EQUAL(host.calls, 3);
+}
+
 // R8 [HIGH] regression, nested half: a nested CREATE rejected by the auth check
 // (without bugfix_auth_check, block version < 3.17.0) must reach evmone as
 // EVMC_REVERT so the CREATE opcode pushes 0 like the 0.21-era empty
@@ -222,6 +281,12 @@ BOOST_AUTO_TEST_CASE(TE_FC_nested_rejected_create_reports_revert)
     auto result = bcos::task::syncWait(host.externalCall(createMessage));
     BOOST_CHECK_EQUAL(result.status_code, EVMC_REVERT);
     BOOST_CHECK_EQUAL(result.status, protocol::TransactionStatus::PermissionDenied);
+
+    createMessage.state_gas = 37;
+    EVMCResult rejected(host.hostInterface()->call(host.hostCtx(), &createMessage));
+    BOOST_CHECK_EQUAL(rejected.status_code, EVMC_REVERT);
+    BOOST_CHECK_EQUAL(rejected.state_gas.left, createMessage.state_gas);
+    BOOST_CHECK_EQUAL(rejected.state_gas.spilled, 0);
 }
 
 BOOST_AUTO_TEST_SUITE_END()  // CompatHostContext

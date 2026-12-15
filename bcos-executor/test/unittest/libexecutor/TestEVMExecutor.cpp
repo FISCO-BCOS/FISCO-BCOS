@@ -913,14 +913,19 @@ class ChildResponseExecutive : public TransactionExecutive
 {
 public:
     using TransactionExecutive::TransactionExecutive;
-    bool hostFault = false;
+    evmc_status_code childStatus = EVMC_SUCCESS;
 
     CallParameters::UniquePtr externalCall(CallParameters::UniquePtr) override
     {
         auto response = std::make_unique<CallParameters>(CallParameters::REVERT);
         response->status = (int32_t)bcos::protocol::TransactionStatus::RevertInstruction;
         response->message = "injected child-frame fault";
-        response->evmStatus = hostFault ? (int32_t)EVMC_INTERNAL_ERROR : 0;
+        response->evmStatus = childStatus;
+        if (childStatus == EVMC_REVERT)
+        {
+            response->gas = 333;
+            response->data = {0xab};
+        }
         return response;
     }
 };
@@ -935,10 +940,10 @@ BOOST_AUTO_TEST_CASE(childHostFaultIsCopiedToTheParentRecord)
         h256(), bcos::utcTime(), static_cast<uint32_t>(bcos::protocol::BlockVersion::V3_3_VERSION),
         false, backendStorage);
 
-    auto makeHost = [&](bool hostFault) {
+    auto makeHost = [&](evmc_status_code childStatus) {
         auto executive =
             std::make_shared<ChildResponseExecutive>(*blockContext, "aabbccddee", 100, 0);
-        executive->hostFault = hostFault;
+        executive->childStatus = childStatus;
         auto callParameters = std::make_unique<CallParameters>(CallParameters::MESSAGE);
         callParameters->receiveAddress = "aabbccddee";
         callParameters->codeAddress = "aabbccddee";
@@ -969,7 +974,7 @@ BOOST_AUTO_TEST_CASE(childHostFaultIsCopiedToTheParentRecord)
 
     // Host-fault marker: the parent records it and hands the failing status to the EVM.
     {
-        auto host = makeHost(true);
+        auto host = makeHost(EVMC_INTERNAL_ERROR);
         BOOST_CHECK(!host->hasHostFault());
         auto result = host->externalRequest(&message);
         BOOST_CHECK_EQUAL(result.status_code, EVMC_INTERNAL_ERROR);
@@ -981,9 +986,25 @@ BOOST_AUTO_TEST_CASE(childHostFaultIsCopiedToTheParentRecord)
     // Negative control: the same REVERT/revert-status shape with evmStatus 0 is a
     // deterministic child failure and must NOT become a parent host fault.
     {
-        auto host = makeHost(false);
+        auto host = makeHost(EVMC_SUCCESS);
         auto result = host->externalRequest(&message);
         BOOST_CHECK_EQUAL(result.status_code, EVMC_SUCCESS);  // evmStatus 0 == SUCCESS
+        BOOST_CHECK(!host->hasHostFault());
+    }
+
+    // Ordinary REVERT returns the child's remaining gas and data without faulting the parent.
+    for (auto stateGas : {0, 37})
+    {
+        auto host = makeHost(EVMC_REVERT);
+        message.state_gas = stateGas;
+        auto result =
+            getHostInterface()->call(reinterpret_cast<evmc_host_context*>(host.get()), &message);
+        BOOST_CHECK_EQUAL(result.status_code, EVMC_REVERT);
+        BOOST_CHECK_EQUAL(result.state_gas.left, stateGas);
+        BOOST_CHECK_EQUAL(result.state_gas.spilled, 0);
+        BOOST_CHECK_EQUAL(result.gas_left, 333);
+        BOOST_REQUIRE_EQUAL(result.output_size, 1);
+        BOOST_CHECK_EQUAL(result.output_data[0], 0xab);
         BOOST_CHECK(!host->hasHostFault());
     }
 }
@@ -1735,9 +1756,12 @@ BOOST_AUTO_TEST_CASE(negativeGasCallFailsClosedInsteadOfTerminating)
     evmc_message msg{};
     msg.kind = EVMC_CALL;
     msg.gas = -1;  // u256->int64 overflow shape the arm exists for
+    msg.state_gas = 37;
     auto result = host->call(nullptr, &msg);
     BOOST_CHECK_EQUAL(result.status_code, EVMC_OUT_OF_GAS);
     BOOST_CHECK_EQUAL(result.gas_left, 0);
+    BOOST_CHECK_EQUAL(result.state_gas.left, msg.state_gas);
+    BOOST_CHECK_EQUAL(result.state_gas.spilled, 0);
 }
 
 BOOST_AUTO_TEST_CASE(v30UnsupportedDelegateCallsPreserveFailureResult)
@@ -4261,12 +4285,20 @@ BOOST_AUTO_TEST_CASE(staticBcosPrecompileHostFaultEscapesReceiptMapping)
     auto const* fnTable = getHostInterface();
     BOOST_REQUIRE(fnTable && fnTable->call);
     BOOST_CHECK(!parent.hasHostFault());
+    message.state_gas = 37;
     auto result = fnTable->call(reinterpret_cast<evmc_host_context*>(&parent), &message);
     // Parent records the fault; the temporary EVMC_INTERNAL_ERROR must not become a
     // receipt via Unknown — throwIfHostFault is what go() uses to abort the frame.
     BOOST_CHECK_EQUAL(result.status_code, EVMC_INTERNAL_ERROR);
+    BOOST_CHECK_EQUAL(result.state_gas.left, message.state_gas);
+    BOOST_CHECK_EQUAL(result.state_gas.spilled, 0);
     BOOST_CHECK(parent.hasHostFault());
     BOOST_CHECK(parent.hostFault().find(kFaultSentinel) != std::string::npos);
+    message.state_gas = 41;
+    auto stopped = fnTable->call(reinterpret_cast<evmc_host_context*>(&parent), &message);
+    BOOST_CHECK_EQUAL(stopped.status_code, EVMC_INTERNAL_ERROR);
+    BOOST_CHECK_EQUAL(stopped.state_gas.left, message.state_gas);
+    BOOST_CHECK_EQUAL(stopped.state_gas.spilled, 0);
     BOOST_CHECK_THROW(parent.throwIfHostFault(), HostContextFault);
 }
 

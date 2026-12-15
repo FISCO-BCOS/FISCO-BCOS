@@ -28,6 +28,7 @@
 
 #include "bcos-concepts/ByteBuffer.h"
 #include "bcos-executor/src/Common.h"
+#include "bcos-executor/src/vm/EVMHostInterface.h"
 #include "bcos-framework/protocol/Exceptions.h"
 #include <evmc/evmc.h>
 #include <boost/exception/diagnostic_information.hpp>
@@ -295,41 +296,17 @@ struct EVMHostInterface
             // boundary.
             EXECUTIVE_LOG(INFO) << LOG_DESC("EVM Gas overflow")
                                 << LOG_KV("message gas:", message->gas);
-            evmc_result rejected{};
-            rejected.status_code = EVMC_OUT_OF_GAS;
-            return rejected;
+            return executor::makeHostCallResult(*message, EVMC_OUT_OF_GAS);
         }
 
         auto& hostContext = *reinterpret_cast<HostContextType*>(context);
-        // R6 F3: a frame that already recorded a host fault is about to fail — stop
-        // driving the host (and the scheduler via externalCall) at the first fault.
-        // Mirrors the v1 translateHostFault pre-check.
-        if (hostContext.hasHostFault())
-        {
-            evmc_result rejected{};
-            rejected.status_code = EVMC_INTERNAL_ERROR;
-            return rejected;
-        }
-        try
-        {
-            auto result = syncWait(hostContext.externalCall(*message));
-            evmc_result evmcResult = result;
-            result.release = nullptr;
-            return evmcResult;
-        }
-        catch (...)
-        {
-            // Only the externalCall dispatch is translated; the gas<0 refusal above
-            // never reaches here (it returns EVMC_OUT_OF_GAS before entering the VM).
-            hostContext.recordHostFault(boost::current_exception_diagnostic_information());
-            return evmc_result{.status_code = EVMC_INTERNAL_ERROR,
-                .gas_left = 0,
-                .gas_refund = 0,
-                .state_gas = {},
-                .output_data = nullptr,
-                .output_size = 0,
-                .release = nullptr};
-        }
+        return translateHostFault(
+            hostContext, executor::makeHostCallResult(*message, EVMC_INTERNAL_ERROR), [&] {
+                auto result = syncWait(hostContext.externalCall(*message));
+                evmc_result evmcResult = result;
+                result.release = nullptr;
+                return executor::makeHostCallResult(*message, evmcResult);
+            });
     }
 };
 

@@ -389,9 +389,7 @@ evmc_result call(evmc_host_context* _context, const evmc_message* _msg)
     // the fail-closed arm with a bare interface pointer).
     if (_context && reinterpret_cast<HostContext*>(_context)->hasHostFault())
     {
-        evmc_result stopped{};
-        stopped.status_code = EVMC_INTERNAL_ERROR;
-        return stopped;
+        return makeHostCallResult(*_msg, EVMC_INTERNAL_ERROR);
     }
     // gas maybe smaller than 0 since outside gas is u256 and evmc_message is
     // int64_t so gas maybe smaller than 0 in some extreme cases
@@ -399,13 +397,7 @@ evmc_result call(evmc_host_context* _context, const evmc_message* _msg)
     if (_msg->gas < 0)
     {
         EXECUTIVE_LOG(INFO) << LOG_DESC("EVM Gas overflow") << LOG_KV("cur gas", _msg->gas);
-        return evmc_result{.status_code = EVMC_OUT_OF_GAS,
-            .gas_left = 0,
-            .gas_refund = 0,
-            .state_gas = {},
-            .output_data = nullptr,
-            .output_size = 0,
-            .release = nullptr};
+        return makeHostCallResult(*_msg, EVMC_OUT_OF_GAS);
     }
 
     auto& hostContext = *reinterpret_cast<HostContext*>(_context);
@@ -418,27 +410,14 @@ evmc_result call(evmc_host_context* _context, const evmc_message* _msg)
         // Only the explicit scheduler cancellation is a deterministic revert.
         hostContext.recordHostFault(
             _e.errorMessage(), /*halting=*/_e.errorCode() != ExecuteError::DEAD_LOCK);
-        return evmc_result{.status_code = EVMC_INTERNAL_ERROR,
-            .gas_left = 0,
-            .gas_refund = 0,
-            .state_gas = {},
-            .output_data = nullptr,
-            .output_size = 0,
-            .release = nullptr};
     }
     catch (...)
     {
         // The temporary callback result must not become a transaction receipt.
         hostContext.recordHostFault(boost::current_exception_diagnostic_information(),
             /*halting=*/true);
-        return evmc_result{.status_code = EVMC_INTERNAL_ERROR,
-            .gas_left = 0,
-            .gas_refund = 0,
-            .state_gas = {},
-            .output_data = nullptr,
-            .output_size = 0,
-            .release = nullptr};
     }
+    return makeHostCallResult(*_msg, EVMC_INTERNAL_ERROR);
 }
 
 /// function table

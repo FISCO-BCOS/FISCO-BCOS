@@ -280,12 +280,7 @@ evmc_result HostContext::externalRequest(const evmc_message* _msg)
             break;
         }
 
-        evmc_result result{};
-        result.status_code = evmc_status_code(EVMC_INVALID_INSTRUCTION);
-        result.release = nullptr;  // no output to release
-        result.gas_left = 0;
-        result.gas_refund = 0;
-        result.state_gas.left = _msg->state_gas;  // ABI 19 returns unused state gas on failure.
+        auto result = makeHostCallResult(*_msg, EVMC_INVALID_INSTRUCTION);
 
         // Bugfix:
         // To compat with lower version,
@@ -313,11 +308,11 @@ evmc_result HostContext::externalRequest(const evmc_message* _msg)
 
     if (m_executive->isStaticPrecompiled(request->receiveAddress))
     {
-        return callBuiltInPrecompiled(request, false);
+        return makeHostCallResult(*_msg, callBuiltInPrecompiled(request, false));
     }
     if (m_executive->isEthereumPrecompiled(request->receiveAddress))
     {
-        return callBuiltInPrecompiled(request, true);
+        return makeHostCallResult(*_msg, callBuiltInPrecompiled(request, true));
     }
 
     request->staticCall = m_callParameters->staticCall;
@@ -377,13 +372,10 @@ evmc_result HostContext::externalRequest(const evmc_message* _msg)
     {
         status = EVMC_REVERT;
     }
-    evmc_result result{.status_code = status,
-        .gas_left = response->gas,
-        .gas_refund = 0,
-        .state_gas = {},  // evmc ABI 19 (EIP-8037); unused below Amsterdam.
-        .output_data = response->data.data(),
-        .output_size = response->data.size(),
-        .release = nullptr};  // TODO: check if the response data need to release
+    auto result = makeHostCallResult(*_msg, status);
+    result.gas_left = response->gas;
+    result.output_data = response->data.data();
+    result.output_size = response->data.size();
 
     if (features().get(ledger::Features::Flag::bugfix_event_log_order))
     {
