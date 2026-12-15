@@ -21,11 +21,12 @@ DERIVE_BCOS_EXCEPTION(TrivialCheckpointNotSupported);
 /// createCheckpoint/deleteCheckpoint are no-ops.
 ///
 /// @tparam Storage  The underlying storage type (must satisfy ReadWriteStorage)
-template <class Key, class Value, ReadWriteStorage<Key, Value> Storage>
+/// @tparam Name     The checkpoint name type (default: h256)
+template <class Key, class Value, ReadWriteStorage<Key, Value> Storage, class Name = bcos::h256>
 class TrivialCheckpointStorage
 {
 public:
-    using CheckpointName = bcos::h256;
+    using CheckpointName = Name;
 
     explicit TrivialCheckpointStorage(Storage& storage) noexcept : m_storage(storage) {}
 
