@@ -503,7 +503,8 @@ public:
 template <class MutableStorageType, class CachedStorage, class BackendStorage>
     requires MutableStorageType::withLogicalDeletion &&
              CheckpointStorage<std::remove_reference_t<BackendStorage>,
-                 typename MutableStorageType::Key, typename MutableStorageType::Value>
+                 typename MutableStorageType::Key, typename MutableStorageType::Value,
+                 typename std::remove_reference_t<BackendStorage>::CheckpointName>
 class MultiLayerStorage
 {
 public:
