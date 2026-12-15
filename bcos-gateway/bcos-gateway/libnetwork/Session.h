@@ -12,6 +12,7 @@
 #include "bcos-gateway/libnetwork/Message.h"
 #include "bcos-gateway/libnetwork/SessionCallback.h"
 #include "bcos-gateway/libnetwork/SessionFace.h"
+#include "bcos-task/Channel.h"
 #include "bcos-utilities/Common.h"
 #include "bcos-utilities/Error.h"
 #include "bcos-utilities/Overloaded.h"
@@ -106,6 +107,8 @@ public:
     // only for sessions that actually carry large messages. Must stay well above the message
     // header length so the first read can always make forward progress.
     constexpr static const std::size_t INITIAL_SESSION_RECV_BUFFER_SIZE = 16 * 1024UL;
+    constexpr static const std::size_t MAX_RECV_QUEUE_FRAMES = 1024;
+    constexpr static const std::size_t MAX_RECV_QUEUE_BYTES = 64 * 1024 * 1024UL;
 
     Session(std::shared_ptr<SocketFace> socket, Host& server,
         size_t _recvBufferSize = INITIAL_SESSION_RECV_BUFFER_SIZE, bool _forceSize = false);
@@ -128,6 +131,10 @@ public:
     template <typename ReadPolicy>
     void startWithPolicy();
     void disconnect(DisconnectReason _reason) override;
+    void cancelReceive(NetworkException _error) override;
+
+    task::Task<Message> recvMessage() override;
+    std::size_t recvQueueSize() const;
 
     task::Task<std::optional<Message>> fastSendMessage(const Message& message,
         ::ranges::any_view<bytesConstRef> payloads, Options options) override;
@@ -246,6 +253,8 @@ private:
     // drop(), which enforces that contract (post to the io_context, or inline once the network is
     // down); calling it directly from an arbitrary thread would reintroduce the original race.
     void closeSocket(DisconnectReason _reason);
+    bool isLocalResponse(const Message& _message) const;
+    void onReceiveError(NetworkException const& _error, Message _message);
 
 public:
     /// Check error code after reading and drop peer if error code.
@@ -308,6 +317,7 @@ public:
 
     std::reference_wrapper<Host> m_server;  ///< The host that owns us. Never null.
     std::shared_ptr<SocketFace> m_socket;   ///< Socket of peer's connection.
+    task::Channel<Message> m_recvChannel;
 
     tbb::concurrent_queue<Payload> m_writeQueue;
     // Single-flight flag guarding the write path: write() CASes it to true to claim the writer

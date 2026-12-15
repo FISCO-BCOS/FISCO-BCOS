@@ -546,6 +546,57 @@ bcos::gateway::Gateway::Gateway(GatewayConfig::Ptr _gatewayConfig, P2PInterface:
     m_amop(std::move(_amop)),
     m_gatewayRateLimiter(std::move(_gatewayRateLimiter))
 {
+    if (auto service = std::dynamic_pointer_cast<Service>(m_p2pInterface))
+    {
+        service->subscribeHandler(GatewayMessageType::PeerToPeerMessage,
+            [this](InboundMessage&& _inbound) -> task::Task<bool> {
+                auto self = weak_from_this().lock();
+                if (!self)
+                {
+                    co_return false;
+                }
+                task::wait([](std::shared_ptr<Gateway> _self, P2PSession::Ptr _session,
+                               Message _message) -> task::Task<void> {
+                    try
+                    {
+                        _self->onReceiveP2PMessage(
+                            NetworkException{}, std::move(_session), std::move(_message));
+                    }
+                    catch (std::exception const& e)
+                    {
+                        GATEWAY_LOG(WARNING) << LOG_DESC("detached P2P dispatch exception")
+                                             << LOG_KV("what", boost::diagnostic_information(e));
+                    }
+                    co_return;
+                }(self, std::move(_inbound.session), std::move(_inbound.message)));
+                co_return true;
+            });
+        service->subscribeHandler(GatewayMessageType::BroadcastMessage,
+            [this](InboundMessage&& _inbound) -> task::Task<bool> {
+                auto self = weak_from_this().lock();
+                if (!self)
+                {
+                    co_return false;
+                }
+                task::wait([](std::shared_ptr<Gateway> _self, P2PSession::Ptr _session,
+                               Message _message) -> task::Task<void> {
+                    try
+                    {
+                        _self->onReceiveBroadcastMessage(
+                            NetworkException{}, std::move(_session), std::move(_message));
+                    }
+                    catch (std::exception const& e)
+                    {
+                        GATEWAY_LOG(WARNING) << LOG_DESC("detached broadcast dispatch exception")
+                                             << LOG_KV("what", boost::diagnostic_information(e));
+                    }
+                    co_return;
+                }(self, std::move(_inbound.session), std::move(_inbound.message)));
+                co_return true;
+            });
+        return;
+    }
+
     m_p2pInterface->registerHandlerByMsgType(GatewayMessageType::PeerToPeerMessage,
         [this](const NetworkException& networkException, std::shared_ptr<P2PSession> p2pSession,
             Message p2pMessage) {

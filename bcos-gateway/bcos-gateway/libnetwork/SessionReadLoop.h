@@ -121,8 +121,31 @@ task::Task<void> Session::readLoop()
                     ssize_t result = message.decode(readBuffer);
                     if (result > 0)
                     {
-                        NetworkException e(P2PExceptionType::Success, "Success");
-                        onMessage(e, std::move(message));
+                        if (m_messageHandler || isLocalResponse(message))
+                        {
+                            NetworkException e(P2PExceptionType::Success, "Success");
+                            onMessage(e, std::move(message));
+                        }
+                        else
+                        {
+                            auto queueCharge = message.ownedStorageBytes();
+                            if (queueCharge > MAX_RECV_QUEUE_BYTES)
+                            {
+                                onReceiveError(NetworkException(P2PExceptionType::ProtocolError,
+                                                   "ProtocolError(recv queue budget exceeded)"),
+                                    std::move(message));
+                                drop(UserReason);
+                                co_return;
+                            }
+                            while (!m_recvChannel.push(message))
+                            {
+                                if (!co_await m_recvChannel.waitWritable(queueCharge))
+                                {
+                                    co_return;
+                                }
+                                m_lastReadTime.store(utcSteadyTime());
+                            }
+                        }
                         recvBuffer.onRead(result);
                     }
                     else if (result == 0)
@@ -136,8 +159,8 @@ task::Task<void> Session::readLoop()
                                 << LOG_KV("msgSize", message.length())
                                 << LOG_KV("allowMaxMsgSize", allowMaxMsgSize());
 
-                            onMessage(NetworkException(P2PExceptionType::ProtocolError,
-                                          "ProtocolError(msg overflow)"),
+                            onReceiveError(NetworkException(P2PExceptionType::ProtocolError,
+                                               "ProtocolError(msg overflow)"),
                                 std::move(message));
                             drop(UserReason);
                             co_return;
@@ -179,8 +202,8 @@ task::Task<void> Session::readLoop()
                         SESSION_LOG(ERROR)
                             << LOG_BADGE("readLoop") << LOG_DESC("decode message error")
                             << LOG_KV("result", result);
-                        onMessage(NetworkException(P2PExceptionType::ProtocolError,
-                                      "ProtocolError(decode msg error)"),
+                        onReceiveError(NetworkException(P2PExceptionType::ProtocolError,
+                                           "ProtocolError(decode msg error)"),
                             std::move(message));
                         drop(UserReason);
                         co_return;
@@ -190,8 +213,8 @@ task::Task<void> Session::readLoop()
                 {
                     SESSION_LOG(ERROR) << LOG_DESC("Decode message exception")
                                        << LOG_KV("message", boost::diagnostic_information(e));
-                    onMessage(NetworkException(P2PExceptionType::ProtocolError,
-                                  "ProtocolError(decode msg exception)"),
+                    onReceiveError(NetworkException(P2PExceptionType::ProtocolError,
+                                       "ProtocolError(decode msg exception)"),
                         std::move(message));
                     drop(UserReason);
                     co_return;
@@ -201,8 +224,8 @@ task::Task<void> Session::readLoop()
                     SESSION_LOG(ERROR)
                         << LOG_DESC("Decode message exception")
                         << LOG_KV("message", boost::current_exception_diagnostic_information());
-                    onMessage(NetworkException(P2PExceptionType::ProtocolError,
-                                  "ProtocolError(decode msg exception)"),
+                    onReceiveError(NetworkException(P2PExceptionType::ProtocolError,
+                                       "ProtocolError(decode msg exception)"),
                         std::move(message));
                     drop(UserReason);
                     co_return;

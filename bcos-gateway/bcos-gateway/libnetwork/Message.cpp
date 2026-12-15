@@ -656,3 +656,20 @@ const std::any& bcos::gateway::Message::extAttributes() const
 {
     return m_extAttr;
 }
+
+std::size_t bcos::gateway::P2PMessageOptions::ownedStorageBytes() const
+{
+    std::size_t result =
+        m_groupID.capacity() + m_srcNodeID.capacity() + m_dstNodeIDs.capacity() * sizeof(bytes);
+    for (auto const& nodeID : m_dstNodeIDs)
+    {
+        result += nodeID.capacity();
+    }
+    return result;
+}
+
+std::size_t bcos::gateway::Message::ownedStorageBytes() const
+{
+    return m_payload.capacity() + m_srcP2PNodeID.capacity() + m_dstP2PNodeID.capacity() +
+           m_options.ownedStorageBytes();
+}
