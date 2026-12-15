@@ -247,8 +247,8 @@ private:
     // The waiters' FIFO queue. Intrusive: the nodes are the waiters themselves, so pushing and
     // unlinking allocate nothing. constant_time_size<false> drops the size counter that this
     // container never needs. Every operation on it is performed under m_stateMutex.
-    using WaiterList = boost::intrusive::list<LockAwaitable,
-        boost::intrusive::constant_time_size<false>>;
+    using WaiterList =
+        boost::intrusive::list<LockAwaitable, boost::intrusive::constant_time_size<false>>;
     WaiterList m_waiters;
 
     void unlock() noexcept

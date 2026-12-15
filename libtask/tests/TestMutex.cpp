@@ -116,8 +116,8 @@ Task<void> lockAndCount(Mutex& mutex, std::atomic<int>& granted)
     granted.fetch_add(1, std::memory_order_relaxed);
 }
 
-Task<void> lockParkAndReport(Mutex& mutex, OneShot<int>::Ptr release,
-    std::thread::id& lockThread, std::thread::id& resumeThread)
+Task<void> lockParkAndReport(Mutex& mutex, OneShot<int>::Ptr release, std::thread::id& lockThread,
+    std::thread::id& resumeThread)
 {
     auto guard = co_await mutex.lock();
     lockThread = std::this_thread::get_id();
@@ -133,8 +133,7 @@ Task<int> lockThrowThenLock(Mutex& mutex)
         throw std::runtime_error("boom");
     }
     catch (std::runtime_error const&)
-    {
-    }
+    {}
 
     auto guard = co_await mutex.lock();
     co_return 42;
@@ -164,8 +163,7 @@ BOOST_AUTO_TEST_CASE(FifoHandoff)
 
     releaseHolder->complete(0);  // releases the holder; the queue drains inline, in FIFO order
     auto const expected = std::vector<int>{1, 2, 3};
-    BOOST_CHECK_EQUAL_COLLECTIONS(
-        order.begin(), order.end(), expected.begin(), expected.end());
+    BOOST_CHECK_EQUAL_COLLECTIONS(order.begin(), order.end(), expected.begin(), expected.end());
 }
 
 // A parked waiter whose frame is destroyed (a dropped task) must deregister: a later unlock() may
@@ -282,7 +280,7 @@ BOOST_AUTO_TEST_CASE(NoAllocationWhileParkingAndHandingOff)
 
     g_allocations.store(0);
     g_countAllocations.store(true);
-    first.start();               // parks: the queue node IS this awaiter, no allocation
+    first.start();  // parks: the queue node IS this awaiter, no allocation
     second.start();
     third.start();
     releaseHolder->complete(0);  // holder finishes, then unlock hands off three times inline
