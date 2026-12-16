@@ -127,7 +127,7 @@ public:
     }
 
     auto readSomeRaw(std::ranges::input_range auto keys, auto&&... /*args*/)
-        -> task::Task<std::vector<StorageValueType<ValueType>>>
+        -> task::Immediate<std::vector<StorageValueType<ValueType>>>
     {
         auto encodedKeys = keys | std::ranges::views::transform([&](auto&& key) {
             return encodeToBuffer(m_keyResolver, std::forward<decltype(key)>(key));
@@ -158,10 +158,10 @@ public:
                 return {m_valueResolver.decode(result.ToStringView())};
             }) |
             std::ranges::to<std::vector>();
-        co_return values;
+        return values;
     }
 
-    auto readOneRaw(auto key, auto&&... args) -> task::Task<StorageValueType<ValueType>>
+    auto readOneRaw(auto key, auto&&... args) -> task::Immediate<StorageValueType<ValueType>>
     {
         (void)sizeof...(args);
 
@@ -175,38 +175,38 @@ public:
         {
             if (status.IsNotFound())
             {
-                co_return StorageValueType<ValueType>{};
+                return StorageValueType<ValueType>{};
             }
             BOOST_THROW_EXCEPTION(
                 RocksDBException{} << bcos::Error::ErrorMessage(status.ToString()));
         }
 
-        co_return StorageValueType<ValueType>{m_valueResolver.decode(result.ToStringView())};
+        return StorageValueType<ValueType>{m_valueResolver.decode(result.ToStringView())};
     }
 
     auto readSome(std::ranges::input_range auto keys, auto&&... args)
-        -> task::Task<std::vector<std::optional<ValueType>>>
+        -> task::Immediate<std::vector<std::optional<ValueType>>>
     {
-        auto values = co_await readSomeRaw(std::move(keys), std::forward<decltype(args)>(args)...);
-        co_return std::ranges::views::transform(values,
-            [](auto&& value) -> std::optional<ValueType> {
-                if (auto* entry = std::get_if<ValueType>(std::addressof(value)))
-                {
-                    return std::make_optional(std::move(*entry));
-                }
-                return {};
-            }) |
-            std::ranges::to<std::vector>();
+        auto rawValues = readSomeRaw(std::move(keys), std::forward<decltype(args)>(args)...);
+        return std::ranges::views::transform(rawValues.value(),
+                   [](auto&& value) -> std::optional<ValueType> {
+                       if (auto* entry = std::get_if<ValueType>(std::addressof(value)))
+                       {
+                           return std::make_optional(std::move(*entry));
+                       }
+                       return {};
+                   }) |
+               std::ranges::to<std::vector>();
     }
 
-    auto readOne(auto key, auto&&... args) -> task::Task<std::optional<ValueType>>
+    auto readOne(auto key, auto&&... args) -> task::Immediate<std::optional<ValueType>>
     {
-        auto value = co_await readOneRaw(std::move(key), std::forward<decltype(args)>(args)...);
-        if (auto* typed = std::get_if<ValueType>(std::addressof(value)))
+        auto rawValue = readOneRaw(std::move(key), std::forward<decltype(args)>(args)...);
+        if (auto* typed = std::get_if<ValueType>(std::addressof(rawValue.value())))
         {
-            co_return std::optional<ValueType>{std::move(*typed)};
+            return std::optional<ValueType>{std::move(*typed)};
         }
-        co_return std::nullopt;
+        return std::optional<ValueType>{};
     }
 
     task::Immediate<void> writeSome(std::ranges::input_range auto keyValues)
@@ -285,7 +285,9 @@ public:
         return {};
     }
 
-    task::Task<void> writeToBatch(::rocksdb::WriteBatch& writeBatch) { co_return; }
+    // The empty-batch overload never suspends; the variadic overload below awaits a generic
+    // storage's range()/next(), which may suspend, so it (and merge) remains a Task.
+    task::Immediate<void> writeToBatch(::rocksdb::WriteBatch& writeBatch) { return {}; }
     task::Task<void> writeToBatch(
         ::rocksdb::WriteBatch& writeBatch, auto& storage, auto&... fromStorage)
     {

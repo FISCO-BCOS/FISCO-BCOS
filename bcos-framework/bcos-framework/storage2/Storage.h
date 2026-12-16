@@ -1,4 +1,5 @@
 #pragma once
+#include "bcos-task/Immediate.h"
 #include "bcos-task/Task.h"
 #include "bcos-task/Trait.h"
 #include <range/v3/view/indirect.hpp>
@@ -56,120 +57,77 @@ using StorageValueType = std::variant<NOT_EXISTS_TYPE, DELETED_TYPE, Value>;
 template <class Invoke>
 using ReturnType = typename task::AwaitableReturnType<Invoke>;
 
+namespace detail
+{
+template <class Return>
+inline constexpr bool kIsImmediateResult = task::IsImmediate<std::remove_cvref_t<Return>>;
+}  // namespace detail
+
 inline constexpr struct ReadSome
 {
     auto operator()(auto& storage, std::ranges::input_range auto keys, auto&&... args) const
-        -> task::Task<task::AwaitableReturnType<decltype(storage.readSome(
-            std::move(keys), std::forward<decltype(args)>(args)...))>>
+        -> decltype(storage.readSome(std::move(keys), std::forward<decltype(args)>(args)...))
         requires requires {
             storage.readSome(std::move(keys), std::forward<decltype(args)>(args)...);
         }
     {
-        co_return co_await storage.readSome(std::move(keys), std::forward<decltype(args)>(args)...);
+        return storage.readSome(std::move(keys), std::forward<decltype(args)>(args)...);
     }
 
     auto operator()(auto& storage, std::ranges::input_range auto keys, auto&&... args) const
-        -> task::Task<task::AwaitableReturnType<decltype(tag_invoke(
-            *this, storage, std::move(keys), std::forward<decltype(args)>(args)...))>>
+        -> decltype(tag_invoke(
+            *this, storage, std::move(keys), std::forward<decltype(args)>(args)...))
         requires(
             !requires { storage.readSome(std::move(keys), std::forward<decltype(args)>(args)...); })
     {
-        co_return co_await tag_invoke(
-            *this, storage, std::move(keys), std::forward<decltype(args)>(args)...);
+        return tag_invoke(*this, storage, std::move(keys), std::forward<decltype(args)>(args)...);
     }
 } readSome;
 
 inline constexpr struct WriteSome
 {
     auto operator()(auto& storage, std::ranges::input_range auto keyValues, auto&&... args) const
-        -> task::Task<task::AwaitableReturnType<decltype(storage.writeSome(
-            std::move(keyValues), std::forward<decltype(args)>(args)...))>>
+        -> decltype(storage.writeSome(std::move(keyValues), std::forward<decltype(args)>(args)...))
         requires(std::tuple_size_v<std::ranges::range_value_t<decltype(keyValues)>> >= 2) &&
                 requires {
                     storage.writeSome(std::move(keyValues), std::forward<decltype(args)>(args)...);
                 }
     {
-        using Return = decltype(storage.writeSome(
-            std::move(keyValues), std::forward<decltype(args)>(args)...));
-        if constexpr (std::is_void_v<task::AwaitableReturnType<Return>>)
-        {
-            co_await storage.writeSome(std::move(keyValues), std::forward<decltype(args)>(args)...);
-            co_return;
-        }
-        else
-        {
-            co_return co_await storage.writeSome(
-                std::move(keyValues), std::forward<decltype(args)>(args)...);
-        }
+        return storage.writeSome(std::move(keyValues), std::forward<decltype(args)>(args)...);
     }
 
     auto operator()(auto& storage, std::ranges::input_range auto keyValues, auto&&... args) const
-        -> task::Task<task::AwaitableReturnType<decltype(tag_invoke(
-            *this, storage, std::move(keyValues), std::forward<decltype(args)>(args)...))>>
+        -> decltype(tag_invoke(
+            *this, storage, std::move(keyValues), std::forward<decltype(args)>(args)...))
         requires(std::tuple_size_v<std::ranges::range_value_t<decltype(keyValues)>> >= 2) &&
                 (!requires {
                     storage.writeSome(std::move(keyValues), std::forward<decltype(args)>(args)...);
                 })
     {
-        using Return = decltype(tag_invoke(
-            *this, storage, std::move(keyValues), std::forward<decltype(args)>(args)...));
-        if constexpr (std::is_void_v<task::AwaitableReturnType<Return>>)
-        {
-            co_await tag_invoke(
-                *this, storage, std::move(keyValues), std::forward<decltype(args)>(args)...);
-            co_return;
-        }
-        else
-        {
-            co_return co_await tag_invoke(
-                *this, storage, std::move(keyValues), std::forward<decltype(args)>(args)...);
-        }
+        return tag_invoke(
+            *this, storage, std::move(keyValues), std::forward<decltype(args)>(args)...);
     }
 } writeSome;
 
 inline constexpr struct RemoveSome
 {
     auto operator()(auto& storage, std::ranges::input_range auto keys, auto&&... args) const
-        -> task::Task<task::AwaitableReturnType<decltype(storage.removeSome(
-            std::move(keys), std::forward<decltype(args)>(args)...))>>
+        -> decltype(storage.removeSome(std::move(keys), std::forward<decltype(args)>(args)...))
         requires requires {
             storage.removeSome(std::move(keys), std::forward<decltype(args)>(args)...);
         }
     {
-        using Return =
-            decltype(storage.removeSome(std::move(keys), std::forward<decltype(args)>(args)...));
-        if constexpr (std::is_void_v<task::AwaitableReturnType<Return>>)
-        {
-            co_await storage.removeSome(std::move(keys), std::forward<decltype(args)>(args)...);
-            co_return;
-        }
-        else
-        {
-            co_return co_await storage.removeSome(
-                std::move(keys), std::forward<decltype(args)>(args)...);
-        }
+        return storage.removeSome(std::move(keys), std::forward<decltype(args)>(args)...);
     }
 
     auto operator()(auto& storage, std::ranges::input_range auto keys, auto&&... args) const
-        -> task::Task<task::AwaitableReturnType<decltype(tag_invoke(
-            *this, storage, std::move(keys), std::forward<decltype(args)>(args)...))>>
+        -> decltype(tag_invoke(
+            *this, storage, std::move(keys), std::forward<decltype(args)>(args)...))
         requires(!requires {
             storage.removeSome(std::move(keys), std::forward<decltype(args)>(args)...);
         })
     {
-        using Return = decltype(tag_invoke(
-            *this, storage, std::move(keys), std::forward<decltype(args)>(args)...));
-        if constexpr (std::is_void_v<task::AwaitableReturnType<Return>>)
-        {
-            co_await tag_invoke(
-                *this, storage, std::move(keys), std::forward<decltype(args)>(args)...);
-            co_return;
-        }
-        else
-        {
-            co_return co_await tag_invoke(
-                *this, storage, std::move(keys), std::forward<decltype(args)>(args)...);
-        }
+        return tag_invoke(*this, storage, std::move(keys), std::forward<decltype(args)>(args)...);
     }
 } removeSome;
 
@@ -179,83 +137,73 @@ concept Iterator =
 inline constexpr struct Range
 {
     auto operator()(auto& storage, auto&&... args) const
-        -> task::Task<ReturnType<decltype(storage.range(std::forward<decltype(args)>(args)...))>>
+        -> decltype(storage.range(std::forward<decltype(args)>(args)...))
         requires Iterator<
             ReturnType<decltype(storage.range(std::forward<decltype(args)>(args)...))>>
     {
-        co_return co_await storage.range(std::forward<decltype(args)>(args)...);
+        return storage.range(std::forward<decltype(args)>(args)...);
     }
 } range;
 
 inline constexpr struct ReadOne
 {
     auto operator()(auto& storage, auto key, auto&&... args) const
-        -> task::Task<task::AwaitableReturnType<decltype(storage.readOne(
-            std::move(key), std::forward<decltype(args)>(args)...))>>
+        -> decltype(storage.readOne(std::move(key), std::forward<decltype(args)>(args)...))
         requires requires {
             storage.readOne(std::move(key), std::forward<decltype(args)>(args)...);
         }
     {
-        co_return co_await storage.readOne(std::move(key), std::forward<decltype(args)>(args)...);
+        return storage.readOne(std::move(key), std::forward<decltype(args)>(args)...);
     }
 
-    auto operator()(auto& storage, auto key, auto&&... args) const
-        -> task::Task<task::AwaitableReturnType<decltype(tag_invoke(
-            *this, storage, std::move(key), std::forward<decltype(args)>(args)...))>>
+    auto operator()(auto& storage, auto key, auto&&... args) const -> decltype(tag_invoke(
+        *this, storage, std::move(key), std::forward<decltype(args)>(args)...))
         requires(
             !requires { storage.readOne(std::move(key), std::forward<decltype(args)>(args)...); })
     {
-        co_return co_await tag_invoke(
-            *this, storage, std::move(key), std::forward<decltype(args)>(args)...);
+        return tag_invoke(*this, storage, std::move(key), std::forward<decltype(args)>(args)...);
     }
 } readOne;
+
+namespace detail
+{
+template <class Return>
+using BoolCpoReturn =
+    std::conditional_t<kIsImmediateResult<Return>, task::Immediate<bool>, task::Task<bool>>;
+
+// The only CPO-side coroutine left: ExistsOne's fallback changes readOne's optional<Value> result
+// into a bool. The adapter owns its arguments in its own coroutine frame.
+template <class Storage, class Key, class... Args>
+task::Task<bool> existsOneFromReadOne(Storage& storage, Key key, Args... args)
+{
+    co_return static_cast<bool>(co_await readOne(storage, std::move(key), std::move(args)...));
+}
+}  // namespace detail
 
 inline constexpr struct WriteOne
 {
     auto operator()(auto& storage, auto key, auto value, auto&&... args) const
-        -> task::Task<task::AwaitableReturnType<decltype(storage.writeOne(
-            std::move(key), std::move(value), std::forward<decltype(args)>(args)...))>>
+        -> decltype(storage.writeOne(
+            std::move(key), std::move(value), std::forward<decltype(args)>(args)...))
         requires requires {
             storage.writeOne(
                 std::move(key), std::move(value), std::forward<decltype(args)>(args)...);
         }
     {
-        using Return = decltype(storage.writeOne(
-            std::move(key), std::move(value), std::forward<decltype(args)>(args)...));
-        if constexpr (std::is_void_v<task::AwaitableReturnType<Return>>)
-        {
-            co_await storage.writeOne(
-                std::move(key), std::move(value), std::forward<decltype(args)>(args)...);
-            co_return;
-        }
-        else
-        {
-            co_return co_await storage.writeOne(
-                std::move(key), std::move(value), std::forward<decltype(args)>(args)...);
-        }
+        return storage.writeOne(
+            std::move(key), std::move(value), std::forward<decltype(args)>(args)...);
     }
 
     auto operator()(auto& storage, auto key, auto value, auto&&... args) const
-        -> task::Task<task::AwaitableReturnType<decltype(tag_invoke(*this, storage, std::move(key),
-            std::move(value), std::forward<decltype(args)>(args)...))>>
+        -> decltype(tag_invoke(*this, storage, std::move(key), std::move(value),
+            std::forward<decltype(args)>(args)...))
         requires(!requires {
             storage.writeOne(
                 std::move(key), std::move(value), std::forward<decltype(args)>(args)...);
         })
     {
-        using Return = decltype(tag_invoke(*this, storage, std::move(key), std::move(value),
-            std::forward<decltype(args)>(args)...));
-        if constexpr (std::is_void_v<task::AwaitableReturnType<Return>>)
-        {
-            co_await tag_invoke(*this, storage, std::move(key), std::move(value),
-                std::forward<decltype(args)>(args)...);
-            co_return;
-        }
-        else
-        {
-            co_return co_await tag_invoke(*this, storage, std::move(key), std::move(value),
-                std::forward<decltype(args)>(args)...);
-        }
+        return tag_invoke(*this, storage, std::move(key), std::move(value),
+            std::forward<decltype(args)>(args)...);
     }
 } writeOne;
 
@@ -266,7 +214,8 @@ inline constexpr struct WriteOneIf
     // Predicate: (Value const&) -> bool
     // Returns true if the write was performed.
     auto operator()(auto& storage, auto key, auto value, auto predicate, auto&&... args) const
-        -> task::Task<bool>
+        -> decltype(storage.writeOneIf(std::move(key), std::move(value), std::move(predicate),
+            std::forward<decltype(args)>(args)...))
         requires requires {
             storage.writeOneIf(std::move(key), std::move(value), std::move(predicate),
                 std::forward<decltype(args)>(args)...);
@@ -275,53 +224,28 @@ inline constexpr struct WriteOneIf
                                 std::forward<decltype(args)>(args)...))>,
                  bool>
     {
-        co_return co_await storage.writeOneIf(std::move(key), std::move(value),
-            std::move(predicate), std::forward<decltype(args)>(args)...);
+        return storage.writeOneIf(std::move(key), std::move(value), std::move(predicate),
+            std::forward<decltype(args)>(args)...);
     }
 } writeOneIf;
 
 inline constexpr struct RemoveOne
 {
     auto operator()(auto& storage, auto key, auto&&... args) const
-        -> task::Task<task::AwaitableReturnType<decltype(storage.removeOne(
-            std::move(key), std::forward<decltype(args)>(args)...))>>
+        -> decltype(storage.removeOne(std::move(key), std::forward<decltype(args)>(args)...))
         requires requires {
             storage.removeOne(std::move(key), std::forward<decltype(args)>(args)...);
         }
     {
-        using Return =
-            decltype(storage.removeOne(std::move(key), std::forward<decltype(args)>(args)...));
-        if constexpr (std::is_void_v<task::AwaitableReturnType<Return>>)
-        {
-            co_await storage.removeOne(std::move(key), std::forward<decltype(args)>(args)...);
-            co_return;
-        }
-        else
-        {
-            co_return co_await storage.removeOne(
-                std::move(key), std::forward<decltype(args)>(args)...);
-        }
+        return storage.removeOne(std::move(key), std::forward<decltype(args)>(args)...);
     }
 
-    auto operator()(auto& storage, auto key, auto&&... args) const
-        -> task::Task<task::AwaitableReturnType<decltype(tag_invoke(
-            *this, storage, std::move(key), std::forward<decltype(args)>(args)...))>>
+    auto operator()(auto& storage, auto key, auto&&... args) const -> decltype(tag_invoke(
+        *this, storage, std::move(key), std::forward<decltype(args)>(args)...))
         requires(
             !requires { storage.removeOne(std::move(key), std::forward<decltype(args)>(args)...); })
     {
-        using Return = decltype(tag_invoke(
-            *this, storage, std::move(key), std::forward<decltype(args)>(args)...));
-        if constexpr (std::is_void_v<task::AwaitableReturnType<Return>>)
-        {
-            co_await tag_invoke(
-                *this, storage, std::move(key), std::forward<decltype(args)>(args)...);
-            co_return;
-        }
-        else
-        {
-            co_return co_await tag_invoke(
-                *this, storage, std::move(key), std::forward<decltype(args)>(args)...);
-        }
+        return tag_invoke(*this, storage, std::move(key), std::forward<decltype(args)>(args)...);
     }
 } removeOne;
 
@@ -334,7 +258,8 @@ inline constexpr struct RemoveOneIf
     // Predicate: (Value const&) -> bool
     // Returns true if the remove was performed.
     auto operator()(auto& storage, auto key, auto predicate, auto&&... args) const
-        -> task::Task<bool>
+        -> decltype(storage.removeOneIf(
+            std::move(key), std::move(predicate), std::forward<decltype(args)>(args)...))
         requires requires {
             storage.removeOneIf(
                 std::move(key), std::move(predicate), std::forward<decltype(args)>(args)...);
@@ -342,34 +267,49 @@ inline constexpr struct RemoveOneIf
                                 std::move(predicate), std::forward<decltype(args)>(args)...))>,
                  bool>
     {
-        co_return co_await storage.removeOneIf(
+        return storage.removeOneIf(
             std::move(key), std::move(predicate), std::forward<decltype(args)>(args)...);
     }
 } removeOneIf;
 
 inline constexpr struct ExistsOne
 {
-    auto operator()(auto& storage, auto key, auto&&... args) const -> task::Task<bool>
+    auto operator()(auto& storage, auto key, auto&&... args) const
+        -> decltype(storage.existsOne(std::move(key), std::forward<decltype(args)>(args)...))
+        requires requires {
+            storage.existsOne(std::move(key), std::forward<decltype(args)>(args)...);
+        }
     {
-        if constexpr (requires {
-                          storage.existsOne(std::move(key), std::forward<decltype(args)>(args)...);
-                      })
+        return storage.existsOne(std::move(key), std::forward<decltype(args)>(args)...);
+    }
+
+    auto operator()(auto& storage, auto key, auto&&... args) const
+        -> detail::BoolCpoReturn<decltype(readOne(
+            storage, std::move(key), std::forward<decltype(args)>(args)...))>
+        requires(!requires {
+            storage.existsOne(std::move(key), std::forward<decltype(args)>(args)...);
+        }) && requires { readOne(storage, std::move(key), std::forward<decltype(args)>(args)...); }
+    {
+        using Return =
+            decltype(readOne(storage, std::move(key), std::forward<decltype(args)>(args)...));
+        if constexpr (detail::kIsImmediateResult<Return>)
         {
-            co_return co_await storage.existsOne(
-                std::move(key), std::forward<decltype(args)>(args)...);
+            auto value = readOne(storage, std::move(key), std::forward<decltype(args)>(args)...);
+            return task::Immediate<bool>{static_cast<bool>(value.value())};
         }
         else
         {
-            auto value =
-                co_await readOne(storage, std::move(key), std::forward<decltype(args)>(args)...);
-            co_return static_cast<bool>(value);
+            return detail::existsOneFromReadOne(
+                storage, std::move(key), std::forward<decltype(args)>(args)...);
         }
     }
 } existsOne;
 
 inline constexpr struct InsertIfAbsent
 {
-    auto operator()(auto& storage, auto key, auto value, auto&&... args) const -> task::Task<bool>
+    auto operator()(auto& storage, auto key, auto value, auto&&... args) const
+        -> decltype(storage.insertIfAbsent(
+            std::move(key), std::move(value), std::forward<decltype(args)>(args)...))
         requires requires {
             storage.insertIfAbsent(
                 std::move(key), std::move(value), std::forward<decltype(args)>(args)...);
@@ -379,7 +319,7 @@ inline constexpr struct InsertIfAbsent
                          std::move(key), std::move(value), std::forward<decltype(args)>(args)...))>,
                      bool>
     {
-        co_return co_await storage.insertIfAbsent(
+        return storage.insertIfAbsent(
             std::move(key), std::move(value), std::forward<decltype(args)>(args)...);
     }
 } insertIfAbsent;
@@ -387,20 +327,9 @@ inline constexpr struct InsertIfAbsent
 inline constexpr struct Merge
 {
     auto operator()(auto& toStorage, auto& fromStorage, auto&&... args) const
-        -> task::Task<task::AwaitableReturnType<decltype(toStorage.merge(
-            fromStorage, std::forward<decltype(args)>(args)...))>>
+        -> decltype(toStorage.merge(fromStorage, std::forward<decltype(args)>(args)...))
     {
-        using Return =
-            decltype(toStorage.merge(fromStorage, std::forward<decltype(args)>(args)...));
-        if constexpr (std::is_void_v<task::AwaitableReturnType<Return>>)
-        {
-            co_await toStorage.merge(fromStorage, std::forward<decltype(args)>(args)...);
-            co_return;
-        }
-        else
-        {
-            co_return co_await toStorage.merge(fromStorage, std::forward<decltype(args)>(args)...);
-        }
+        return toStorage.merge(fromStorage, std::forward<decltype(args)>(args)...);
     }
 } merge;
 
