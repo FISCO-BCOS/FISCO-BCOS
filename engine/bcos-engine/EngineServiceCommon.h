@@ -233,6 +233,22 @@ public:
     virtual ~IExternalPayloadVerifier() = default;
     virtual task::Task<ExternalPayloadResult> verifyAndCommit(
         GlobalStateStorageType& storage, ExternalPayloadBlock const& block) = 0;
+    virtual task::Task<typename GlobalStateStorageType::FinalizationReport> finalizeUpTo(
+        GlobalStateStorageType& storage, bcos::crypto::HashType const& target)
+    {
+        co_return co_await storage.finalizeUpTo(target);
+    }
+    virtual void trackPending(bcos::protocol::BlockNumber, bcos::crypto::HashType const&,
+        std::shared_ptr<const ledger::mpt::MPTDeltaLayer>)
+    {}
+    virtual void attachPending(GlobalStateStorageType& storage, bcos::protocol::BlockNumber number,
+        bcos::crypto::HashType const& blockHash, bcos::crypto::HashType const& parentHash,
+        std::vector<typename GlobalStateStorageType::LayerPtr> layers,
+        std::shared_ptr<const ledger::mpt::MPTDeltaLayer> delta)
+    {
+        storage.attach(blockHash, parentHash, std::move(layers));
+        trackPending(number, blockHash, std::move(delta));
+    }
     /// Rewind the committed chain to @p targetNumber (EL shallow reorg). Runs under the
     /// verifier's commit mutex, serialized against both commit lanes.
     virtual task::Task<ExternalRollbackResult> rollbackToCommitted(

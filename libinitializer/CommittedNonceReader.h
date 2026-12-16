@@ -25,7 +25,7 @@
 
 namespace bcos::initializer
 {
-/// Read the committed NONCE row directly from GlobalStateStorage::forkCommitted() (concurrent LRU
+/// Read the committed NONCE row directly from GlobalStateStorage::finalizedView() (concurrent LRU
 /// cache over the committed RocksDB backend, excluding in-flight pending layers). Used by non-OP
 /// mempool admission paths that lack txpool's updateNonceCache() commit hook and may advance or
 /// roll back nonces.
@@ -48,7 +48,7 @@ txvalidator::Web3NonceChecker::CommittedNonceReader makeCommittedNonceReader(
                 ethLane ? ledger::account::ethLaneAccountTableName(
                               Address{senderCopy, Address::FromBinary, Address::AcquireEqual}) :
                           ledger::account::accountTableName(toHex(senderCopy));
-            auto view = storageOwner->storage().forkCommitted();
+            auto view = storageOwner->storage().finalizedView();
             auto const entry = co_await storage2::readOne(
                 view, executor_v1::StateKeyView{table, ledger::ACCOUNT_TABLE_FIELDS::NONCE});
             if (!entry)

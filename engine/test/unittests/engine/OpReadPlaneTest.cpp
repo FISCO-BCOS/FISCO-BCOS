@@ -24,6 +24,7 @@
  * latest == finalized.
  */
 
+#include "../../../../transaction-scheduler/tests/StorageTreeTestUtils.h"
 #include "OpReorgFixture.h"
 #include <bcos-framework/engine/OpCanonicalReader.h>
 #include <bcos-framework/storage/Entry.h>
@@ -86,7 +87,7 @@ struct ReadPlaneFixture
     /// tries, MPT-only account state); Ledger::buildGenesisBlock writes it in production.
     void seedExecutorVersion()
     {
-        auto view = f.multiLayerStorage.fork();
+        auto view = f.multiLayerStorage.finalizedView();
         view.newMutable();
         bcos::storage::Entry entry;
         entry.set(bcos::storage::serialize::encode(bcos::ledger::SystemConfigEntry{
@@ -98,7 +99,7 @@ struct ReadPlaneFixture
         bcos::task::syncWait(bcos::storage2::writeOne(view,
             StateKey{bcos::ledger::SYS_TABLES, std::string(bcos::ledger::SYS_CONFIG)},
             std::move(table)));
-        bcos::task::syncWait(f.multiLayerStorage.mergeView(std::move(view)));
+        bcos::test::finalizeTreeLayer(f.multiLayerStorage, view);
     }
 
     /// Same three hooks as EngineServiceInitializer::buildOp, over the fixture's fresh

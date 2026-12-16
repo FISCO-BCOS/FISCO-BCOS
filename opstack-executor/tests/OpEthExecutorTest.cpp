@@ -161,7 +161,7 @@ BOOST_AUTO_TEST_CASE(BlockPathRequiresWiredBlockHashLookup)
         bcos::Address{kTransferTarget.bytes, sizeof(kTransferTarget.bytes)}, bcos::u256(1));
     auto const tx = buildFiscoTx(env, f.hashImpl);
 
-    auto view = f.multiLayerStorage.fork();
+    auto view = f.multiLayerStorage.finalizedView();
     view.newMutable();
     evmc::address senderEvmc{};
     std::memcpy(senderEvmc.bytes, sender.data(), sizeof(senderEvmc.bytes));
@@ -206,7 +206,7 @@ BOOST_AUTO_TEST_CASE(SixArgBlockExecutionThrows)
             bcos::Address{kTransferTarget.bytes, sizeof(kTransferTarget.bytes)}, bcos::u256(1));
     auto const tx = buildFiscoTx(env, f.hashImpl);
 
-    auto view = f.multiLayerStorage.fork();
+    auto view = f.multiLayerStorage.finalizedView();
     view.newMutable();
     bcos::ledger::LedgerConfig ledgerConfig;  // unconfigured: the call gate throws first
     opeth::OpEthExecutor executor{f.receiptFactory, opeth::OP_ECOTONE_SPEC};
@@ -240,7 +240,7 @@ BOOST_AUTO_TEST_CASE(EthCallFakeBalanceClampAndRollback)
         [tars = std::move(tars)]() mutable { return &tars; });
     tx->forceSender(sender.asBytes());
 
-    auto view = f.multiLayerStorage.fork();
+    auto view = f.multiLayerStorage.finalizedView();
     view.newMutable();
     auto ledgerConfig = ecotoneLedgerConfig();
     opeth::OpEthExecutor executor{f.receiptFactory, opeth::OP_ECOTONE_SPEC};

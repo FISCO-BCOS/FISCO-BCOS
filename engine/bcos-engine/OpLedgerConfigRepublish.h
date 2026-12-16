@@ -25,7 +25,7 @@ namespace bcos::engine
 ///     0 -- so publishing the callback's object refuses every EIP-155 envelope from the first
 ///     committed block on with -32602 "invalid chain id for signer".
 ///   * A failed read must not escape. OpScheduler invokes the notifier from inside
-///     coCommitBlock, after mergeBackStorage has already succeeded, so a throw would report an
+///     coCommitBlock, after finalizeUpTo has already succeeded, so a throw would report an
 ///     already-durable block as a failed commit and leave op-node retrying a block that is on
 ///     disk. Keeping the previous snapshot for one block is the lesser failure.
 

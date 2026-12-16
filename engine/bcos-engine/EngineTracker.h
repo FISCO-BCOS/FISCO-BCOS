@@ -76,7 +76,7 @@ struct ResolvedForkchoice
     /// +1 rule the block-producing lanes rely on; the jump still requires
     /// headCanonical, so a non-canonical head is rejected on every lane.
     bool allowCanonicalHeadJump = false;
-    /// Unfinalized-window lane (OP): the caller vouches the head EXISTS on its side — a block
+    /// Unfinalized-tree lane (OP or L1): the caller vouches the head EXISTS on its side — a block
     /// of its in-memory window or the finalized tip — and that safe/finalized were checked
     /// against that block's ancestor chain. With it set, the head may move to ANY known block:
     /// a same-height sibling (reorg), an ancestor (rewind, applied) or a descendant further

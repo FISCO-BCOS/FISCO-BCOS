@@ -340,6 +340,8 @@ task::Task<void> RBDriveChain(RBFixture& fixture, SchedulerSerialImpl& scheduler
 
     RBCheckpointBackend prodCheckpoint{fixture.backendStorage};
     RBMultiLayerStorage prodStorage{prodCheckpoint};
+    prodStorage.initializeFinalized(chain.genesisHash);
+    auto prodParent = chain.genesisHash;
 
     auto prevEthHeader = chain.genesisHeader;
     for (protocol::BlockNumber number = 1; number <= count; ++number)
@@ -368,7 +370,7 @@ task::Task<void> RBDriveChain(RBFixture& fixture, SchedulerSerialImpl& scheduler
         prodHeader.setGasLimit(u256(kGasLimit));
         prodHeader.calculateHash(*fixture.cryptoSuite->hashImpl());
 
-        auto view = prodStorage.fork();
+        auto view = prodStorage.viewAt(prodParent).value();
         view.newMutable();
         std::vector<protocol::Transaction::Ptr> txs{tx};
         auto receipts = co_await scheduler.executeBlock(
@@ -379,7 +381,6 @@ task::Task<void> RBDriveChain(RBFixture& fixture, SchedulerSerialImpl& scheduler
             receipts, txs | ::ranges::views::indirect, std::vector<bcos::bytes>{raw});
         auto stateRoot = co_await std::remove_reference_t<decltype(verifier)>::computeMptStateRoot(
             view, prevEthHeader.stateRoot, prodConfig);
-        prodStorage.pushView(std::move(view));
 
         auto ethHeader = RBBaseHeader(
             number, timestamp, bcos::protocol::ethHeaderHash(prevEthHeader), kGasLimit, baseFee);
@@ -388,6 +389,9 @@ task::Task<void> RBDriveChain(RBFixture& fixture, SchedulerSerialImpl& scheduler
         ethHeader.receiptsRoot = comp.receiptsRoot;
         ethHeader.gasUsed = comp.gasUsed;
         ethHeader.logsBloom = comp.logsBloom;
+        auto const producedHash = bcos::protocol::ethHeaderHash(ethHeader);
+        prodStorage.attach(producedHash, prodParent, {view.m_mutableStorage});
+        prodParent = producedHash;
 
         auto result = co_await verifier.verifyAndCommit(fixture.multiLayerStorage, fakeLedger,
             ethHeader, prevEthHeader, std::vector<bcos::bytes>{raw}, std::vector<bcos::bytes>{},
@@ -409,10 +413,9 @@ task::Task<void> RBDriveChain(RBFixture& fixture, SchedulerSerialImpl& scheduler
 
 BOOST_AUTO_TEST_SUITE(EthereumChainRollbackSuite)
 
-// (a) The stale-reorg retry: commit chain A1..A4, then feed the verifier a fork block B3
-// whose parent is the canonical A2 — the verifier must rewind to 2 and commit B3, all
-// inside verifyAndCommit.
-BOOST_FIXTURE_TEST_CASE(staleReorgRetryRollsBackAndCommits, RBFixture)
+// (a) A stale fork cannot use an evicted parent directly. An explicit bounded rollback
+// re-anchors the finalized root, after which the fork block verifies and commits.
+BOOST_FIXTURE_TEST_CASE(staleReorgRequiresExplicitRollbackThenCommits, RBFixture)
 {
     task::syncWait([&, this]() -> task::Task<void> {
         auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testRBStale");
@@ -450,6 +453,16 @@ BOOST_FIXTURE_TEST_CASE(staleReorgRetryRollsBackAndCommits, RBFixture)
         auto decoder = [&chain](bcos::bytes const& raw) -> protocol::Transaction::Ptr {
             return chain.rawToTx.at(raw);
         };
+        BOOST_CHECK_THROW(
+            co_await verifier.verifyAndCommit(multiLayerStorage, *fakeLedger, forkHeader,
+                chain.headers[1], std::vector<bcos::bytes>{}, std::vector<bcos::bytes>{}, forks, 1,
+                std::vector<bcos::bytes>{}, 0, decoder, stateRootCalc),
+            StaleOrOutOfOrderBlock);
+        BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(400));
+        auto rollback = co_await verifier.rollbackChain(multiLayerStorage, 2);
+        BOOST_CHECK_EQUAL(rollback.oldHead, 4);
+        BOOST_CHECK_EQUAL(rollback.newHead, 2);
+
         auto result = co_await verifier.verifyAndCommit(multiLayerStorage, *fakeLedger, forkHeader,
             chain.headers[1], std::vector<bcos::bytes>{}, std::vector<bcos::bytes>{}, forks, 1,
             std::vector<bcos::bytes>{}, 0, decoder, stateRootCalc);
@@ -489,7 +502,7 @@ BOOST_FIXTURE_TEST_CASE(staleReorgRetryRollsBackAndCommits, RBFixture)
         // must see head 3 only after the test writes the row the real ledger would. Here
         // the rollback's own write is what's stored:
         {
-            auto view = multiLayerStorage.forkCommitted();
+            auto view = multiLayerStorage.finalizedView();
             auto head = co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
             BOOST_CHECK_EQUAL(head, 2);
         }
@@ -531,7 +544,7 @@ BOOST_FIXTURE_TEST_CASE(rollbackChainRestoresAndRefuses, RBFixture)
         BOOST_CHECK_EQUAL(result.newHead, 2);
         BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(200));
         {
-            auto view = multiLayerStorage.forkCommitted();
+            auto view = multiLayerStorage.finalizedView();
             auto head = co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
             BOOST_CHECK_EQUAL(head, 2);
         }
@@ -545,7 +558,7 @@ BOOST_FIXTURE_TEST_CASE(rollbackChainRestoresAndRefuses, RBFixture)
         BOOST_CHECK_THROW(co_await verifier.rollbackChain(multiLayerStorage, 1), RollbackRefused);
         BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(200));
         {
-            auto view = multiLayerStorage.forkCommitted();
+            auto view = multiLayerStorage.finalizedView();
             auto head = co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
             BOOST_CHECK_EQUAL(head, 2);
         }
@@ -596,7 +609,7 @@ BOOST_FIXTURE_TEST_CASE(staleNonCanonicalParentStillThrows, RBFixture)
             StaleOrOutOfOrderBlock);
         BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(400));
         {
-            auto view = multiLayerStorage.forkCommitted();
+            auto view = multiLayerStorage.finalizedView();
             auto head = co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
             BOOST_CHECK_EQUAL(head, 4);
         }

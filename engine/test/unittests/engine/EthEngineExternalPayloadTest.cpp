@@ -67,10 +67,23 @@ public:
     }
 
     task::Task<engine_common::ExternalPayloadResult> verifyAndCommit(
-        RealGlobalStateStorage&, engine_common::ExternalPayloadBlock const& block) override
+        RealGlobalStateStorage& storage, engine_common::ExternalPayloadBlock const& block) override
     {
         ++calls;
         lastBlock = block;
+        if (result.outcome == engine_common::ExternalPayloadOutcome::Valid)
+        {
+            auto layer = std::make_shared<RealGlobalStateStorage::MutableStorage>();
+            auto const blockHash = protocol::ethHeaderHash(block.ethHeader);
+            auto const blockNumber = block.ethHeader.number;
+            writeHashToNumber(*layer, blockHash, blockNumber);
+            writeNumberToHash(*layer, blockNumber, blockHash);
+            storage::Entry numberEntry{std::to_string(blockNumber)};
+            co_await storage2::writeOne(*layer,
+                executor_v1::StateKey{ledger::SYS_CURRENT_STATE, ledger::SYS_KEY_CURRENT_NUMBER},
+                std::move(numberEntry));
+            storage.attach(blockHash, block.ethHeader.parentInfo.blockHash, {std::move(layer)});
+        }
         co_return result;
     }
     task::Task<engine_common::ExternalRollbackResult> rollbackToCommitted(
@@ -530,27 +543,34 @@ BOOST_FIXTURE_TEST_CASE(externalPayloadVerifierInvalidMapsToInvalid, ExternalPay
     BOOST_CHECK_EQUAL(mockVerifier->calls, 1);
 }
 
-// A committed external payload drops the sender's executed transactions from the pool: the
-// post-commit state says nonce 1, so the pooled nonce 0 goes and nonce 1 stays. Only the
-// build lane pruned before; an EL that never builds kept every executed transaction pooled
-// (and charged against the sender's per-sender cap and pending budget) until expiry.
-BOOST_FIXTURE_TEST_CASE(externalPayloadCommitDropsExecutedTransactions, ExternalPayloadFixture)
+// A candidate external payload retains its transactions for competing branches. Finalizing
+// it drops the executed nonce 0 from the pool while retaining the sender's pending nonce 1.
+BOOST_FIXTURE_TEST_CASE(
+    externalPayloadFinalizationDropsExecutedTransactions, ExternalPayloadFixture)
 {
     seedHead();
     std::string sender("ssssssssssssssssssss", 20);
     auto executed = makePoolTx(sender, 0);
     auto pending = makePoolTx(sender, 1);
     memPool.add(std::vector{executed, pending});
-    // The mock verifier commits no state; the block's effect on the account is written
-    // here as the post-commit state the prune must read.
+    // The mock verifier executes no state; the block's effect on the account is written
+    // here as the finalized state the prune must read.
     storageFixture.setNonce(sender, "1");
 
     auto request = makeExternalRequestV2(c_headHash, c_headNumber + 1);
-    // The mock answers the fixture default era for the V2 payload; the prune runs after Valid.
     auto status = task::syncWait(service.newPayload(request, 2));
     BOOST_REQUIRE(status.status == PayloadValidationStatus::Valid);
 
     auto fetched = memPool.get(std::vector{executed->hash(), pending->hash()});
+    BOOST_REQUIRE_EQUAL(fetched.size(), 2);
+    BOOST_CHECK(fetched[0]);
+    BOOST_CHECK(fetched[1]);
+
+    auto const blockHash = request.executionPayload.blockHash;
+    auto finalized = task::syncWait(
+        service.updateForkchoice(ForkchoiceState{blockHash, blockHash, blockHash}, nullptr, 2));
+    BOOST_REQUIRE(finalized.payloadStatus.status == PayloadValidationStatus::Valid);
+    fetched = memPool.get(std::vector{executed->hash(), pending->hash()});
     BOOST_REQUIRE_EQUAL(fetched.size(), 2);
     BOOST_CHECK(!fetched[0]);
     BOOST_CHECK(fetched[1]);
@@ -708,8 +728,8 @@ BOOST_FIXTURE_TEST_CASE(fcuHeadBehindTipAcceptedThenJumpsToTip, ExternalPayloadF
     BOOST_CHECK_EQUAL(*jumped.payloadStatus.latestValidHash, c_headHash);
 }
 
-// Phase 3 rewires the behind-tip case: a canonical head behind the committed tip now
-// REWINDS the chain to that head (IExternalPayloadVerifier::rollbackToCommitted), which
+// A canonical head behind the committed tip and outside the candidate tree REWINDS the
+// committed chain to that head (IExternalPayloadVerifier::rollbackToCommitted), which
 // makes it the new tip — so payloadAttributes on it start a build (geth's
 // SetCanonical-then-build) instead of failing with InvalidPayloadAttributes.
 BOOST_FIXTURE_TEST_CASE(fcuAttributesOnBehindTipHeadRewindsAndBuilds, ExternalPayloadFixture)

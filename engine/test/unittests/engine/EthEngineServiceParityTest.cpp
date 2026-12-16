@@ -336,8 +336,7 @@ BOOST_AUTO_TEST_CASE(eth_unknown_nonzero_safe_is_invalid_forkchoice)
     // BJ — known head + unresolved non-zero safe is InvalidForkchoiceState (not SYNCING).
     ServicePair pair;
     auto forkchoiceState = makeForkchoiceState();
-    pair.newStorage.setBlockNumber(forkchoiceState.headBlockHash, c_validationBlockNumber);
-    pair.newStorage.setCanonicalBlock(forkchoiceState.headBlockHash, c_validationBlockNumber);
+    pair.newStorage.setCommittedTip(forkchoiceState.headBlockHash, c_validationBlockNumber);
     BOOST_CHECK_THROW(task::syncWait(pair.fresh.updateForkchoice(forkchoiceState, nullptr, 3)),
         InvalidForkchoiceState);
 }
@@ -352,7 +351,7 @@ BOOST_AUTO_TEST_CASE(eth_resolvable_non_canonical_safe_is_invalid_forkchoice)
         h256("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")};
     auto const canonicalSafe =
         h256("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd");
-    pair.newStorage.setCanonicalBlock(forkchoice.headBlockHash, 10);
+    pair.newStorage.setCommittedTip(forkchoice.headBlockHash, 10);
     pair.newStorage.setCanonicalBlock(canonicalSafe, 8);
     pair.newStorage.setBlockNumber(forkchoice.safeBlockHash, 8);
     pair.newStorage.setCanonicalBlock(forkchoice.finalizedBlockHash, 7);
@@ -370,13 +369,14 @@ BOOST_AUTO_TEST_CASE(generic_safe_finalized_validation_matches)
         h256("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
         h256("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
         h256("0000000000000000000000000000000000000000000000000000000000000011")};
-    pair.legacyStorage.setBlockNumber(forkchoiceState.headBlockHash, c_headOrderingBlockNumber);
+    pair.legacyStorage.setCommittedTip(forkchoiceState.headBlockHash, c_headOrderingBlockNumber);
     pair.legacyStorage.setBlockNumber(forkchoiceState.safeBlockHash, c_safeOrderingBlockNumber);
-    pair.legacyStorage.setBlockNumber(
-        forkchoiceState.finalizedBlockHash, c_headOrderingBlockNumber);
-    pair.newStorage.setBlockNumber(forkchoiceState.headBlockHash, c_headOrderingBlockNumber);
+    pair.legacyStorage.setCanonicalBlock(
+        forkchoiceState.finalizedBlockHash, c_headOrderingBlockNumber - 1);
+    pair.newStorage.setCommittedTip(forkchoiceState.headBlockHash, c_headOrderingBlockNumber);
     pair.newStorage.setBlockNumber(forkchoiceState.safeBlockHash, c_safeOrderingBlockNumber);
-    pair.newStorage.setBlockNumber(forkchoiceState.finalizedBlockHash, c_headOrderingBlockNumber);
+    pair.newStorage.setCanonicalBlock(
+        forkchoiceState.finalizedBlockHash, c_headOrderingBlockNumber - 1);
 
     checkBothThrow<InvalidForkchoiceState>(
         [&] { return task::syncWait(pair.legacy.updateForkchoice(forkchoiceState, nullptr, 3)); },

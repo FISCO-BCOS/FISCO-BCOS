@@ -16,6 +16,7 @@
 #pragma once
 
 #include "MultiLayerStorage.h"
+#include "StorageTreeErrors.h"
 #include <algorithm>
 #include <concepts>
 #include <cstdint>
@@ -30,12 +31,6 @@
 
 namespace bcos::storage2
 {
-DERIVE_BCOS_EXCEPTION(UnknownStorageNodeError);
-DERIVE_BCOS_EXCEPTION(StorageNodeConflictError);
-DERIVE_BCOS_EXCEPTION(StaleStorageParentError);
-DERIVE_BCOS_EXCEPTION(InvalidStorageFinalizationError);
-DERIVE_BCOS_EXCEPTION(StorageTreeInitializedError);
-
 template <class MutableStorageType, class CachedStorage, class BackendStorage>
     requires MutableStorageType::withLogicalDeletion &&
              CheckpointStorage<std::remove_reference_t<BackendStorage>,
@@ -47,6 +42,7 @@ class VersionedMultiLayerStorage
 public:
     using Base = MultiLayerStorage<MutableStorageType, CachedStorage, BackendStorage>;
     using Base::Base;
+    using OpenedStorage = typename Base::OpenedStorage;
     using ValueType = typename Base::ValueType;
     using ViewType = typename Base::ViewType;
     using CheckpointName = typename Base::CheckpointName;
@@ -398,7 +394,7 @@ public:
                 report.finalizedTip = id;
                 report.pruned.insert(report.pruned.end(), plan.pruned.begin(), plan.pruned.end());
 
-                auto snapshot = this->forkCommittedSnapshot();
+                auto snapshot = backendSnapshot();
                 m_preFinalizeView.emplace(std::move(snapshot));
             }
 
@@ -532,6 +528,38 @@ private:
         return id == m_finalized || m_nodes.contains(id);
     }
 
+    static_assert(
+        requires(std::remove_reference_t<OpenedStorage>& storage) { storage.readSnapshot(); },
+        "VersionedMultiLayerStorage requires point-in-time backend snapshots");
+
+    ViewType backendSnapshot(ViewType* pinned = nullptr)
+    {
+        std::unique_lock mergeLock(this->m_mergeMutex);
+        auto& backend = pinned ? pinned->backendStorageRef() : this->m_latestBackend;
+        using SnapshotBackend = std::remove_reference_t<OpenedStorage>;
+        if constexpr (std::same_as<decltype(backend.readSnapshot()), SnapshotBackend>)
+        {
+            return ViewType(backend.readSnapshot());
+        }
+        else
+        {
+            return ViewType(backend);
+        }
+    }
+
+    ViewType makeLayeredView(std::vector<LayerPtr> layers, ViewType* pinned = nullptr)
+    {
+        auto view = backendSnapshot(pinned);
+        for (auto it = layers.rbegin(); it != layers.rend(); ++it)
+        {
+            if (*it)
+            {
+                view.m_immutableStorages.push_back(std::move(*it));
+            }
+        }
+        return view;
+    }
+
     std::optional<ViewType> viewAtLocked(const NodeId& id)
     {
         if (!containsLocked(id))
@@ -557,7 +585,7 @@ private:
             auto const& nodeLayers = (*it)->layers;
             layers.insert(layers.end(), nodeLayers.begin(), nodeLayers.end());
         }
-        return this->forkChainSnapshot(
+        return makeLayeredView(
             std::move(layers), m_preFinalizeView ? std::addressof(*m_preFinalizeView) : nullptr);
     }
 
@@ -594,7 +622,7 @@ private:
             auto const& nodeLayers = (*it)->layers;
             layers.insert(layers.end(), nodeLayers.begin(), nodeLayers.end());
         }
-        return this->forkChainSnapshot(std::move(layers), std::addressof(*m_retiredView));
+        return makeLayeredView(std::move(layers), std::addressof(*m_retiredView));
     }
 
     std::unordered_set<NodeId> descendantsLocked(const NodeId& id) const

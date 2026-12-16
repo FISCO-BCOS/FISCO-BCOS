@@ -227,11 +227,11 @@ SyntheticOutcome runSyntheticBlock(DualRunFixture& f, bcos::protocol::BlockHeade
     for (auto const& env : rawTxBytes)
         transactions.push_back(buildFiscoTx(env, f.hashImpl));
 
-    auto viewA = f.multiLayerStorage.fork();
+    auto viewA = f.multiLayerStorage.finalizedView();
     viewA.newMutable();
     seedAccounts(viewA, seeds, f.hashImpl);
     auto outcomeA = runExecutorPath(f, viewA, header, spec, transactions, rawTxBytes);
-    auto viewB = f.multiLayerStorage.fork();
+    auto viewB = f.multiLayerStorage.finalizedView();
     viewB.newMutable();
     seedAccounts(viewB, seeds, f.hashImpl);
     auto outcomeB = runExecutorPath(f, viewB, header, spec, transactions, rawTxBytes);

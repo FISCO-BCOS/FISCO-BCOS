@@ -53,7 +53,7 @@ void goldenRunExecutorVector(std::string const& id)
 
         // Same seeding rule as C1: the pre-state goes INTO the execution view's own mutable
         // layer (computeMptStateRoot is strictly incremental over the top mutable layer).
-        auto view = f.multiLayerStorage.fork();
+        auto view = f.multiLayerStorage.finalizedView();
         view.newMutable();
         opstack_test::seedPreStateIntoView(view, sample.vector["pre"]);
         auto outcome = runExecutorPath(f, view, *header, spec, transactions, rawTxBytes);

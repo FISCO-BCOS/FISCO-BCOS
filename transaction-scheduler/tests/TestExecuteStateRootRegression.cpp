@@ -276,10 +276,9 @@ BOOST_AUTO_TEST_CASE(executeWritesStayInViewUntilCommit)
         BOOST_CHECK_MESSAGE(!backendValue,
             std::string("row leaked into backend before commit: ").append(row.table));
     }
-    // ...but ARE readable through a fork of the multi-layer storage (they live
-    // in the pushed execution layer).
+    // ...but ARE readable through the scheduler-owned pending execution view.
     task::syncWait([&]() -> task::Task<void> {
-        auto view = multiLayerStorage.fork();
+        auto view = baselineScheduler.pendingView();
         for (const auto& row : stateRows)
         {
             auto viewValue = co_await storage2::readOne(view, StateKey{row.table, row.key});

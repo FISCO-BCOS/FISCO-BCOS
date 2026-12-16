@@ -27,6 +27,7 @@
  */
 
 #include "EthereumBlockHashLookup.h"
+#include "StorageTreeTestUtils.h"
 #include "TrivialCheckpointStorage.h"
 #include "bcos-codec/rlp/Common.h"
 #include "bcos-codec/rlp/RLPEncode.h"
@@ -262,7 +263,7 @@ task::Task<void> EERunTransfers(Scheduler& scheduler, EthereumExecutor& executor
     ledger::LedgerConfig ledgerConfig;
     ledgerConfig.setEVMCRevision(EVMC_SHANGHAI);
 
-    auto view = multiLayerStorage.fork();
+    auto view = multiLayerStorage.finalizedView();
     view.newMutable();
 
     auto transactions =
@@ -568,7 +569,7 @@ BOOST_AUTO_TEST_CASE(serialModeEquivalentToDefaultPipeline)
         // Each run executes on a fresh fork of the same committed state.
         auto run = [&](SchedulerSerialImpl& scheduler)
             -> task::Task<std::vector<protocol::TransactionReceipt::Ptr>> {
-            auto view = multiLayerStorage.fork();
+            auto view = multiLayerStorage.finalizedView();
             view.newMutable();
             co_return co_await scheduler.executeBlock(
                 view, *executor, blockHeader, transactions, ledgerConfig);
@@ -640,7 +641,7 @@ BOOST_AUTO_TEST_CASE(serialInvalidTxDoesNotAbortBlock)
         ledger::LedgerConfig ledgerConfig;
         ledgerConfig.setEVMCRevision(EVMC_SHANGHAI);
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
 
         auto transactions =
@@ -705,7 +706,7 @@ BOOST_AUTO_TEST_CASE(serialSameNonceSecondRejected)
         ledger::LedgerConfig ledgerConfig;
         ledgerConfig.setEVMCRevision(EVMC_SHANGHAI);
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
 
         auto transactions =
@@ -766,7 +767,7 @@ BOOST_AUTO_TEST_CASE(parallelSameNonceSecondRejected)
         ledger::LedgerConfig ledgerConfig;
         ledgerConfig.setEVMCRevision(EVMC_SHANGHAI);
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
 
         auto transactions =
@@ -1022,7 +1023,7 @@ BOOST_AUTO_TEST_CASE(callDryRunSkipsNonceAndGasValidation)
         tx->forceSender(bcos::bytes(std::begin(sender.bytes), std::end(sender.bytes)));
         tx->calculateHash(*cryptoSuite->hashImpl());
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         auto receipt = co_await executor->executeTransaction(
             view, blockHeader, *tx, 0, ledgerConfig, /*call=*/true);
@@ -1251,7 +1252,7 @@ BOOST_AUTO_TEST_CASE(engineServiceSealsAndExecutesRealTx)
 
         // The committed state must show the transfer executed successfully (not
         // NONCE_TOO_LOW — the seal's nonce advance must not leak into execution) and be
-        // visible in the backend after newPayload's pushView + mergeBackStorage.
+        // visible in the backend after newPayload's attach + finalization.
         auto recipientBalance =
             co_await EEReadBalance(multiLayerStorage.latestBackend(), recipient);
         BOOST_CHECK_EQUAL(recipientBalance, u256(100));
@@ -1355,18 +1356,17 @@ BOOST_AUTO_TEST_CASE(engineServiceKarstServesZeroWithdrawalsRoot)
     }());
 }
 
-// Mechanism check: writes into a forked view's mutable layer must survive
-// pushView + mergeBackStorage into the backend (the EngineService's commit path).
+// Mechanism check: writes into an execution view's mutable layer must survive
+// attach + finalization into the backend (the EngineService's commit path).
 BOOST_AUTO_TEST_CASE(viewCommitMechanism)
 {
     task::syncWait([&, this]() -> task::Task<void> {
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         storage::Entry entry;
         entry.set("42");
         co_await storage2::writeOne(view, executor_v1::StateKey{"t", "k"}, std::move(entry));
-        multiLayerStorage.pushView(std::move(view));
-        co_await multiLayerStorage.mergeBackStorage();
+        bcos::test::finalizeTreeLayer(multiLayerStorage, view);
         auto read = co_await storage2::readOne(
             multiLayerStorage.latestBackend(), executor_v1::StateKeyView{"t", "k"});
         BOOST_REQUIRE(read.has_value());
@@ -1413,7 +1413,7 @@ BOOST_AUTO_TEST_CASE(manualTxTransfersValueDirectly)
         ledger::LedgerConfig ledgerConfig;
         ledgerConfig.setEVMCRevision(EVMC_SHANGHAI);
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         std::vector<protocol::Transaction::Ptr> txs{tx};
         auto transactions =

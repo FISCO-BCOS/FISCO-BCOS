@@ -1,5 +1,6 @@
 // Copyright (C) 2026 FISCO BCOS. SPDX-License-Identifier: Apache-2.0
 #include "SharedBaselineSchedulerMock.h"
+#include "StorageTreeTestUtils.h"
 #include "bcos-framework/testutils/faker/FakeBlock.h"
 #include "bcos-protocol/TransactionSubmitResultFactoryImpl.h"
 #include "bcos-rlp-protocol/Web3Transaction.h"
@@ -282,12 +283,12 @@ BOOST_AUTO_TEST_CASE(PendingReceiptIsNotACommittedTransaction)
     receipt.encode(encoded);
     storage::Entry entry;
     entry.set(std::move(encoded));
-    auto pending = storage.fork();
+    auto pending = storage.finalizedView();
     pending.newMutable();
     task::syncWait(
         writeOne(pending, StateKey{ledger::SYS_HASH_2_RECEIPT, concepts::bytebuffer::toView(hash)},
             std::move(entry)));
-    storage.pushView(std::move(pending));
+    bcos::test::attachTreeLayer(storage, pending);
 
     auto [error, result] = trace();
     BOOST_REQUIRE(error);

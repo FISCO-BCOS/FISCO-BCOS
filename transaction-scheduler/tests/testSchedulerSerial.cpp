@@ -89,7 +89,7 @@ BOOST_AUTO_TEST_CASE(executeBlock)
             std::ranges::to<std::vector<std::unique_ptr<bcostars::protocol::TransactionImpl>>>();
 
         MockExecutorSerial executor;
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         ledger::LedgerConfig ledgerConfig;
 

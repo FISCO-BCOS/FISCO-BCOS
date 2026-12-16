@@ -24,6 +24,7 @@
 // OpEngineService::executedHeader(blockHash) after newPayload — NOT rebuildOpEthHeader(request),
 // which copies those fields from the JSON and stays green if execution is skipped.
 
+#include "../../../../transaction-scheduler/tests/StorageTreeTestUtils.h"
 #include "support/GoldenSample.h"
 #include "support/SeedPreState.h"
 
@@ -181,7 +182,7 @@ bcos::ledger::OpForkSchedule forkScheduleFor(bool jovian)
 
 void seedSysTables(MLS& multiLayerStorage)
 {
-    auto view = multiLayerStorage.fork();
+    auto view = multiLayerStorage.finalizedView();
     view.newMutable();
     constexpr std::string_view sysTables[] = {bcos::ledger::SYS_CURRENT_STATE,
         bcos::ledger::SYS_HASH_2_TX, bcos::ledger::SYS_HASH_2_NUMBER,
@@ -195,12 +196,12 @@ void seedSysTables(MLS& multiLayerStorage)
         bcos::task::syncWait(bcos::storage2::writeOne(
             view, StateKey{bcos::ledger::SYS_TABLES, std::string(table)}, std::move(e)));
     }
-    bcos::task::syncWait(multiLayerStorage.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(multiLayerStorage, view);
 }
 
 void registerVerifiedBlock(MLS& multiLayerStorage, bcos::h256 const& blockHash, int64_t number)
 {
-    auto view = multiLayerStorage.fork();
+    auto view = multiLayerStorage.finalizedView();
     view.newMutable();
     bcos::storage::Entry entry;
     entry.set(boost::lexical_cast<std::string>(number));
@@ -211,7 +212,7 @@ void registerVerifiedBlock(MLS& multiLayerStorage, bcos::h256 const& blockHash, 
     hashEntry.set(blockHash.asBytes());
     bcos::task::syncWait(bcos::storage2::writeOne(view,
         StateKey{bcos::ledger::SYS_NUMBER_2_HASH, std::to_string(number)}, std::move(hashEntry)));
-    bcos::task::syncWait(multiLayerStorage.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(multiLayerStorage, view);
 }
 
 /// Test-local mirror of the opstack-executor genesis helper (OpSchedulerTest.cpp): build the
@@ -240,8 +241,8 @@ bcos::task::Task<void> copyFlatRows(From& from, To& to)
 
 bcos::h256 computeAndPersistPreStateTrie(MLS& multiLayerStorage)
 {
-    auto readView = multiLayerStorage.fork();  // read-through to the committed backend
-    auto view = multiLayerStorage.fork();
+    auto readView = multiLayerStorage.finalizedView();  // read-through to the committed backend
+    auto view = multiLayerStorage.finalizedView();
     view.newMutable();
     bcos::task::syncWait(copyFlatRows(readView, view));
     bcos::ledger::LedgerConfig ledgerConfig;
@@ -250,7 +251,7 @@ bcos::h256 computeAndPersistPreStateTrie(MLS& multiLayerStorage)
         view, bcos::ledger::mpt::emptyRootHash(), ledgerConfig));
     bcos::ledger::mpt::ViewNodeStorage<ViewType> nodeStorage(view);
     bcos::task::syncWait(bcos::ledger::mpt::flushTrieNodes(nodeStorage, delta.newNodes));
-    bcos::task::syncWait(multiLayerStorage.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(multiLayerStorage, view);
     return delta.stateRoot;
 }
 
@@ -291,14 +292,14 @@ void registerGoldenParentHeader(MLS& multiLayerStorage,
                                   bcos::fromHex("000000003200000006"));
     bcos::bytes encoded;
     header->encode(encoded);
-    auto view = multiLayerStorage.fork();
+    auto view = multiLayerStorage.finalizedView();
     view.newMutable();
     bcos::storage::Entry entry;
     entry.set(std::move(encoded));
     bcos::task::syncWait(bcos::storage2::writeOne(view,
         StateKey{bcos::ledger::SYS_NUMBER_2_BLOCK_HEADER, std::to_string(parentNumber)},
         std::move(entry)));
-    bcos::task::syncWait(multiLayerStorage.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(multiLayerStorage, view);
 }
 
 struct OpE2eFixture

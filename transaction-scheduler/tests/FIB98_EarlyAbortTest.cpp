@@ -111,7 +111,7 @@ BOOST_AUTO_TEST_CASE(createContextsAbortsWhenHasRAWIsSet)
     task::syncWait([&, this]() -> task::Task<void> {
         CountingExecutor executor;
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
 
         constexpr int TX_COUNT = 50;

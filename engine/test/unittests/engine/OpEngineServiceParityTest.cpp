@@ -29,6 +29,7 @@
 // - EngineTracker exclusive/shared publish concurrency (op_fast_path)
 // - op-geth golden rebuild pin (vendored corpus)
 
+#include "../../../../transaction-scheduler/tests/StorageTreeTestUtils.h"
 #include "engine/bcos-engine/EngineServiceImpl.h"
 #include "engine/bcos-engine/EngineTracker.h"
 #include "engine/bcos-engine/OpEngineService.inl"
@@ -601,7 +602,7 @@ bcos::protocol::BlockFactory::Ptr makeBlockFactory()
 
 void registerVerifiedBlock(MLS& multiLayerStorage, bcos::h256 const& blockHash, int64_t number)
 {
-    auto view = multiLayerStorage.fork();
+    auto view = multiLayerStorage.finalizedView();
     view.newMutable();
     bcos::storage::Entry entry;
     entry.set(boost::lexical_cast<std::string>(number));
@@ -612,31 +613,31 @@ void registerVerifiedBlock(MLS& multiLayerStorage, bcos::h256 const& blockHash, 
     hashEntry.set(blockHash.asBytes());
     bcos::task::syncWait(bcos::storage2::writeOne(view,
         StateKey{bcos::ledger::SYS_NUMBER_2_HASH, std::to_string(number)}, std::move(hashEntry)));
-    bcos::task::syncWait(multiLayerStorage.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(multiLayerStorage, view);
 }
 
 void registerHashToNumberOnly(MLS& multiLayerStorage, bcos::h256 const& blockHash, int64_t number)
 {
-    auto view = multiLayerStorage.fork();
+    auto view = multiLayerStorage.finalizedView();
     view.newMutable();
     bcos::storage::Entry entry;
     entry.set(boost::lexical_cast<std::string>(number));
     bcos::task::syncWait(bcos::storage2::writeOne(view,
         StateKey{bcos::ledger::SYS_HASH_2_NUMBER, bcos::concepts::bytebuffer::toView(blockHash)},
         std::move(entry)));
-    bcos::task::syncWait(multiLayerStorage.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(multiLayerStorage, view);
 }
 
 void registerCurrentBlockNumber(MLS& multiLayerStorage, int64_t number)
 {
-    auto view = multiLayerStorage.fork();
+    auto view = multiLayerStorage.finalizedView();
     view.newMutable();
     bcos::storage::Entry entry;
     entry.set(boost::lexical_cast<std::string>(number));
     bcos::task::syncWait(bcos::storage2::writeOne(view,
         StateKey{bcos::ledger::SYS_CURRENT_STATE, bcos::ledger::SYS_KEY_CURRENT_NUMBER},
         std::move(entry)));
-    bcos::task::syncWait(multiLayerStorage.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(multiLayerStorage, view);
 }
 
 bcos::protocol::BlockHeader::Ptr registerParentHeader(MLS& multiLayerStorage,
@@ -651,14 +652,14 @@ bcos::protocol::BlockHeader::Ptr registerParentHeader(MLS& multiLayerStorage,
     header->setBaseFee(bcos::u256(1'000'000'000));
     bcos::bytes encoded;
     header->encode(encoded);
-    auto view = multiLayerStorage.fork();
+    auto view = multiLayerStorage.finalizedView();
     view.newMutable();
     bcos::storage::Entry entry;
     entry.set(std::move(encoded));
     bcos::task::syncWait(bcos::storage2::writeOne(view,
         StateKey{bcos::ledger::SYS_NUMBER_2_BLOCK_HEADER, std::to_string(number)},
         std::move(entry)));
-    bcos::task::syncWait(multiLayerStorage.mergeView(std::move(view)));
+    bcos::test::finalizeTreeLayer(multiLayerStorage, view);
     return header;
 }
 
@@ -905,11 +906,13 @@ BOOST_AUTO_TEST_CASE(op_safe_above_head_matches_eth_legacy)
     registerVerifiedBlock(
         pair.legacyStorage, forkchoiceState.safeBlockHash, c_safeOrderingBlockNumber);
     registerVerifiedBlock(
-        pair.legacyStorage, forkchoiceState.finalizedBlockHash, c_headOrderingBlockNumber);
+        pair.legacyStorage, forkchoiceState.finalizedBlockHash, c_headOrderingBlockNumber - 1);
     registerVerifiedBlock(pair.opStorage, forkchoiceState.headBlockHash, c_headOrderingBlockNumber);
     registerVerifiedBlock(pair.opStorage, forkchoiceState.safeBlockHash, c_safeOrderingBlockNumber);
     registerVerifiedBlock(
-        pair.opStorage, forkchoiceState.finalizedBlockHash, c_headOrderingBlockNumber);
+        pair.opStorage, forkchoiceState.finalizedBlockHash, c_headOrderingBlockNumber - 1);
+    registerCurrentBlockNumber(pair.legacyStorage, c_headOrderingBlockNumber);
+    registerCurrentBlockNumber(pair.opStorage, c_headOrderingBlockNumber);
     checkBothExceptionMessages<bcos::engine::InvalidForkchoiceState>(
         [&] {
             return bcos::task::syncWait(pair.legacy.updateForkchoice(forkchoiceState, nullptr, 3));
@@ -935,6 +938,8 @@ BOOST_AUTO_TEST_CASE(op_finalized_above_head_matches_eth_legacy)
     registerVerifiedBlock(pair.opStorage, forkchoiceState.safeBlockHash, c_headOrderingBlockNumber);
     registerVerifiedBlock(
         pair.opStorage, forkchoiceState.finalizedBlockHash, c_safeOrderingBlockNumber);
+    registerCurrentBlockNumber(pair.legacyStorage, c_headOrderingBlockNumber);
+    registerCurrentBlockNumber(pair.opStorage, c_headOrderingBlockNumber);
     checkBothExceptionMessages<bcos::engine::InvalidForkchoiceState>(
         [&] {
             return bcos::task::syncWait(pair.legacy.updateForkchoice(forkchoiceState, nullptr, 3));
@@ -961,6 +966,8 @@ BOOST_AUTO_TEST_CASE(op_finalized_above_safe_matches_eth_legacy)
     registerVerifiedBlock(pair.opStorage, forkchoiceState.safeBlockHash, c_headOrderingBlockNumber);
     registerVerifiedBlock(
         pair.opStorage, forkchoiceState.finalizedBlockHash, c_safeOrderingBlockNumber);
+    registerCurrentBlockNumber(pair.legacyStorage, c_finalizedOrderingBlockNumber);
+    registerCurrentBlockNumber(pair.opStorage, c_finalizedOrderingBlockNumber);
     checkBothExceptionMessages<bcos::engine::InvalidForkchoiceState>(
         [&] {
             return bcos::task::syncWait(pair.legacy.updateForkchoice(forkchoiceState, nullptr, 3));

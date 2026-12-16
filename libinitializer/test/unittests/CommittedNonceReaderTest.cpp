@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "libinitializer/CommittedNonceReader.h"
+#include "../../../transaction-scheduler/tests/StorageTreeTestUtils.h"
 #include "libinitializer/GlobalStateStorageInitializer.h"
 #include <bcos-framework/executor/PrecompiledTypeDef.h>
 #include <bcos-framework/ledger/EVMAccount.h>
@@ -52,7 +53,7 @@ struct CommittedNonceReaderFixture
         entry.set(value);
         task::syncWait(storage2::writeOne(batch,
             executor_v1::StateKey{table, ledger::ACCOUNT_TABLE_FIELDS::NONCE}, std::move(entry)));
-        task::syncWait(storageOwner->storage().mergeToBackends(batch));
+        task::syncWait(storageOwner->storage().mergeFinalized(batch));
     }
 
     void removeCommittedNonce(std::string const& table)
@@ -60,7 +61,7 @@ struct CommittedNonceReaderFixture
         initializer::GlobalStateMutableStorage batch;
         task::syncWait(storage2::removeOne(
             batch, executor_v1::StateKey{table, ledger::ACCOUNT_TABLE_FIELDS::NONCE}));
-        task::syncWait(storageOwner->storage().mergeToBackends(batch));
+        task::syncWait(storageOwner->storage().mergeFinalized(batch));
     }
 };
 }  // namespace
@@ -89,21 +90,21 @@ BOOST_AUTO_TEST_CASE(followsCommittedAdvancesIgnoresPendingAndHandlesRollbacks)
     auto const committed = task::syncWait(read(sender));
     BOOST_REQUIRE(committed.has_value());
     BOOST_CHECK_EQUAL(*committed, 10);
-    // mergeToBackends populates the concurrent LRU cache in lockstep with the backend.
+    // mergeFinalized populates the concurrent LRU cache in lockstep with the backend.
     auto const cached = task::syncWait(storageOwner->storage().readCacheLayer(
         executor_v1::StateKey{table, ledger::ACCOUNT_TABLE_FIELDS::NONCE}));
     BOOST_REQUIRE(cached.has_value());
     BOOST_CHECK_EQUAL(cached->get(), "10");
 
-    // In-flight uncommitted writes stay invisible to forkCommitted().
-    auto pendingView = storageOwner->storage().fork();
+    // In-flight uncommitted writes stay invisible to finalizedView().
+    auto pendingView = storageOwner->storage().finalizedView();
     pendingView.newMutable();
     storage::Entry pendingEntry;
     pendingEntry.set("15");
     task::syncWait(storage2::writeOne(pendingView,
         executor_v1::StateKey{table, ledger::ACCOUNT_TABLE_FIELDS::NONCE},
         std::move(pendingEntry)));
-    storageOwner->storage().pushView(std::move(pendingView));
+    bcos::test::attachTreeLayer(storageOwner->storage(), pendingView);
     auto const withPending = task::syncWait(read(sender));
     BOOST_REQUIRE(withPending.has_value());
     BOOST_CHECK_EQUAL(*withPending, 10);

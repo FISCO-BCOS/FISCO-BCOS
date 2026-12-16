@@ -34,7 +34,7 @@ namespace bcos::single_consensus
 ///   engineService.newPayload(request)                        // execute + commit to storage
 ///
 /// The EngineService owns the mempool (remove/seal), the EVM scheduler and the storage commit
-/// (pushView + mergeBackStorage), so this driver holds no scheduler/mempool dependency. It
+/// (attach + finalizeUpTo), so this driver holds no scheduler/mempool dependency. It
 /// only resolves the initial head from the ledger once at startup and then tracks the head
 /// itself, exactly like a real consensus layer tracks its own fork choice.
 ///
