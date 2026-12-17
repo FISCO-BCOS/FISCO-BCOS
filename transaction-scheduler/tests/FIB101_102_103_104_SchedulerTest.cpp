@@ -42,6 +42,7 @@
 #include <fakeit.hpp>
 #include <future>
 #include <regex>
+#include <stdexcept>
 
 #include "bcos-protocol/TransactionSubmitResultFactoryImpl.h"
 
@@ -264,6 +265,45 @@ BOOST_AUTO_TEST_CASE(consecutiveParentLinkedExecutesCommitInOrder)
     commitHeader(header1);
     commitHeader(header2);
     BOOST_CHECK_EQUAL(multiLayerStorage.size(), 0U);
+}
+
+// F8: an enqueue failure after execution must not leave a candidate node attached.
+BOOST_AUTO_TEST_CASE(resultEnqueueFailureDoesNotAttachCandidate)
+{
+    auto makeBlock = [&] {
+        auto block = std::make_shared<bcostars::protocol::BlockImpl>();
+        auto header = block->blockHeader();
+        header->setNumber(300);
+        header->setVersion(200);
+        header->calculateHash(*hashImpl);
+        bytes input;
+        block->appendTransaction(
+            transactionFactory->createTransaction(0, "to", input, "300", 100, "chain", "group", 0));
+        writeBlock(block);
+        return block;
+    };
+
+    baselineScheduler.setTestBeforeResultEnqueueHook(
+        [] { BOOST_THROW_EXCEPTION(std::runtime_error{"injected enqueue failure"}); });
+    auto failedBlock = makeBlock();
+    Error::Ptr error;
+    baselineScheduler.executeBlock(failedBlock, false,
+        [&](Error::Ptr err, protocol::BlockHeader::Ptr, bool) { error = std::move(err); });
+    BOOST_REQUIRE(error);
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 0U);
+
+    baselineScheduler.setTestBeforeResultEnqueueHook({});
+    Error::Ptr retryError;
+    protocol::BlockHeader::Ptr executedHeader;
+    baselineScheduler.executeBlock(
+        makeBlock(), false, [&](Error::Ptr err, protocol::BlockHeader::Ptr header, bool) {
+            retryError = std::move(err);
+            executedHeader = std::move(header);
+        });
+    BOOST_REQUIRE(!retryError);
+    BOOST_REQUIRE(executedHeader);
+    BOOST_CHECK_EQUAL(executedHeader->number(), 300);
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 1U);
 }
 
 // F5: an execution whose declared parent differs from the pending execution parent is

@@ -104,19 +104,22 @@ BOOST_AUTO_TEST_CASE(candidatePrewriteWritesAllTransactionsWithoutMarking)
 
     using Mutable = memory_storage::MemoryStorage<StateKey, StateValue,
         memory_storage::Attribute(memory_storage::ORDERED | memory_storage::LOGICAL_DELETION)>;
-    Mutable candidateA;
-    Mutable candidateB;
-    task::syncWait(ledger::prewriteBlockToBuffer(*ledger, blockTxs, makeBlock(1), candidateA,
+    auto candidateA = std::make_unique<Mutable>();
+    auto candidateB = std::make_unique<Mutable>();
+    task::syncWait(ledger::prewriteBlockToBuffer(*ledger, blockTxs, makeBlock(1), *candidateA,
         std::nullopt, true, std::nullopt, /*writeAllTransactions=*/true));
-    task::syncWait(ledger::prewriteBlockToBuffer(*ledger, blockTxs, makeBlock(2), candidateB,
+    task::syncWait(ledger::prewriteBlockToBuffer(*ledger, blockTxs, makeBlock(2), *candidateB,
         std::nullopt, true, std::nullopt, /*writeAllTransactions=*/true));
 
     BOOST_CHECK(task::syncWait(
-        storage2::readOne(candidateA, StateKey{ledger::SYS_HASH_2_TX, txKey(sharedTx->hash())})));
+        storage2::readOne(*candidateA, StateKey{ledger::SYS_HASH_2_TX, txKey(sharedTx->hash())})));
     BOOST_CHECK(task::syncWait(
-        storage2::readOne(candidateB, StateKey{ledger::SYS_HASH_2_TX, txKey(sharedTx->hash())})));
-    // Candidate layers can still be discarded; writing one must not claim the backend
-    // already has the transaction.
+        storage2::readOne(*candidateB, StateKey{ledger::SYS_HASH_2_TX, txKey(sharedTx->hash())})));
+    // Dropping one candidate must neither remove the other branch's body nor leave the
+    // shared transaction marked as already persisted in the backend.
+    candidateA.reset();
+    BOOST_CHECK(task::syncWait(
+        storage2::readOne(*candidateB, StateKey{ledger::SYS_HASH_2_TX, txKey(sharedTx->hash())})));
     BOOST_CHECK(!sharedTx->storeToBackend());
 }
 

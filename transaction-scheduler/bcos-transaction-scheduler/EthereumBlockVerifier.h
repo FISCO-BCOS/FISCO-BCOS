@@ -1183,6 +1183,10 @@ public:
                 bool pendingInserted = false;
                 if (mptDelta && !m_pending.contains(blockHash))
                 {
+                    if (m_testBeforePendingInsertHook)
+                    {
+                        m_testBeforePendingInsertHook();
+                    }
                     // A failed finalization leaves the candidate node in the tree. A retried
                     // verification reuses that node, so keep the PendingCommit (delta, number)
                     // that belongs to the layers already attached instead of replacing it.
@@ -1451,6 +1455,13 @@ private:
     }
 
 public:
+    /// Test-only failpoint invoked before pending metadata registration. Production leaves
+    /// it empty; tests install a throwing hook to verify no tree node is attached first.
+    void setTestBeforePendingInsertHook(std::function<void()> hook)
+    {
+        m_testBeforePendingInsertHook = std::move(hook);
+    }
+
     template <class GlobalStateStorage>
     void attachPending(GlobalStateStorage& storage, bcos::protocol::BlockNumber number,
         bcos::crypto::HashType const& blockHash, bcos::crypto::HashType const& parentHash,
@@ -1462,6 +1473,10 @@ public:
         bool pendingInserted = false;
         if (delta)
         {
+            if (m_testBeforePendingInsertHook)
+            {
+                m_testBeforePendingInsertHook();
+            }
             pendingInserted =
                 m_pending.try_emplace(blockHash, PendingCommit{number, std::move(delta)}).second;
         }
@@ -1694,7 +1709,8 @@ private:
             if (!globalStateStorage.empty())
             {
                 BOOST_THROW_EXCEPTION(RollbackRefused{
-                    "physical rollback is unavailable while candidate nodes are present"});
+                    "physical rollback is unavailable while candidate nodes are present; "
+                    "discard or finalize the candidates before rollback"});
             }
         }
         auto result =
@@ -1767,6 +1783,9 @@ private:
     // caller of VersionedMultiLayerStorage::discardLeaf/discardBranch must also erase the
     // discarded ids here while holding m_commitMutex.
     std::unordered_map<bcos::crypto::HashType, PendingCommit> m_pending;
+    // Test-only failpoint; empty in production. Regression tests force pending registration
+    // to fail before any candidate node is attached.
+    std::function<void()> m_testBeforePendingInsertHook;
     // EL shallow-reorg window (EthereumChainRollback.h): 0 disables journaling and the
     // stale-reorg retry entirely (the default, keeping pre-Phase-3 behavior and cost);
     // N > 0 journals every commit and allows rewinds of up to N committed blocks.

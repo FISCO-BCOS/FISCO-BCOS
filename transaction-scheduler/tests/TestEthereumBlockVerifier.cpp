@@ -705,8 +705,9 @@ BOOST_FIXTURE_TEST_CASE(verifyAndCommitValidExternalBlock, EEBVFixture)
 
         // ---- Verification side: the external block goes through EthereumBlockVerifier. ----
         auto fakeLedger = std::make_shared<bcos::test::FakeLedger>();
+        auto observer = std::make_shared<EEBVCountingObserver>();
         scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(
-            scheduler, *executor, *blockFactory);
+            scheduler, *executor, *blockFactory, observer);
 
         scheduler_v1::EvmcForkTimestamps forks;
         // Unset fields default to UINT64_MAX (never active) — London/Paris/Shanghai must
@@ -735,6 +736,16 @@ BOOST_FIXTURE_TEST_CASE(verifyAndCommitValidExternalBlock, EEBVFixture)
                 {}, 0, decoder, stateRootCalc, finalize);
         };
 
+        auto const blockHash = bcos::protocol::ethHeaderHash(ethHeader);
+        verifier.setTestBeforePendingInsertHook(
+            [] { BOOST_THROW_EXCEPTION(std::runtime_error{"injected pending registration"}); });
+        BOOST_CHECK_THROW(co_await runVerify(/*finalize=*/false), std::runtime_error);
+        BOOST_CHECK(!multiLayerStorage.contains(blockHash));
+        BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), genesisHash);
+        BOOST_CHECK_EQUAL(
+            co_await EEBVReadBalance(multiLayerStorage.latestBackend(), recipient), u256(0));
+        verifier.setTestBeforePendingInsertHook({});
+
         auto result = co_await runVerify(/*finalize=*/false);
 
         BOOST_CHECK(result.valid);
@@ -744,7 +755,6 @@ BOOST_FIXTURE_TEST_CASE(verifyAndCommitValidExternalBlock, EEBVFixture)
         BOOST_CHECK_EQUAL(
             co_await EEBVReadBalance(multiLayerStorage.latestBackend(), recipient), u256(0));
 
-        auto const blockHash = bcos::protocol::ethHeaderHash(ethHeader);
         auto const candidateLayers = multiLayerStorage.layersAt(blockHash);
         BOOST_REQUIRE(candidateLayers);
         auto const candidateLayerCount = candidateLayers->size();
@@ -779,6 +789,7 @@ BOOST_FIXTURE_TEST_CASE(verifyAndCommitValidExternalBlock, EEBVFixture)
         auto recipientBalance =
             co_await EEBVReadBalance(multiLayerStorage.latestBackend(), recipient);
         BOOST_CHECK_EQUAL(recipientBalance, u256(100));
+        BOOST_REQUIRE_EQUAL(observer->commits.size(), 1U);
         auto senderBalance = co_await EEBVReadBalance(multiLayerStorage.latestBackend(), sender);
         // 1 ETH - 100 value - 21000 gas * 1e9 base fee (EIP-1559).
         BOOST_CHECK_EQUAL(senderBalance, EEBVFunding - 100 - u256(21000) * u256(1000000000));
@@ -904,6 +915,46 @@ BOOST_FIXTURE_TEST_CASE(attachPendingKeepsPendingConsistent, EEBVFixture)
         BOOST_REQUIRE_EQUAL(report.finalized.size(), 1U);
         BOOST_REQUIRE_EQUAL(observer->commits.size(), 1U);
         BOOST_CHECK_EQUAL(observer->commits[0].first, 1);
+        BOOST_CHECK_EQUAL(observer->commits[0].second, bcos::h256(11));
+    }());
+}
+
+// F8: a failed pending registration must leave no candidate node behind; the retry
+// succeeds and the observer is notified exactly once.
+BOOST_FIXTURE_TEST_CASE(attachPendingRegistrationFailureLeavesNoCandidate, EEBVFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool =
+            std::make_shared<bcos::IOServicePool>(1, "testEBVAttachPendingInjection");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        auto observer = std::make_shared<EEBVCountingObserver>();
+        scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(
+            scheduler, *executor, *blockFactory, observer);
+
+        auto const finalized = bcos::h256(700);
+        auto const candidate = bcos::h256(701);
+        multiLayerStorage.initializeFinalized(finalized);
+        auto layer = std::make_shared<EEBVMutableStorage>();
+        storage::Entry entry;
+        entry.set(std::string("value"));
+        task::syncWait(storage2::writeOne(*layer, StateKey{"t", "k"}, std::move(entry)));
+        std::vector<EEBVVersionedMultiLayerStorage::LayerPtr> layers{layer};
+        auto delta = std::make_shared<ledger::mpt::MPTDeltaLayer>();
+        delta->stateRoot = bcos::h256(11);
+
+        verifier.setTestBeforePendingInsertHook(
+            [] { BOOST_THROW_EXCEPTION(std::runtime_error{"injected pending registration"}); });
+        BOOST_CHECK_THROW(
+            verifier.attachPending(multiLayerStorage, 1, candidate, finalized, layers, delta),
+            std::runtime_error);
+        BOOST_CHECK(!multiLayerStorage.contains(candidate));
+        BOOST_CHECK(observer->commits.empty());
+
+        verifier.setTestBeforePendingInsertHook({});
+        verifier.attachPending(multiLayerStorage, 1, candidate, finalized, layers, delta);
+        auto report = co_await verifier.finalizeUpTo(multiLayerStorage, candidate);
+        BOOST_REQUIRE_EQUAL(report.finalized.size(), 1U);
+        BOOST_REQUIRE_EQUAL(observer->commits.size(), 1U);
         BOOST_CHECK_EQUAL(observer->commits[0].second, bcos::h256(11));
     }());
 }

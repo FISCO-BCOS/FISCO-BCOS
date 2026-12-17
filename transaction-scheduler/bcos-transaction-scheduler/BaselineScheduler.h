@@ -151,6 +151,9 @@ private:
     };
     std::deque<std::shared_ptr<ExecuteResult>> m_results;
     std::mutex m_resultsMutex;
+    // Test-only failpoint; empty in production. Regression tests install a throwing hook
+    // to force the result-enqueue step to fail before any tree node is attached.
+    std::function<void()> m_testBeforeResultEnqueueHook;
 
     /// Post-commit hook over each MPT block's node delta — the pathdb pruning seam
     /// (CommitObserver.h). Defaults to the no-op observer; replaced via setMPTCommitObserver.
@@ -257,6 +260,12 @@ private:
 public:
     /// Read the scheduler-owned pending execution chain.
     typename MultiLayerStorage::ViewType pendingView(bool makeMutable = false);
+
+    /// Test-only failpoint invoked just before a pending execution result is enqueued.
+    void setTestBeforeResultEnqueueHook(std::function<void()> hook)
+    {
+        m_testBeforeResultEnqueueHook = std::move(hook);
+    }
 
     BaselineScheduler(MultiLayerStorage& multiLayerStorage, SchedulerImpl& schedulerImpl,
         Executor& executor, protocol::BlockFactory& blockFactory, Ledger& ledger,

@@ -544,6 +544,10 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coExecute
             // Enqueue first, then attach while holding m_resultsMutex so no reader observes
             // an attached-but-unqueued node. If the attach throws, undo only the queue
             // insertion; attach itself is strong.
+            if (m_testBeforeResultEnqueueHook)
+            {
+                m_testBeforeResultEnqueueHook();
+            }
             m_results.push_front(executeResult);
             try
             {
@@ -563,6 +567,10 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coExecute
             m_multiLayerStorage.get().pushView(std::move(view));
             try
             {
+                if (m_testBeforeResultEnqueueHook)
+                {
+                    m_testBeforeResultEnqueueHook();
+                }
                 m_results.push_front(std::move(executeResult));
             }
             catch (...)
