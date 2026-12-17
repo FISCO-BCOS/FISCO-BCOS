@@ -38,6 +38,7 @@
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-framework/transaction-executor/TransactionExecutor.h"
 #include "bcos-ledger/LedgerMethods.h"
+#include "bcos-ledger/mpt/CommitObserver.h"
 #include "bcos-rlp-protocol/EthBlockHeader.h"
 #include "bcos-tars-protocol/protocol/TransactionImpl.h"
 #include "bcos-tars-protocol/protocol/Web3RawTransaction.h"
@@ -54,7 +55,6 @@
 #include <array>
 #include <atomic>
 #include <cctype>
-#include <iterator>
 #include <limits>
 #include <magic_enum/magic_enum.hpp>
 #include <memory>
@@ -579,65 +579,18 @@ public:
     }
 };
 
-/// A report vector that fails publication unless capacity was reserved before the durable
-/// finalization. This pins the prepare/write/onCommit boundary: the verifier wrapper must not
-/// allocate while publishing a report entry after the storage merge has landed.
-struct EEBVGuardedReportVector
+class EEBVCountingObserver : public ledger::mpt::CommitObserver
 {
-    void reserve(size_t capacity)
+public:
+    void onCommit(
+        protocol::BlockNumber blockNumber, ledger::mpt::MPTDeltaLayer const& delta) override
     {
-        values.reserve(capacity);
-        m_capacity = std::max(m_capacity, capacity);
+        commits.emplace_back(blockNumber, delta.stateRoot);
     }
 
-    template <class Iterator>
-    void insert(
-        std::vector<bcos::crypto::HashType>::const_iterator position, Iterator first, Iterator last)
-    {
-        auto const count = static_cast<size_t>(std::distance(first, last));
-        if (values.size() + count > m_capacity)
-        {
-            BOOST_THROW_EXCEPTION(
-                std::runtime_error("report publication allocated after finalization"));
-        }
-        values.insert(position, first, last);
-    }
-
-    auto begin() const { return values.begin(); }
-    auto end() const { return values.end(); }
-
-    std::vector<bcos::crypto::HashType> values;
-    size_t m_capacity{};
+    std::vector<std::pair<protocol::BlockNumber, crypto::HashType>> commits;
 };
 
-/// Minimal storage double for the verifier's finalization publication boundary. It exposes only
-/// the members finalizeUpToLocked touches and hands back a report whose vector refuses to grow
-/// after the "durable" merge.
-struct EEBVReportGuardStorage
-{
-    using NodeId = bcos::crypto::HashType;
-    using MutableStorage = EEBVMutableStorage;
-    using LayerPtr = std::shared_ptr<MutableStorage>;
-
-    struct FinalizationReport
-    {
-        EEBVGuardedReportVector finalized;
-        EEBVGuardedReportVector pruned;
-        NodeId finalizedTip;
-    };
-
-    std::vector<NodeId> pathTo(NodeId const& target) { return {target}; }
-    NodeId finalizedTip() const { return {}; }
-    size_t size() const { return 1; }
-
-    task::Task<FinalizationReport> finalizeUpToWithExtraLayers(NodeId target, std::vector<LayerPtr>)
-    {
-        FinalizationReport report;
-        report.finalized.values.push_back(target);
-        report.finalizedTip = target;
-        co_return report;
-    }
-};
 }  // namespace
 
 BOOST_AUTO_TEST_SUITE(EthereumBlockVerifierTest)
@@ -859,22 +812,99 @@ BOOST_FIXTURE_TEST_CASE(finalizeUpToOwnsTemporaryTarget, EEBVFixture)
     }());
 }
 
-// A report must be publishable without allocating after the durable merge. The storage double
-// throws unless the wrapper reserved every report vector before calling into it.
-BOOST_FIXTURE_TEST_CASE(finalizeReportFollowsCommitBoundary, EEBVFixture)
+// Finalizing a multi-node path must preserve the retired read-only views of branches pruned
+// at different depths. The verifier previously called the storage finalizer once per node,
+// replacing the earlier retired snapshot and making the first pruned branch unreachable.
+BOOST_FIXTURE_TEST_CASE(finalizeUpToRetainsAllPrunedBranches, EEBVFixture)
 {
     task::syncWait([&, this]() -> task::Task<void> {
-        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testEBVReportBoundary");
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testEBVRetiredBranches");
         SchedulerSerialImpl scheduler(ioServicePool);
         scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(
             scheduler, *executor, *blockFactory);
 
-        EEBVReportGuardStorage storage;
-        auto const target = bcos::h256(401);
-        auto report = co_await verifier.finalizeUpTo(storage, target);
-        BOOST_REQUIRE_EQUAL(report.finalized.values.size(), 1U);
-        BOOST_CHECK_EQUAL(report.finalized.values.front(), target);
-        BOOST_CHECK(report.pruned.values.empty());
+        auto const finalized = bcos::h256(500);
+        auto const a = bcos::h256(501);
+        auto const a2 = bcos::h256(502);
+        auto const b = bcos::h256(503);
+        auto const c = bcos::h256(504);
+        multiLayerStorage.initializeFinalized(finalized);
+
+        auto layerWith = [](std::string key, std::string value) {
+            auto layer = std::make_shared<EEBVMutableStorage>();
+            storage::Entry entry;
+            entry.set(std::move(value));
+            task::syncWait(
+                storage2::writeOne(*layer, StateKey{"t", std::move(key)}, std::move(entry)));
+            return layer;
+        };
+        multiLayerStorage.attach(a, finalized, {layerWith("a", "a")});
+        multiLayerStorage.attach(a2, a, {layerWith("a2", "a2")});
+        multiLayerStorage.attach(b, finalized, {layerWith("b", "b")});
+        multiLayerStorage.attach(c, a, {layerWith("c", "c")});
+
+        auto report = co_await verifier.finalizeUpTo(multiLayerStorage, a2);
+        BOOST_REQUIRE_EQUAL(report.finalized.size(), 2U);
+        BOOST_REQUIRE_EQUAL(report.pruned.size(), 2U);
+
+        auto retiredB = multiLayerStorage.viewAt(b);
+        auto retiredC = multiLayerStorage.viewAt(c);
+        BOOST_REQUIRE(retiredB);
+        BOOST_REQUIRE(retiredC);
+        BOOST_CHECK(co_await storage2::existsOne(*retiredB, StateKeyView{"t", "b"}));
+        BOOST_CHECK(co_await storage2::existsOne(*retiredC, StateKeyView{"t", "c"}));
+        BOOST_CHECK(!multiLayerStorage.viewAt(a));
+    }());
+}
+
+// A failed attach must not leave the pending delta registered (only the metadata that
+// belongs to the layers actually attached), and a duplicate attach must preserve the
+// original pending delta.
+BOOST_FIXTURE_TEST_CASE(attachPendingKeepsPendingConsistent, EEBVFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testEBVAttachPending");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        auto observer = std::make_shared<EEBVCountingObserver>();
+        scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(
+            scheduler, *executor, *blockFactory, observer);
+
+        auto const finalized = bcos::h256(600);
+        auto const a = bcos::h256(601);
+        auto const b = bcos::h256(602);
+        multiLayerStorage.initializeFinalized(finalized);
+        auto makeLayer = [] {
+            auto layer = std::make_shared<EEBVMutableStorage>();
+            storage::Entry entry;
+            entry.set(std::string("value"));
+            task::syncWait(storage2::writeOne(*layer, StateKey{"t", "k"}, std::move(entry)));
+            return layer;
+        };
+        multiLayerStorage.attach(a, finalized, {makeLayer()});
+        multiLayerStorage.attach(b, finalized, {makeLayer()});
+
+        auto makeDelta = [](uint64_t stateRoot) {
+            auto delta = std::make_shared<ledger::mpt::MPTDeltaLayer>();
+            delta->stateRoot = bcos::h256(stateRoot);
+            return delta;
+        };
+        std::vector<EEBVVersionedMultiLayerStorage::LayerPtr> layers;
+
+        // a already belongs to finalized; claiming parent b must fail before the pending
+        // delta of the failed registration survives.
+        BOOST_CHECK_THROW(verifier.attachPending(multiLayerStorage, 1, a, b, layers, makeDelta(99)),
+            bcos::storage2::StorageNodeConflictError);
+
+        verifier.attachPending(multiLayerStorage, 1, a, finalized, layers, makeDelta(11));
+        // Duplicate registration must keep the delta already associated with the attached
+        // candidate (11), not replace it with 22.
+        verifier.attachPending(multiLayerStorage, 1, a, finalized, layers, makeDelta(22));
+
+        auto report = co_await verifier.finalizeUpTo(multiLayerStorage, a);
+        BOOST_REQUIRE_EQUAL(report.finalized.size(), 1U);
+        BOOST_REQUIRE_EQUAL(observer->commits.size(), 1U);
+        BOOST_CHECK_EQUAL(observer->commits[0].first, 1);
+        BOOST_CHECK_EQUAL(observer->commits[0].second, bcos::h256(11));
     }());
 }
 

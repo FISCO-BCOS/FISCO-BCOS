@@ -244,6 +244,7 @@ BOOST_AUTO_TEST_CASE(sameBlock)
 BOOST_AUTO_TEST_CASE(resultCache)
 {
     std::vector<protocol::Block::Ptr> blocks;
+    protocol::BlockHeader::Ptr previousHeader;
 
     for (auto i = 100; i < 110; ++i)
     {
@@ -251,6 +252,10 @@ BOOST_AUTO_TEST_CASE(resultCache)
         auto blockHeader = block->blockHeader();
         blockHeader->setNumber(i);
         blockHeader->setVersion(200);
+        if (previousHeader)
+        {
+            blockHeader->setParentInfo({previousHeader->number(), previousHeader->hash()});
+        }
         blockHeader->calculateHash(*hashImpl);
         bcos::bytes input;
         block->appendTransaction(transactionFactory->createTransaction(
@@ -258,14 +263,17 @@ BOOST_AUTO_TEST_CASE(resultCache)
 
         writeBlock(std::dynamic_pointer_cast<bcostars::protocol::BlockImpl>(block));
 
+        protocol::BlockHeader::Ptr executedHeader;
         baselineScheduler.executeBlock(block, false,
             [&](bcos::Error::Ptr error, bcos::protocol::BlockHeader::Ptr gotBlockHeader,
                 bool sysBlock) {
                 BOOST_CHECK(!error);
                 BOOST_CHECK(gotBlockHeader);
                 BOOST_CHECK(!sysBlock);
-                BOOST_CHECK(!error);
+                executedHeader = std::move(gotBlockHeader);
             });
+        BOOST_REQUIRE(executedHeader);
+        previousHeader = std::move(executedHeader);
     }
 
     // Try get same block
@@ -319,6 +327,8 @@ BOOST_AUTO_TEST_CASE(resultCache)
         auto blockNumber = 110;
         expectBlockHeader->setNumber(blockNumber);
         expectBlockHeader->setVersion(200);
+        BOOST_REQUIRE(previousHeader);
+        expectBlockHeader->setParentInfo({previousHeader->number(), previousHeader->hash()});
         expectBlockHeader->calculateHash(*hashImpl);
         expectBlock->appendTransaction(transactionFactory->createTransaction(
             0, "to", input, "12345", 100, "chain", "group", 0));

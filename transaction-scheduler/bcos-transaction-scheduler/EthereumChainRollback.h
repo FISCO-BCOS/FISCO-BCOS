@@ -205,6 +205,7 @@ struct RollbackResult
 {
     protocol::BlockNumber oldHead;
     protocol::BlockNumber newHead;
+    bcos::crypto::HashType targetHash;
 };
 
 /// Rewind the committed chain from the current head to @p targetNumber (exclusive of the
@@ -234,6 +235,16 @@ task::Task<RollbackResult> rollbackCommittedChain(
             RollbackRefused{"rollback depth " + std::to_string(depth) + " (head " +
                             std::to_string(head) + " -> target " + std::to_string(targetNumber) +
                             ") exceeds the reorg window " + std::to_string(reorgWindow)});
+    }
+
+    // Resolve the target before any write: after the rollback the verifier must re-anchor the
+    // versioned tree root to this exact canonical hash, and a missing row must fail closed.
+    auto const targetHash =
+        co_await ledger::getBlockHash(committed, targetNumber, ledger::fromStorage);
+    if (!targetHash)
+    {
+        BOOST_THROW_EXCEPTION(RollbackRefused{
+            "rollback target " + std::to_string(targetNumber) + " has no canonical block hash"});
     }
 
     // Preflight + load: journals targetNumber+1 .. head, every row must be present.
@@ -324,7 +335,7 @@ task::Task<RollbackResult> rollbackCommittedChain(
         std::move(numberEntry));
 
     co_await globalStateStorage.mergeFinalized(batch);
-    co_return RollbackResult{.oldHead = head, .newHead = targetNumber};
+    co_return RollbackResult{.oldHead = head, .newHead = targetNumber, .targetHash = *targetHash};
 }
 
 }  // namespace bcos::scheduler_v1

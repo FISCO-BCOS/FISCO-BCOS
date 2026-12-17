@@ -255,6 +255,15 @@ template <class MultiLayerStorage, class Executor, class SchedulerImpl, class Le
 typename MultiLayerStorage::ViewType
 BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::pendingView(bool makeMutable)
 {
+    return pendingViewWithParent(makeMutable).view;
+}
+
+template <class MultiLayerStorage, class Executor, class SchedulerImpl, class Ledger>
+    requires BaselineSchedulerParams<MultiLayerStorage, Executor, SchedulerImpl, Ledger>
+typename BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::PendingExecutionView
+BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::pendingViewWithParent(
+    bool makeMutable)
+{
     if constexpr (VersionedStorage<MultiLayerStorage>)
     {
         std::unique_lock resultsLock(m_resultsMutex);
@@ -270,7 +279,7 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::pendingVi
             {
                 view->newMutable();
             }
-            return std::move(*view);
+            return PendingExecutionView{parent, std::move(*view)};
         }
         resultsLock.unlock();
 
@@ -279,7 +288,7 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::pendingVi
         {
             view.newMutable();
         }
-        return view;
+        return PendingExecutionView{std::nullopt, std::move(view)};
     }
     else
     {
@@ -288,7 +297,7 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::pendingVi
         {
             view.newMutable();
         }
-        return view;
+        return PendingExecutionView{std::nullopt, std::move(view)};
     }
 }
 
@@ -372,7 +381,55 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coExecute
         }
 
         auto now = current();
-        auto view = pendingView(true);
+        auto pending = pendingViewWithParent(true);
+        auto view = std::move(pending.view);
+        std::optional<bcos::h256> resolvedParentHash;
+        if constexpr (VersionedStorage<MultiLayerStorage>)
+        {
+            auto const declaredParent = blockHeader->parentInfo().blockHash;
+            if (pending.parent)
+            {
+                if (declaredParent != *pending.parent)
+                {
+                    BOOST_THROW_EXCEPTION(std::runtime_error{fmt::format(
+                        "Block {} declares parent {} but the pending execution parent is {}",
+                        blockHeader->number(), declaredParent.hex(), pending.parent->hex())});
+                }
+                resolvedParentHash = *pending.parent;
+            }
+            else
+            {
+                // No pending block: the first execution after startup/commit must extend
+                // the backend's canonical head. When the backend has no head yet (fresh
+                // chain/test storage), fall back to the declared parent as before. The
+                // system-contract deploy block 0 is the bootstrap exception: it has no
+                // parent and intentionally reuses the initial ledger height.
+                if (!isSysContractDeploy(blockHeader->number()))
+                {
+                    auto const currentNumber =
+                        co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
+                    if (currentNumber >= 0)
+                    {
+                        if (blockHeader->number() != currentNumber + 1)
+                        {
+                            BOOST_THROW_EXCEPTION(std::runtime_error{
+                                fmt::format("Block {} is not the canonical head {} + 1",
+                                    blockHeader->number(), currentNumber)});
+                        }
+                        auto const canonicalHash =
+                            co_await ledger::getBlockHash(view, currentNumber, ledger::fromStorage);
+                        if (!canonicalHash || *canonicalHash != declaredParent)
+                        {
+                            BOOST_THROW_EXCEPTION(std::runtime_error{fmt::format(
+                                "Block {} declares parent {} but the canonical head at {} is {}",
+                                blockHeader->number(), declaredParent.hex(), currentNumber,
+                                canonicalHash ? canonicalHash->hex() : std::string{"<missing>"})});
+                        }
+                    }
+                }
+                resolvedParentHash = declaredParent;
+            }
+        }
         auto transactions = co_await getTransactions(m_txpool.get(), *block);
         if (std::ranges::any_of(transactions, [](auto const& tx) { return tx == nullptr; }))
         {
@@ -475,18 +532,29 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coExecute
                 .m_state = view.m_mutableStorage,
                 .m_executeMs = static_cast<int64_t>(current() - now)});
 
-        auto const parentHash = executeResult->m_block->blockHeader()->parentInfo().blockHash;
         if constexpr (VersionedStorage<MultiLayerStorage>)
         {
-            if (!m_multiLayerStorage.get().contains(parentHash))
+            assert(resolvedParentHash.has_value());
+            if (!m_multiLayerStorage.get().contains(*resolvedParentHash))
             {
-                m_multiLayerStorage.get().initializeFinalized(parentHash);
+                m_multiLayerStorage.get().initializeFinalized(*resolvedParentHash);
             }
-            m_multiLayerStorage.get().attach(
-                executeResult->m_executedBlockHeader->hash(), parentHash, {executeResult->m_state});
             std::unique_lock resultsLock(m_resultsMutex);
             assert(m_results.size() < MAX_PENDING_RESULTS);
-            m_results.push_front(std::move(executeResult));
+            // Enqueue first, then attach while holding m_resultsMutex so no reader observes
+            // an attached-but-unqueued node. If the attach throws, undo only the queue
+            // insertion; attach itself is strong.
+            m_results.push_front(executeResult);
+            try
+            {
+                m_multiLayerStorage.get().attach(executeResult->m_executedBlockHeader->hash(),
+                    *resolvedParentHash, {executeResult->m_state});
+            }
+            catch (...)
+            {
+                m_results.pop_front();
+                throw;
+            }
         }
         else
         {
@@ -656,7 +724,8 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
                     co_await ledger::getTransactionCount(*parentView, ledger::fromStorage);
                 co_await ledger::prewriteBlockToBuffer(m_ledger.get(), result->m_transactions,
                     result->m_block, *prewriteStorage, std::nullopt, true,
-                    std::pair{parentTotals.total, parentTotals.failed});
+                    std::pair{parentTotals.total, parentTotals.failed},
+                    /*writeAllTransactions=*/true);
             }
             else
             {

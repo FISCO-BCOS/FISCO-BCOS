@@ -245,8 +245,21 @@ public:
             }
             return;
         }
-        m_nodes.emplace(id, TreeNode{parent, std::move(layers)});
-        m_children[parent].insert(id);
+        auto nodeIt = m_nodes.emplace(id, TreeNode{parent, std::move(layers)}).first;
+        try
+        {
+            m_children[parent].insert(id);
+        }
+        catch (...)
+        {
+            m_nodes.erase(nodeIt);
+            if (auto childIt = m_children.find(parent);
+                childIt != m_children.end() && childIt->second.empty())
+            {
+                m_children.erase(childIt);
+            }
+            throw;
+        }
     }
 
     std::vector<NodeId> pathTo(const NodeId& target)
@@ -296,6 +309,29 @@ public:
     task::Task<FinalizationReport> finalizeUpToWithExtraLayers(
         NodeId target, std::vector<LayerPtr> extraLayers)
     {
+        auto prepare = [target, extraLayers = std::move(extraLayers)](
+                           NodeId const& id) mutable -> task::Task<std::vector<LayerPtr>> {
+            if (id == target)
+            {
+                co_return std::move(extraLayers);
+            }
+            co_return {};
+        };
+        auto done = [](NodeId const&, std::vector<NodeId> const&) -> task::Task<void> {
+            co_return;
+        };
+        co_return co_await finalizeUpToWithHooks(
+            std::move(target), std::move(prepare), std::move(done));
+    }
+
+    /// Finalize the whole path to @p target in one finalization/retirement context. `prepare`
+    /// is awaited before each node's merge and returns transient layers for that node (merged
+    /// but never attached to the tree). `done` is awaited after the node's durable publication
+    /// and before the next node, with that node's pruned ids; it must not throw. Keeping the
+    /// whole path in one call preserves the retired views of every pruned branch in the path.
+    template <class Prepare, class Done>
+    task::Task<FinalizationReport> finalizeUpToWithHooks(NodeId target, Prepare prepare, Done done)
+    {
         FinalizationGuard finalizeGuard(m_finalizeSemaphore);
         FinalizationReport report;
         std::vector<NodeId> path;
@@ -325,6 +361,7 @@ public:
 
         for (auto const& id : path)
         {
+            auto extraLayers = co_await prepare(id);
             std::vector<LayerPtr> layers;
             PublicationPlan plan;
             {
@@ -335,14 +372,11 @@ public:
                     BOOST_THROW_EXCEPTION(InvalidStorageFinalizationError{});
                 }
                 layers = it->second.layers;
-                if (id == target)
+                for (auto& layer : extraLayers)
                 {
-                    for (auto& layer : extraLayers)
+                    if (layer)
                     {
-                        if (layer)
-                        {
-                            layers.push_back(std::move(layer));
-                        }
+                        layers.push_back(std::move(layer));
                     }
                 }
 
@@ -462,37 +496,40 @@ public:
                 throw;
             }
 
-            std::unique_lock treeLock(m_treeMutex);
-            m_finalized = id;
-            // Every container and report entry is prepared before mergeFinalized(). Publishing
-            // below performs only noexcept erases, swaps and moves.
-            for (auto nodeIt : plan.eraseNodes)
             {
-                m_nodes.erase(nodeIt);
-            }
-            m_children.swap(plan.children);
+                std::unique_lock treeLock(m_treeMutex);
+                m_finalized = id;
+                // Every container and report entry is prepared before mergeFinalized().
+                // Publishing below performs only noexcept erases, swaps and moves.
+                for (auto nodeIt : plan.eraseNodes)
+                {
+                    m_nodes.erase(nodeIt);
+                }
+                m_children.swap(plan.children);
 
-            if (!finalizationView && !retirementStarted)
-            {
-                finalizationView.emplace(std::move(*m_preFinalizeView));
-            }
-            m_preFinalizeView.reset();
+                if (!finalizationView && !retirementStarted)
+                {
+                    finalizationView.emplace(std::move(*m_preFinalizeView));
+                }
+                m_preFinalizeView.reset();
 
-            if (plan.startsRetirement)
-            {
-                m_retiredRoot = finalizationRoot;
-                m_retiredNodes.swap(plan.retiredNodes);
-                m_retiredAncestors.swap(plan.retiredAncestors);
-                m_retiredView.emplace(std::move(*finalizationView));
-                finalizationView.reset();
-                retirementStarted = true;
+                if (plan.startsRetirement)
+                {
+                    m_retiredRoot = finalizationRoot;
+                    m_retiredNodes.swap(plan.retiredNodes);
+                    m_retiredAncestors.swap(plan.retiredAncestors);
+                    m_retiredView.emplace(std::move(*finalizationView));
+                    finalizationView.reset();
+                    retirementStarted = true;
+                }
+                else if (!plan.pruned.empty())
+                {
+                    m_retiredNodes.swap(plan.retiredNodes);
+                    m_retiredAncestors.swap(plan.retiredAncestors);
+                }
+                ++m_generation;
             }
-            else if (!plan.pruned.empty())
-            {
-                m_retiredNodes.swap(plan.retiredNodes);
-                m_retiredAncestors.swap(plan.retiredAncestors);
-            }
-            ++m_generation;
+            co_await done(id, plan.pruned);
         }
         co_return report;
     }

@@ -57,10 +57,11 @@ inline constexpr struct PrewriteBlockToBuffer
         bcos::protocol::Block::ConstPtr block, auto& storage,
         std::optional<bcos::crypto::HashType> blockHashOverride = std::nullopt,
         bool writeNonces = true,
-        std::optional<std::pair<int64_t, int64_t>> parentTotals = std::nullopt) const
+        std::optional<std::pair<int64_t, int64_t>> parentTotals = std::nullopt,
+        bool writeAllTransactions = false) const
     {
         co_await tag_invoke(*this, ledger, std::move(transactions), std::move(block), storage,
-            blockHashOverride, writeNonces, parentTotals);
+            blockHashOverride, writeNonces, parentTotals, writeAllTransactions);
     }
 } prewriteBlockToBuffer{};
 

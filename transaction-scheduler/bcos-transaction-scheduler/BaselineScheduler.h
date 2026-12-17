@@ -247,6 +247,13 @@ private:
     task::Task<std::tuple<Error::Ptr, ledger::LedgerConfig::Ptr>> coCommitBlock(
         protocol::BlockHeader::Ptr header);
 
+    struct PendingExecutionView
+    {
+        std::optional<bcos::h256> parent;
+        typename MultiLayerStorage::ViewType view;
+    };
+    PendingExecutionView pendingViewWithParent(bool makeMutable = false);
+
 public:
     /// Read the scheduler-owned pending execution chain.
     typename MultiLayerStorage::ViewType pendingView(bool makeMutable = false);

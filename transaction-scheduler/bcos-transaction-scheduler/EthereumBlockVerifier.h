@@ -518,6 +518,14 @@ struct EthereumBlockVerificationResult
     crypto::HashType stateRoot;
 };
 
+/// The commit observer could not be rebuilt after a rollback. Its in-memory chain view is
+/// undefined, so commits/finalizations are blocked until a successful rollback rebuild or a
+/// restart.
+struct CommitObserverUnavailable : public std::runtime_error
+{
+    using std::runtime_error::runtime_error;
+};
+
 /// Everything the shared execution phase (EthereumBlockVerifier::executeEthereumBlock)
 /// produces over the caller's view: the deterministic outputs plus the commit-time
 /// artifacts. `error` set means the block is INVALID (decode / execution / system-call
@@ -1085,6 +1093,7 @@ public:
             // role —
             // serializing the commit section's [prepare -> merge -> onCommit] triple.)
             std::unique_lock commitLock(m_commitMutex);
+            ensureCommitAllowed();
 
             // 1b. Parent-relative consensus validation (EIP-1559 base fee, EIP-4844/7918
             //     excess blob gas, gas-limit bound and minimum, strictly increasing
@@ -1100,20 +1109,11 @@ public:
             //     Runs BEFORE the height guard: the check is stateless (header vs parent
             //     header only), cheap, and must fire before the guard's shallow-reorg
             //     branch can rewind committed state for a block that is invalid anyway.
-            protocol::PoSChainConfig const posChainConfig{.chainId = chainId,
-                .londonTime = forkSchedule.londonTime,
-                .shanghaiTime = forkSchedule.shanghaiTime,
-                .cancunTime = forkSchedule.cancunTime,
-                .pragueTime = forkSchedule.pragueTime,
-                .osakaTime = forkSchedule.osakaTime,
-                .bpo1Time = forkSchedule.bpo1Time,
-                .bpo2Time = forkSchedule.bpo2Time,
-                .mergeBlock = mergeBlock};
-            if (auto headerCheck =
-                    protocol::validateHeaderPoS(ethHeader, parentHeader, posChainConfig);
-                !headerCheck.valid)
+            if (auto error = validateCommitHeaderPoS(
+                    ethHeader, parentHeader, forkSchedule, chainId, mergeBlock);
+                error.has_value())
             {
-                co_return co_await fail("EthereumBlockVerifier: " + headerCheck.error);
+                co_return co_await fail("EthereumBlockVerifier: " + *error);
             }
 
             auto const expectedParentHash = bcos::protocol::ethHeaderHash(parentHeader);
@@ -1145,28 +1145,10 @@ public:
             //      forkchoiceUpdated -> buildL1Block through the IExternalPayloadVerifier
             //      seam) also runs, so a block this node builds is executed byte-identically
             //      to a block it verifies.
-            auto execution = co_await executeEthereumBlock(view, ethHeader, parentHeader,
-                rawTransactions, rawWithdrawals, forkSchedule, chainId, rawUncles, mergeBlock,
-                decoder, stateRootCalculator);
-            if (execution.error.has_value())
-            {
-                co_return co_await fail(std::move(*execution.error));
-            }
-            auto& blockHeader = execution.header;
-            auto& transactions = execution.transactions;
-            auto& receipts = execution.receipts;
-            auto& computation = execution.computation;
-            auto& mptDelta = execution.mptDelta;
-            auto const& computedRequestsHash = execution.requestsHash;
-            result.header = blockHeader;
-            result.transactions = transactions;
-            result.receipts = receipts;
-            result.computation = computation;
-            result.stateRoot = execution.stateRoot;
-
-            // 7. Verify against the header.
-            if (auto error = verifyAgainstHeader(ethHeader, computation, result.stateRoot,
-                    rawWithdrawals, rawUncles, transactions, computedRequestsHash);
+            std::optional<ledger::mpt::MPTDeltaLayer> mptDelta;
+            if (auto error = co_await executeAndVerifyCommitBlock(view, ethHeader, parentHeader,
+                    rawTransactions, rawWithdrawals, forkSchedule, chainId, rawUncles, mergeBlock,
+                    decoder, stateRootCalculator, result, mptDelta);
                 error.has_value())
             {
                 co_return co_await fail(std::move(*error));
@@ -1186,82 +1168,42 @@ public:
 
             typename GlobalStateStorage::MutableStorage prewriteStorage;
             {
-                auto block = m_blockFactory.get().createBlock();
-                // The execution header carries no Tars dataHash; prewriteBlockToBuffer
-                // needs header->hash() to write SYS_NUMBER_2_HASH / SYS_HASH_2_NUMBER.
-                // For an Ethereum header the canonical block hash is keccak256(rlp(header)),
-                // which is exactly the value verified against the chain — inject it so the
-                // ledger metadata (and the resume point) are written with the real hash.
-                //
-                // NOTE: BlockImpl::setBlockHeader COPIES the header's inner data, so the
-                // RLP hash must be set on blockHeader BEFORE it is copied into the block.
-                blockHeader->setRLPHash(bcos::protocol::ethHeaderHash(ethHeader));
-                block->setBlockHeader(blockHeader);
-                auto const& bloom = computation.logsBloom;
-                block->setLogsBloom(bcos::bytesConstRef(bloom.data(), bloom.size()));
-                for (auto const& tx : transactions)
-                {
-                    block->appendTransaction(tx);
-                }
-                for (auto const& receipt : receipts)
-                {
-                    block->appendReceipt(receipt);
-                }
-                auto blockTxs = std::make_shared<protocol::ConstTransactions>(
-                    transactions | std::ranges::views::transform([](auto const& transaction) {
-                        return protocol::Transaction::ConstPtr(transaction);
-                    }) |
-                    std::ranges::to<std::vector>());
                 auto const parentTotals =
                     co_await ledger::getTransactionCount(view, ledger::fromStorage);
-                co_await ledger::prewriteBlockToBuffer(ledger, blockTxs, block, prewriteStorage,
-                    std::nullopt, true, std::pair{parentTotals.total, parentTotals.failed});
-                // EIP-4895 withdrawals sidecar (Shanghai+): the Block structure carries no
-                // withdrawals, so persist the raw per-item RLP as one number-keyed row (the
-                // RLP LIST of the items) for engine_getPayloadBodies* to serve. Written
-                // whenever the block carries the — possibly empty — withdrawals list; a
-                // pre-Shanghai block gets no row, which is exactly how the endpoint tells
-                // "pre-Shanghai" (withdrawals: null) apart from "Shanghai+, empty list".
-                if (rawWithdrawals.has_value())
-                {
-                    bcos::bytes withdrawalsPayload;
-                    for (auto const& withdrawal : *rawWithdrawals)
-                    {
-                        withdrawalsPayload.insert(
-                            withdrawalsPayload.end(), withdrawal.begin(), withdrawal.end());
-                    }
-                    bcos::bytes encodedWithdrawals;
-                    encodedWithdrawals.reserve(withdrawalsPayload.size() + 8);
-                    bcos::codec::rlp::encodeHeader(
-                        encodedWithdrawals, bcos::codec::rlp::Header{.isList = true,
-                                                .payloadLength = withdrawalsPayload.size()});
-                    encodedWithdrawals.insert(encodedWithdrawals.end(), withdrawalsPayload.begin(),
-                        withdrawalsPayload.end());
-                    storage::Entry withdrawalsEntry;
-                    withdrawalsEntry.set(std::move(encodedWithdrawals));
-                    co_await storage2::writeOne(prewriteStorage,
-                        executor_v1::StateKey{
-                            ledger::SYS_NUMBER_2_WITHDRAWALS, std::to_string(ethHeader.number)},
-                        std::move(withdrawalsEntry));
-                }
-                if (rollbackJournal)
-                {
-                    co_await writeRollbackJournalRows(
-                        prewriteStorage, ethHeader.number, *rollbackJournal, m_reorgWindow);
-                }
+                co_await prewriteEthereumCommitBlock(ledger, prewriteStorage, ethHeader, result,
+                    rawWithdrawals, rollbackJournal,
+                    std::pair{parentTotals.total, parentTotals.failed},
+                    /*writeAllTransactions=*/true);
                 auto const blockHash = bcos::protocol::ethHeaderHash(ethHeader);
-                globalStateStorage.attach(blockHash, ethHeader.parentInfo.blockHash,
-                    {view.m_mutableStorage,
-                        std::make_shared<typename GlobalStateStorage::MutableStorage>(
-                            std::move(prewriteStorage))});
-                if (mptDelta)
+                std::vector<typename GlobalStateStorage::LayerPtr> layers;
+                layers.reserve(2);
+                layers.emplace_back(view.m_mutableStorage);
+                layers.emplace_back(std::make_shared<typename GlobalStateStorage::MutableStorage>(
+                    std::move(prewriteStorage)));
+                bool pendingInserted = false;
+                if (mptDelta && !m_pending.contains(blockHash))
                 {
                     // A failed finalization leaves the candidate node in the tree. A retried
                     // verification reuses that node, so keep the PendingCommit (delta, number)
                     // that belongs to the layers already attached instead of replacing it.
-                    m_pending.try_emplace(blockHash,
-                        PendingCommit{ethHeader.number,
-                            std::make_shared<ledger::mpt::MPTDeltaLayer>(std::move(*mptDelta))});
+                    auto delta = std::make_shared<ledger::mpt::MPTDeltaLayer>(std::move(*mptDelta));
+                    pendingInserted = m_pending
+                                          .try_emplace(blockHash,
+                                              PendingCommit{ethHeader.number, std::move(delta)})
+                                          .second;
+                }
+                try
+                {
+                    globalStateStorage.attach(
+                        blockHash, ethHeader.parentInfo.blockHash, std::move(layers));
+                }
+                catch (...)
+                {
+                    if (pendingInserted)
+                    {
+                        m_pending.erase(blockHash);
+                    }
+                    throw;
                 }
             }
             if (finalize)
@@ -1294,19 +1236,12 @@ private:
             co_return std::move(result);
         };
         std::unique_lock commitLock(m_commitMutex);
-        protocol::PoSChainConfig const posChainConfig{.chainId = chainId,
-            .londonTime = forkSchedule.londonTime,
-            .shanghaiTime = forkSchedule.shanghaiTime,
-            .cancunTime = forkSchedule.cancunTime,
-            .pragueTime = forkSchedule.pragueTime,
-            .osakaTime = forkSchedule.osakaTime,
-            .bpo1Time = forkSchedule.bpo1Time,
-            .bpo2Time = forkSchedule.bpo2Time,
-            .mergeBlock = mergeBlock};
-        if (auto headerCheck = protocol::validateHeaderPoS(ethHeader, parentHeader, posChainConfig);
-            !headerCheck.valid)
+        ensureCommitAllowed();
+        if (auto error =
+                validateCommitHeaderPoS(ethHeader, parentHeader, forkSchedule, chainId, mergeBlock);
+            error.has_value())
         {
-            co_return co_await fail("EthereumBlockVerifier: " + headerCheck.error);
+            co_return co_await fail("EthereumBlockVerifier: " + *error);
         }
 
         auto view = globalStateStorage.fork();
@@ -1343,26 +1278,10 @@ private:
             }
         }
 
-        auto execution = co_await executeEthereumBlock(view, ethHeader, parentHeader,
-            rawTransactions, rawWithdrawals, forkSchedule, chainId, rawUncles, mergeBlock, decoder,
-            stateRootCalculator);
-        if (execution.error.has_value())
-        {
-            co_return co_await fail(std::move(*execution.error));
-        }
-        auto& blockHeader = execution.header;
-        auto& transactions = execution.transactions;
-        auto& receipts = execution.receipts;
-        auto& computation = execution.computation;
-        auto& mptDelta = execution.mptDelta;
-        auto const& computedRequestsHash = execution.requestsHash;
-        result.header = blockHeader;
-        result.transactions = transactions;
-        result.receipts = receipts;
-        result.computation = computation;
-        result.stateRoot = execution.stateRoot;
-        if (auto error = verifyAgainstHeader(ethHeader, computation, result.stateRoot,
-                rawWithdrawals, rawUncles, transactions, computedRequestsHash);
+        std::optional<ledger::mpt::MPTDeltaLayer> mptDelta;
+        if (auto error = co_await executeAndVerifyCommitBlock(view, ethHeader, parentHeader,
+                rawTransactions, rawWithdrawals, forkSchedule, chainId, rawUncles, mergeBlock,
+                decoder, stateRootCalculator, result, mptDelta);
             error.has_value())
         {
             co_return co_await fail(std::move(*error));
@@ -1379,52 +1298,8 @@ private:
         try
         {
             typename GlobalStateStorage::MutableStorage prewriteStorage;
-            auto block = m_blockFactory.get().createBlock();
-            blockHeader->setRLPHash(bcos::protocol::ethHeaderHash(ethHeader));
-            block->setBlockHeader(blockHeader);
-            auto const& bloom = computation.logsBloom;
-            block->setLogsBloom(bcos::bytesConstRef(bloom.data(), bloom.size()));
-            for (auto const& tx : transactions)
-            {
-                block->appendTransaction(tx);
-            }
-            for (auto const& receipt : receipts)
-            {
-                block->appendReceipt(receipt);
-            }
-            auto blockTxs = std::make_shared<protocol::ConstTransactions>(
-                transactions | std::ranges::views::transform([](auto const& transaction) {
-                    return protocol::Transaction::ConstPtr(transaction);
-                }) |
-                std::ranges::to<std::vector>());
-            co_await ledger::prewriteBlockToBuffer(ledger, blockTxs, block, prewriteStorage);
-            if (rawWithdrawals.has_value())
-            {
-                bcos::bytes withdrawalsPayload;
-                for (auto const& withdrawal : *rawWithdrawals)
-                {
-                    withdrawalsPayload.insert(
-                        withdrawalsPayload.end(), withdrawal.begin(), withdrawal.end());
-                }
-                bcos::bytes encodedWithdrawals;
-                encodedWithdrawals.reserve(withdrawalsPayload.size() + 8);
-                bcos::codec::rlp::encodeHeader(
-                    encodedWithdrawals, bcos::codec::rlp::Header{.isList = true,
-                                            .payloadLength = withdrawalsPayload.size()});
-                encodedWithdrawals.insert(
-                    encodedWithdrawals.end(), withdrawalsPayload.begin(), withdrawalsPayload.end());
-                storage::Entry withdrawalsEntry;
-                withdrawalsEntry.set(std::move(encodedWithdrawals));
-                co_await storage2::writeOne(prewriteStorage,
-                    executor_v1::StateKey{
-                        ledger::SYS_NUMBER_2_WITHDRAWALS, std::to_string(ethHeader.number)},
-                    std::move(withdrawalsEntry));
-            }
-            if (rollbackJournal)
-            {
-                co_await writeRollbackJournalRows(
-                    prewriteStorage, ethHeader.number, *rollbackJournal, m_reorgWindow);
-            }
+            co_await prewriteEthereumCommitBlock(
+                ledger, prewriteStorage, ethHeader, result, rawWithdrawals, rollbackJournal);
             if (mptDelta)
             {
                 co_await prepareMPTPruneRows(
@@ -1445,6 +1320,136 @@ private:
         co_return std::move(result);
     }
 
+    static std::optional<std::string> validateCommitHeaderPoS(
+        protocol::EthBlockHeaderData const& ethHeader,
+        protocol::EthBlockHeaderData const& parentHeader, EvmcForkTimestamps const& forkSchedule,
+        uint64_t chainId, uint64_t mergeBlock)
+    {
+        protocol::PoSChainConfig const posChainConfig{.chainId = chainId,
+            .londonTime = forkSchedule.londonTime,
+            .shanghaiTime = forkSchedule.shanghaiTime,
+            .cancunTime = forkSchedule.cancunTime,
+            .pragueTime = forkSchedule.pragueTime,
+            .osakaTime = forkSchedule.osakaTime,
+            .bpo1Time = forkSchedule.bpo1Time,
+            .bpo2Time = forkSchedule.bpo2Time,
+            .mergeBlock = mergeBlock};
+        auto headerCheck = protocol::validateHeaderPoS(ethHeader, parentHeader, posChainConfig);
+        if (!headerCheck.valid)
+        {
+            return headerCheck.error;
+        }
+        return std::nullopt;
+    }
+
+    template <class ViewType>
+    task::Task<std::optional<std::string>> executeAndVerifyCommitBlock(ViewType& view,
+        protocol::EthBlockHeaderData const& ethHeader,
+        protocol::EthBlockHeaderData const& parentHeader,
+        std::vector<bcos::bytes> const& rawTransactions,
+        std::optional<std::vector<bcos::bytes>> const& rawWithdrawals,
+        EvmcForkTimestamps const& forkSchedule, uint64_t chainId,
+        std::vector<bcos::bytes> const& rawUncles, uint64_t mergeBlock,
+        TransactionDecoder const& decoder, StateRootCalculator<ViewType> const& stateRootCalculator,
+        EthereumBlockVerificationResult& result,
+        std::optional<ledger::mpt::MPTDeltaLayer>& mptDelta)
+    {
+        auto execution = co_await executeEthereumBlock(view, ethHeader, parentHeader,
+            rawTransactions, rawWithdrawals, forkSchedule, chainId, rawUncles, mergeBlock, decoder,
+            stateRootCalculator);
+        if (execution.error.has_value())
+        {
+            co_return std::move(execution.error);
+        }
+        result.header = execution.header;
+        result.transactions = execution.transactions;
+        result.receipts = execution.receipts;
+        result.computation = execution.computation;
+        result.stateRoot = execution.stateRoot;
+        if (auto error = verifyAgainstHeader(ethHeader, execution.computation, execution.stateRoot,
+                rawWithdrawals, rawUncles, execution.transactions, execution.requestsHash);
+            error.has_value())
+        {
+            co_return std::move(error);
+        }
+        mptDelta = std::move(execution.mptDelta);
+        co_return std::nullopt;
+    }
+
+    template <class MutableStorage>
+    task::Task<void> prewriteEthereumCommitBlock(ledger::LedgerInterface& ledger,
+        MutableStorage& prewriteStorage, protocol::EthBlockHeaderData const& ethHeader,
+        EthereumBlockVerificationResult const& result,
+        std::optional<std::vector<bcos::bytes>> const& rawWithdrawals,
+        std::optional<RollbackJournal> const& rollbackJournal,
+        std::optional<std::pair<int64_t, int64_t>> parentTotals = std::nullopt,
+        bool writeAllTransactions = false)
+    {
+        auto block = m_blockFactory.get().createBlock();
+        // The execution header carries no Tars dataHash; prewriteBlockToBuffer needs
+        // header->hash() to write SYS_NUMBER_2_HASH / SYS_HASH_2_NUMBER. For an Ethereum
+        // header the canonical block hash is keccak256(rlp(header)), which is exactly the
+        // value verified against the chain — inject it so the ledger metadata (and the
+        // resume point) are written with the real hash.
+        //
+        // NOTE: BlockImpl::setBlockHeader COPIES the header's inner data, so the RLP hash
+        // must be set on the header BEFORE it is copied into the block.
+        auto blockHeader = result.header;
+        blockHeader->setRLPHash(bcos::protocol::ethHeaderHash(ethHeader));
+        block->setBlockHeader(blockHeader);
+        auto const& bloom = result.computation.logsBloom;
+        block->setLogsBloom(bcos::bytesConstRef(bloom.data(), bloom.size()));
+        for (auto const& tx : result.transactions)
+        {
+            block->appendTransaction(tx);
+        }
+        for (auto const& receipt : result.receipts)
+        {
+            block->appendReceipt(receipt);
+        }
+        auto blockTxs = std::make_shared<protocol::ConstTransactions>(
+            result.transactions | std::ranges::views::transform([](auto const& transaction) {
+                return protocol::Transaction::ConstPtr(transaction);
+            }) |
+            std::ranges::to<std::vector>());
+        co_await ledger::prewriteBlockToBuffer(ledger, blockTxs, block, prewriteStorage,
+            std::nullopt, true, std::move(parentTotals), writeAllTransactions);
+
+        // EIP-4895 withdrawals sidecar (Shanghai+): the Block structure carries no
+        // withdrawals, so persist the raw per-item RLP as one number-keyed row (the RLP LIST
+        // of the items) for engine_getPayloadBodies* to serve. Written whenever the block
+        // carries the — possibly empty — withdrawals list; a pre-Shanghai block gets no row,
+        // which is exactly how the endpoint tells "pre-Shanghai" (withdrawals: null) apart
+        // from "Shanghai+, empty list".
+        if (rawWithdrawals.has_value())
+        {
+            bcos::bytes withdrawalsPayload;
+            for (auto const& withdrawal : *rawWithdrawals)
+            {
+                withdrawalsPayload.insert(
+                    withdrawalsPayload.end(), withdrawal.begin(), withdrawal.end());
+            }
+            bcos::bytes encodedWithdrawals;
+            encodedWithdrawals.reserve(withdrawalsPayload.size() + 8);
+            bcos::codec::rlp::encodeHeader(
+                encodedWithdrawals, bcos::codec::rlp::Header{.isList = true,
+                                        .payloadLength = withdrawalsPayload.size()});
+            encodedWithdrawals.insert(
+                encodedWithdrawals.end(), withdrawalsPayload.begin(), withdrawalsPayload.end());
+            storage::Entry withdrawalsEntry;
+            withdrawalsEntry.set(std::move(encodedWithdrawals));
+            co_await storage2::writeOne(prewriteStorage,
+                executor_v1::StateKey{
+                    ledger::SYS_NUMBER_2_WITHDRAWALS, std::to_string(ethHeader.number)},
+                std::move(withdrawalsEntry));
+        }
+        if (rollbackJournal)
+        {
+            co_await writeRollbackJournalRows(
+                prewriteStorage, ethHeader.number, *rollbackJournal, m_reorgWindow);
+        }
+    }
+
 public:
     template <class GlobalStateStorage>
     void attachPending(GlobalStateStorage& storage, bcos::protocol::BlockNumber number,
@@ -1453,10 +1458,24 @@ public:
         std::shared_ptr<const ledger::mpt::MPTDeltaLayer> delta)
     {
         std::unique_lock commitLock(m_commitMutex);
-        storage.attach(blockHash, parentHash, std::move(layers));
+        ensureCommitAllowed();
+        bool pendingInserted = false;
         if (delta)
         {
-            m_pending.try_emplace(blockHash, PendingCommit{number, std::move(delta)});
+            pendingInserted =
+                m_pending.try_emplace(blockHash, PendingCommit{number, std::move(delta)}).second;
+        }
+        try
+        {
+            storage.attach(blockHash, parentHash, std::move(layers));
+        }
+        catch (...)
+        {
+            if (pendingInserted)
+            {
+                m_pending.erase(blockHash);
+            }
+            throw;
         }
     }
 
@@ -1468,6 +1487,7 @@ public:
             return;
         }
         std::unique_lock commitLock(m_commitMutex);
+        ensureCommitAllowed();
         m_pending.try_emplace(blockHash, PendingCommit{number, std::move(delta)});
     }
 
@@ -1476,6 +1496,7 @@ public:
         GlobalStateStorage& globalStateStorage, bcos::crypto::HashType target)
     {
         std::unique_lock commitLock(m_commitMutex);
+        ensureCommitAllowed();
         co_return co_await finalizeUpToLocked(globalStateStorage, std::move(target), commitLock);
     }
 
@@ -1485,52 +1506,37 @@ private:
         GlobalStateStorage& globalStateStorage, bcos::crypto::HashType target,
         std::unique_lock<std::mutex> const&)
     {
-        auto const path = globalStateStorage.pathTo(target);
-        typename GlobalStateStorage::FinalizationReport report;
-        report.finalizedTip = globalStateStorage.finalizedTip();
-        if (path.empty())
-        {
-            co_return report;
-        }
-        // Prepare every report vector before the first durable merge. Publishing the observer
-        // after a node lands must not allocate: a throw here would leave the node finalized
-        // but its observer/pending entry un-notified, and a retry would see an empty path.
-        report.finalized.reserve(path.size());
-        // Each node is pruned at most once across the whole path, so the tree size is an upper
-        // bound on the total number of report entries.
-        report.pruned.reserve(globalStateStorage.size());
-        for (auto const& blockHash : path)
-        {
+        auto prepare = [this](typename GlobalStateStorage::NodeId const& blockHash)
+            -> task::Task<std::vector<typename GlobalStateStorage::LayerPtr>> {
             auto pending = m_pending.find(blockHash);
+            if (pending == m_pending.end())
+            {
+                co_return {};
+            }
+            auto pruneLayer = std::make_shared<typename GlobalStateStorage::MutableStorage>();
+            co_await prepareMPTPruneRows(
+                *m_commitObserver, pending->second.number, *pending->second.delta, *pruneLayer);
             std::vector<typename GlobalStateStorage::LayerPtr> extraLayers;
-            if (pending != m_pending.end())
+            extraLayers.emplace_back(std::move(pruneLayer));
+            co_return extraLayers;
+        };
+        auto done = [this](typename GlobalStateStorage::NodeId const& blockHash,
+                        std::vector<typename GlobalStateStorage::NodeId> const& pruned)
+            -> task::Task<void> {
+            for (auto const& prunedId : pruned)
             {
-                // Prepare pruning into a fresh, unattached layer every attempt. Passing it to
-                // finalizeUpToWithExtraLayers keeps it out of the candidate tree, so a failed
-                // merge cannot leave an attached layer that a retry would mutate while reader
-                // snapshots (or the tree's own views) may still reference it.
-                auto pruneLayer = std::make_shared<typename GlobalStateStorage::MutableStorage>();
-                co_await prepareMPTPruneRows(
-                    *m_commitObserver, pending->second.number, *pending->second.delta, *pruneLayer);
-                extraLayers.emplace_back(std::move(pruneLayer));
+                m_pending.erase(prunedId);
             }
-            auto one = co_await globalStateStorage.finalizeUpToWithExtraLayers(
-                blockHash, std::move(extraLayers));
-            report.finalized.insert(
-                report.finalized.end(), one.finalized.begin(), one.finalized.end());
-            report.pruned.insert(report.pruned.end(), one.pruned.begin(), one.pruned.end());
-            report.finalizedTip = one.finalizedTip;
-            for (auto const& pruned : one.pruned)
-            {
-                m_pending.erase(pruned);
-            }
+            auto pending = m_pending.find(blockHash);
             if (pending != m_pending.end())
             {
                 m_commitObserver->onCommit(pending->second.number, *pending->second.delta);
                 m_pending.erase(pending);
             }
-        }
-        co_return report;
+            co_return;
+        };
+        co_return co_await globalStateStorage.finalizeUpToWithHooks(
+            std::move(target), std::move(prepare), std::move(done));
     }
 
 public:
@@ -1693,33 +1699,58 @@ private:
         }
         auto result =
             co_await rollbackCommittedChain(globalStateStorage, targetNumber, m_reorgWindow);
-        // Re-sync the observer's chain-derived in-memory state AFTER the rollback batch
-        // landed (MPTPruner re-walks the post-rollback roots; Noop ignores the hook). The
-        // lookup only ever resolves blocks <= newHead, whose header rows the rollback keeps.
-        typename ledger::mpt::CommitObserver::StateRootLookup stateRootAt =
-            [&globalStateStorage, this](
-                protocol::BlockNumber number) -> task::Task<std::optional<bcos::h256>> {
-            auto committed = committedView(globalStateStorage);
-            auto block = co_await ledger::getBlockData(
-                committed, number, ledger::HEADER, m_blockFactory.get());
-            if (!block || !block->blockHeader())
-            {
-                co_return std::nullopt;
-            }
-            co_return std::make_optional(block->blockHeader()->stateRoot());
-        };
-        co_await m_commitObserver->coOnRollback(result.newHead, std::move(stateRootAt));
         if constexpr (VersionedStorage<GlobalStateStorage>)
         {
-            auto committed = committedView(globalStateStorage);
-            auto const finalizedHash =
-                co_await ledger::getBlockHash(committed, result.newHead, ledger::fromStorage);
-            if (finalizedHash)
+            // Re-anchor the tree before touching the observer: the backend is already rolled
+            // back, and a failed observer rebuild must not leave the old head as the active
+            // tree root.
+            try
             {
-                globalStateStorage.initializeFinalized(*finalizedHash);
+                globalStateStorage.initializeFinalized(result.targetHash);
+            }
+            catch (...)
+            {
+                m_commitObserverUnavailable = true;
+                throw;
             }
         }
+        try
+        {
+            // Re-sync the observer's chain-derived in-memory state AFTER the rollback batch
+            // landed (MPTPruner re-walks the post-rollback roots; Noop ignores the hook). The
+            // lookup only ever resolves blocks <= newHead, whose header rows the rollback
+            // keeps.
+            typename ledger::mpt::CommitObserver::StateRootLookup stateRootAt =
+                [&globalStateStorage, this](
+                    protocol::BlockNumber number) -> task::Task<std::optional<bcos::h256>> {
+                auto committed = committedView(globalStateStorage);
+                auto block = co_await ledger::getBlockData(
+                    committed, number, ledger::HEADER, m_blockFactory.get());
+                if (!block || !block->blockHeader())
+                {
+                    co_return std::nullopt;
+                }
+                co_return std::make_optional(block->blockHeader()->stateRoot());
+            };
+            co_await m_commitObserver->coOnRollback(result.newHead, std::move(stateRootAt));
+        }
+        catch (...)
+        {
+            m_commitObserverUnavailable = true;
+            throw;
+        }
+        m_commitObserverUnavailable = false;
         co_return result;
+    }
+
+    void ensureCommitAllowed() const
+    {
+        if (m_commitObserverUnavailable)
+        {
+            BOOST_THROW_EXCEPTION(CommitObserverUnavailable{
+                "commit state is unavailable after a failed rollback rebuild; "
+                "retry the rollback or restart before committing more blocks"});
+        }
     }
 
     std::reference_wrapper<Scheduler> m_scheduler;
@@ -1740,6 +1771,9 @@ private:
     // stale-reorg retry entirely (the default, keeping pre-Phase-3 behavior and cost);
     // N > 0 journals every commit and allows rewinds of up to N committed blocks.
     int64_t m_reorgWindow = 0;
+    // Set when a rollback could not rebuild the observer (or re-anchor the versioned tree).
+    // All new commits/finalizations fail closed until a successful rollback rebuild or restart.
+    bool m_commitObserverUnavailable = false;
     // Serializes parent resolution, attach and [prepareMPTPruneRows -> merge -> onCommit]
     // against every other call on this instance, including the devp2p sync loop, the Engine
     // external-payload lane and explicit finalization. The MPTPruner stages the block's
