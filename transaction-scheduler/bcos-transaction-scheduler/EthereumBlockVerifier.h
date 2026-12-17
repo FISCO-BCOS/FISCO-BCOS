@@ -1536,8 +1536,7 @@ private:
             co_return extraLayers;
         };
         auto done = [this](typename GlobalStateStorage::NodeId const& blockHash,
-                        std::vector<typename GlobalStateStorage::NodeId> const& pruned)
-            -> task::Task<void> {
+                        std::vector<typename GlobalStateStorage::NodeId> const& pruned) noexcept {
             for (auto const& prunedId : pruned)
             {
                 m_pending.erase(prunedId);
@@ -1548,7 +1547,6 @@ private:
                 m_commitObserver->onCommit(pending->second.number, *pending->second.delta);
                 m_pending.erase(pending);
             }
-            co_return;
         };
         co_return co_await globalStateStorage.finalizeUpToWithHooks(
             std::move(target), std::move(prepare), std::move(done));
@@ -1561,6 +1559,8 @@ public:
     /// (the MPT pruner rebuilds its counts from the new head). Serialized against
     /// verifyAndCommit on m_commitMutex. @throws RollbackRefused when the target is beyond
     /// the reorg window or a journal row is missing — the caller turns that into a resync.
+    /// If a completed rollback could not rebuild the observer, calling again with the same
+    /// target retries only tree-root/observer reconstruction without another backend rewind.
     template <class GlobalStateStorage>
     task::Task<RollbackResult> rollbackChain(
         GlobalStateStorage& globalStateStorage, protocol::BlockNumber targetNumber)
@@ -1698,23 +1698,10 @@ public:
     }
 
 private:
-    /// m_commitMutex must already be held (verifyAndCommit's stale-reorg retry and the public
-    /// rollbackChain both are): the rollback body plus the observer re-sync.
     template <class GlobalStateStorage>
-    task::Task<RollbackResult> rollbackChainLocked(
-        GlobalStateStorage& globalStateStorage, protocol::BlockNumber targetNumber)
+    task::Task<void> rebuildCommitObserver(
+        GlobalStateStorage& globalStateStorage, RollbackResult const& result)
     {
-        if constexpr (VersionedStorage<GlobalStateStorage>)
-        {
-            if (!globalStateStorage.empty())
-            {
-                BOOST_THROW_EXCEPTION(RollbackRefused{
-                    "physical rollback is unavailable while candidate nodes are present; "
-                    "discard or finalize the candidates before rollback"});
-            }
-        }
-        auto result =
-            co_await rollbackCommittedChain(globalStateStorage, targetNumber, m_reorgWindow);
         if constexpr (VersionedStorage<GlobalStateStorage>)
         {
             // Re-anchor the tree before touching the observer: the backend is already rolled
@@ -1756,6 +1743,38 @@ private:
             throw;
         }
         m_commitObserverUnavailable = false;
+        m_rollbackAwaitingObserver.reset();
+    }
+
+    /// m_commitMutex must already be held (verifyAndCommit's stale-reorg retry and the public
+    /// rollbackChain both are): the rollback body plus the observer re-sync.
+    template <class GlobalStateStorage>
+    task::Task<RollbackResult> rollbackChainLocked(
+        GlobalStateStorage& globalStateStorage, protocol::BlockNumber targetNumber)
+    {
+        if constexpr (VersionedStorage<GlobalStateStorage>)
+        {
+            if (!globalStateStorage.empty())
+            {
+                BOOST_THROW_EXCEPTION(RollbackRefused{
+                    "physical rollback is unavailable while candidate nodes are present; "
+                    "discard or finalize the candidates before rollback"});
+            }
+        }
+        if (m_commitObserverUnavailable && m_rollbackAwaitingObserver &&
+            m_rollbackAwaitingObserver->newHead == targetNumber)
+        {
+            // The physical rollback completed but the derived tree/observer state did not.
+            // Retrying this canonical head must not re-enter rollbackCommittedChain (which
+            // rejects targetNumber == head); only rebuild the derived state.
+            auto result = *m_rollbackAwaitingObserver;
+            co_await rebuildCommitObserver(globalStateStorage, result);
+            co_return result;
+        }
+        auto result =
+            co_await rollbackCommittedChain(globalStateStorage, targetNumber, m_reorgWindow);
+        m_rollbackAwaitingObserver = result;
+        co_await rebuildCommitObserver(globalStateStorage, result);
         co_return result;
     }
 
@@ -1765,7 +1784,8 @@ private:
         {
             BOOST_THROW_EXCEPTION(CommitObserverUnavailable{
                 "commit state is unavailable after a failed rollback rebuild; "
-                "retry the rollback or restart before committing more blocks"});
+                "retry the rollback for the same target or restart before committing more "
+                "blocks"});
         }
     }
 
@@ -1793,6 +1813,9 @@ private:
     // Set when a rollback could not rebuild the observer (or re-anchor the versioned tree).
     // All new commits/finalizations fail closed until a successful rollback rebuild or restart.
     bool m_commitObserverUnavailable = false;
+    // Physical rollback completed but tree-root/observer reconstruction failed. Retrying
+    // rollbackChain with this newHead rebuilds only the derived state.
+    std::optional<RollbackResult> m_rollbackAwaitingObserver;
     // Serializes parent resolution, attach and [prepareMPTPruneRows -> merge -> onCommit]
     // against every other call on this instance, including the devp2p sync loop, the Engine
     // external-payload lane and explicit finalization. The MPTPruner stages the block's

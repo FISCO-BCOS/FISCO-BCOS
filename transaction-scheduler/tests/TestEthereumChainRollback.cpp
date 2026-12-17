@@ -94,6 +94,7 @@ using RBBackendStorage = memory_storage::MemoryStorage<StateKey, StateValue,
 using RBCheckpointBackend = TrivialCheckpointStorage<StateKey, StateValue, RBBackendStorage>;
 using RBVersionedMultiLayerStorage =
     VersionedMultiLayerStorage<RBMutableStorage, void, RBCheckpointBackend>;
+using RBFifoMultiLayerStorage = MultiLayerStorage<RBMutableStorage, void, RBCheckpointBackend>;
 
 static const u256 RBFunding = u256(1000000000000000000ULL);  // 1 ETH
 static const u256 RBBaseFee = u256(1000000000);              // 1 gwei
@@ -371,16 +372,18 @@ task::Task<void> RBSetupGenesis(RBFixture& fixture, RBChain& chain)
 /// Produce + commit blocks 1..count through @p verifier (each one sender->recipient
 /// transfer of 100 wei), exactly like TestMPTPrunerSyncWiring's loop: the production side
 /// runs on a SEPARATE VersionedMultiLayerStorage over the same backend, then the block replays
-/// through verifyAndCommit on the fixture's storage.
+/// through verifyAndCommit on @p verifierStorage.
+template <class VerifierStorage>
 task::Task<void> RBDriveChain(RBFixture& fixture, SchedulerSerialImpl& scheduler,
     EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor>& verifier,
-    bcos::test::FakeLedger& fakeLedger, RBChain& chain, protocol::BlockNumber count)
+    bcos::test::FakeLedger& fakeLedger, VerifierStorage& verifierStorage, RBChain& chain,
+    protocol::BlockNumber count)
 {
     scheduler_v1::EvmcForkTimestamps forks;
     forks.londonTime = 0;
     forks.parisTime = 0;
     forks.shanghaiTime = 0;
-    using ViewType = RBVersionedMultiLayerStorage::ViewType;
+    using ViewType = typename VerifierStorage::ViewType;
     EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor>::StateRootCalculator<ViewType>
         stateRootCalc = [](ViewType&, uint32_t) -> task::Task<crypto::HashType> {
         BOOST_THROW_EXCEPTION(
@@ -445,9 +448,9 @@ task::Task<void> RBDriveChain(RBFixture& fixture, SchedulerSerialImpl& scheduler
         prodStorage.attach(producedHash, prodParent, {view.m_mutableStorage});
         prodParent = producedHash;
 
-        auto result = co_await verifier.verifyAndCommit(fixture.multiLayerStorage, fakeLedger,
-            ethHeader, prevEthHeader, std::vector<bcos::bytes>{raw}, std::vector<bcos::bytes>{},
-            forks, 1, std::vector<bcos::bytes>{}, 0, decoder, stateRootCalc);
+        auto result = co_await verifier.verifyAndCommit(verifierStorage, fakeLedger, ethHeader,
+            prevEthHeader, std::vector<bcos::bytes>{raw}, std::vector<bcos::bytes>{}, forks, 1,
+            std::vector<bcos::bytes>{}, 0, decoder, stateRootCalc);
         BOOST_REQUIRE_MESSAGE(result.valid, "block " << number << " invalid: " << result.error);
         // FakeLedger::prewriteBlock is a no-op: write the ledger metadata rows the real
         // Ledger::prewriteBlock would have written (same as TestMPTPrunerSyncWiring).
@@ -459,6 +462,87 @@ task::Task<void> RBDriveChain(RBFixture& fixture, SchedulerSerialImpl& scheduler
         chain.hashes[number] = bcos::protocol::ethHeaderHash(ethHeader);
         chain.roots[number] = stateRoot;
         prevEthHeader = ethHeader;
+    }
+}
+
+task::Task<void> RBDriveChain(RBFixture& fixture, SchedulerSerialImpl& scheduler,
+    EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor>& verifier,
+    bcos::test::FakeLedger& fakeLedger, RBChain& chain, protocol::BlockNumber count)
+{
+    co_return co_await RBDriveChain(
+        fixture, scheduler, verifier, fakeLedger, fixture.multiLayerStorage, chain, count);
+}
+
+template <class VerifierStorage>
+task::Task<void> RBObserverFailureRecovery(
+    RBFixture& fixture, SchedulerSerialImpl& scheduler, VerifierStorage& verifierStorage)
+{
+    RBChain chain;
+    co_await RBSetupGenesis(fixture, chain);
+
+    constexpr int64_t c_reorgWindow = 4;
+    auto fakeLedger = std::make_shared<bcos::test::FakeLedger>();
+    auto observer = std::make_shared<RBThrowingRollbackObserver>();
+    using Verifier = EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor>;
+    Verifier verifier(scheduler, *fixture.executor, *fixture.blockFactory, observer, c_reorgWindow);
+    co_await RBDriveChain(fixture, scheduler, verifier, *fakeLedger, verifierStorage, chain, 4);
+
+    observer->throwOnRollback = true;
+    BOOST_CHECK_THROW(co_await verifier.rollbackChain(verifierStorage, 2), std::runtime_error);
+    BOOST_CHECK_EQUAL(observer->rollbackCalls, 1);
+    if constexpr (requires { verifierStorage.finalizedTip(); })
+    {
+        BOOST_CHECK_EQUAL(verifierStorage.finalizedTip(), chain.hashes[2]);
+        BOOST_CHECK_EQUAL(verifierStorage.size(), 0U);
+    }
+    auto headEntry = co_await storage2::readOne(fixture.backendStorage,
+        StateKeyView{ledger::SYS_CURRENT_STATE, ledger::SYS_KEY_CURRENT_NUMBER});
+    BOOST_REQUIRE(headEntry);
+    BOOST_CHECK_EQUAL(headEntry->get(), "2");
+    BOOST_CHECK_EQUAL(co_await RBReadBalance(fixture.backendStorage, chain.recipient), u256(200));
+
+    auto forkHeader = RBEmptyChildHeader(chain.headers[1], kGasLimit);
+    scheduler_v1::EvmcForkTimestamps forks;
+    forks.londonTime = 0;
+    forks.parisTime = 0;
+    forks.shanghaiTime = 0;
+    using ViewType = typename VerifierStorage::ViewType;
+    Verifier::StateRootCalculator<ViewType> stateRootCalc =
+        [](ViewType&, uint32_t) -> task::Task<crypto::HashType> {
+        BOOST_THROW_EXCEPTION(
+            std::runtime_error{"legacy state-root fold must not run for executor v2"});
+    };
+    auto decoder = [&chain](bcos::bytes const& raw) -> protocol::Transaction::Ptr {
+        return chain.rawToTx.at(raw);
+    };
+    BOOST_CHECK_THROW(co_await verifier.verifyAndCommit(verifierStorage, *fakeLedger, forkHeader,
+                          chain.headers[1], std::vector<bcos::bytes>{}, std::vector<bcos::bytes>{},
+                          forks, 1, std::vector<bcos::bytes>{}, 0, decoder, stateRootCalc),
+        CommitObserverUnavailable);
+
+    // Retrying the completed target must only rebuild tree/observer state, not re-enter the
+    // physical rollback (which would reject target == head).
+    observer->throwOnRollback = false;
+    auto recovered = co_await verifier.rollbackChain(verifierStorage, 2);
+    BOOST_CHECK_EQUAL(recovered.newHead, 2);
+    BOOST_CHECK_EQUAL(recovered.targetHash, chain.hashes[2]);
+    BOOST_CHECK_EQUAL(observer->rollbackCalls, 2);
+    if constexpr (requires { verifierStorage.finalizedTip(); })
+    {
+        BOOST_CHECK_EQUAL(verifierStorage.finalizedTip(), chain.hashes[2]);
+        BOOST_CHECK_EQUAL(verifierStorage.size(), 0U);
+    }
+    BOOST_CHECK_EQUAL(co_await RBReadBalance(fixture.backendStorage, chain.recipient), u256(200));
+
+    auto child = co_await verifier.verifyAndCommit(verifierStorage, *fakeLedger, forkHeader,
+        chain.headers[1], std::vector<bcos::bytes>{}, std::vector<bcos::bytes>{}, forks, 1,
+        std::vector<bcos::bytes>{}, 0, decoder, stateRootCalc);
+    BOOST_REQUIRE_MESSAGE(child.valid, "recovered child block invalid: " << child.error);
+    if constexpr (requires { verifierStorage.finalizedTip(); })
+    {
+        BOOST_CHECK_EQUAL(
+            verifierStorage.finalizedTip(), bcos::protocol::ethHeaderHash(forkHeader));
+        BOOST_CHECK_EQUAL(verifierStorage.size(), 0U);
     }
 }
 }  // namespace
@@ -558,6 +642,48 @@ BOOST_FIXTURE_TEST_CASE(staleReorgRequiresExplicitRollbackThenCommits, RBFixture
             auto head = co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
             BOOST_CHECK_EQUAL(head, 2);
         }
+    }());
+}
+
+// The retained FIFO verifier path keeps its automatic shallow-reorg retry: a stale fork
+// below the committed head rolls back through the journal and commits in one call.
+BOOST_FIXTURE_TEST_CASE(fifoStaleForkAutoRollsBackAndCommits, RBFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testRBFifoStale");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        RBChain chain;
+        co_await RBSetupGenesis(*this, chain);
+
+        constexpr int64_t c_reorgWindow = 4;
+        auto fakeLedger = std::make_shared<bcos::test::FakeLedger>();
+        using Verifier = EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor>;
+        Verifier verifier(scheduler, *executor, *blockFactory, nullptr, c_reorgWindow);
+        RBFifoMultiLayerStorage fifoStorage{checkpointBackend};
+        co_await RBDriveChain(*this, scheduler, verifier, *fakeLedger, fifoStorage, chain, 4);
+        BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(400));
+
+        auto forkHeader = RBEmptyChildHeader(chain.headers[1], kGasLimit);
+        scheduler_v1::EvmcForkTimestamps forks;
+        forks.londonTime = 0;
+        forks.parisTime = 0;
+        forks.shanghaiTime = 0;
+        using ViewType = RBFifoMultiLayerStorage::ViewType;
+        Verifier::StateRootCalculator<ViewType> stateRootCalc =
+            [](ViewType&, uint32_t) -> task::Task<crypto::HashType> {
+            BOOST_THROW_EXCEPTION(
+                std::runtime_error{"legacy state-root fold must not run for executor v2"});
+        };
+        auto decoder = [&chain](bcos::bytes const& raw) -> protocol::Transaction::Ptr {
+            return chain.rawToTx.at(raw);
+        };
+
+        auto result = co_await verifier.verifyAndCommit(fifoStorage, *fakeLedger, forkHeader,
+            chain.headers[1], std::vector<bcos::bytes>{}, std::vector<bcos::bytes>{}, forks, 1,
+            std::vector<bcos::bytes>{}, 0, decoder, stateRootCalc);
+        BOOST_REQUIRE_MESSAGE(result.valid, "FIFO fork block invalid: " << result.error);
+        BOOST_CHECK_EQUAL(result.stateRoot, chain.roots[2]);
+        BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(200));
     }());
 }
 
@@ -921,59 +1047,24 @@ BOOST_FIXTURE_TEST_CASE(rollbackRefusesMissingTargetHash, RBFixture)
     }());
 }
 
-BOOST_FIXTURE_TEST_CASE(rollbackObserverFailureKeepsTreeRootAndBlocksCommits, RBFixture)
+BOOST_FIXTURE_TEST_CASE(rollbackObserverFailureRecoversAtSameTargetVersioned, RBFixture)
 {
     task::syncWait([&, this]() -> task::Task<void> {
         auto ioServicePool =
-            std::make_shared<bcos::IOServicePool>(1, "testRBObserverRollbackFailure");
+            std::make_shared<bcos::IOServicePool>(1, "testRBObserverRollbackRecovery");
         SchedulerSerialImpl scheduler(ioServicePool);
-        RBChain chain;
-        co_await RBSetupGenesis(*this, chain);
+        co_await RBObserverFailureRecovery(*this, scheduler, multiLayerStorage);
+    }());
+}
 
-        constexpr int64_t c_reorgWindow = 4;
-        auto fakeLedger = std::make_shared<bcos::test::FakeLedger>();
-        auto observer = std::make_shared<RBThrowingRollbackObserver>();
-        using Verifier = EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor>;
-        Verifier verifier(scheduler, *executor, *blockFactory, observer, c_reorgWindow);
-        co_await RBDriveChain(*this, scheduler, verifier, *fakeLedger, chain, 4);
-
-        observer->throwOnRollback = true;
-        BOOST_CHECK_THROW(
-            co_await verifier.rollbackChain(multiLayerStorage, 2), std::runtime_error);
-        BOOST_CHECK_EQUAL(observer->rollbackCalls, 1);
-        // The backend rollback and the versioned tree root move together even when the
-        // observer rebuild throws.
-        BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), chain.hashes[2]);
-        BOOST_CHECK_EQUAL(multiLayerStorage.size(), 0U);
-        auto headEntry = co_await storage2::readOne(backendStorage,
-            StateKeyView{ledger::SYS_CURRENT_STATE, ledger::SYS_KEY_CURRENT_NUMBER});
-        BOOST_REQUIRE(headEntry);
-        BOOST_CHECK_EQUAL(headEntry->get(), "2");
-        BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(200));
-
-        // Until the observer is rebuilt, new commits fail closed without touching the tree.
-        auto forkHeader = RBEmptyChildHeader(chain.headers[1], kGasLimit);
-        scheduler_v1::EvmcForkTimestamps forks;
-        forks.londonTime = 0;
-        forks.parisTime = 0;
-        forks.shanghaiTime = 0;
-        using ViewType = RBVersionedMultiLayerStorage::ViewType;
-        Verifier::StateRootCalculator<ViewType> stateRootCalc =
-            [](ViewType&, uint32_t) -> task::Task<crypto::HashType> {
-            BOOST_THROW_EXCEPTION(
-                std::runtime_error{"legacy state-root fold must not run for executor v2"});
-        };
-        auto decoder = [&chain](bcos::bytes const& raw) -> protocol::Transaction::Ptr {
-            return chain.rawToTx.at(raw);
-        };
-        BOOST_CHECK_THROW(
-            co_await verifier.verifyAndCommit(multiLayerStorage, *fakeLedger, forkHeader,
-                chain.headers[1], std::vector<bcos::bytes>{}, std::vector<bcos::bytes>{}, forks, 1,
-                std::vector<bcos::bytes>{}, 0, decoder, stateRootCalc),
-            CommitObserverUnavailable);
-        BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), chain.hashes[2]);
-        BOOST_CHECK_EQUAL(multiLayerStorage.size(), 0U);
-        BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(200));
+BOOST_FIXTURE_TEST_CASE(rollbackObserverFailureRecoversAtSameTargetFifo, RBFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool =
+            std::make_shared<bcos::IOServicePool>(1, "testRBObserverRollbackRecoveryFifo");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        RBFifoMultiLayerStorage fifoStorage{checkpointBackend};
+        co_await RBObserverFailureRecovery(*this, scheduler, fifoStorage);
     }());
 }
 

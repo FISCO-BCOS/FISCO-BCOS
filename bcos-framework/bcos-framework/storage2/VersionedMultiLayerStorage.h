@@ -24,6 +24,7 @@
 #include <mutex>
 #include <optional>
 #include <semaphore>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -317,21 +318,22 @@ public:
             }
             co_return {};
         };
-        auto done = [](NodeId const&, std::vector<NodeId> const&) -> task::Task<void> {
-            co_return;
-        };
+        auto done = [](NodeId const&, std::vector<NodeId> const&) noexcept {};
         co_return co_await finalizeUpToWithHooks(
             std::move(target), std::move(prepare), std::move(done));
     }
 
     /// Finalize the whole path to @p target in one finalization/retirement context. `prepare`
     /// is awaited before each node's merge and returns transient layers for that node (merged
-    /// but never attached to the tree). `done` is awaited after the node's durable publication
-    /// and before the next node, with that node's pruned ids; it must not throw. Keeping the
-    /// whole path in one call preserves the retired views of every pruned branch in the path.
+    /// but never attached to the tree). `done` is called synchronously after the node's durable
+    /// publication and before the next node, with that node's pruned ids; it must be noexcept
+    /// so no post-merge coroutine allocation or exception can interrupt observer notification.
+    /// Keeping the whole path in one call preserves the retired views of every pruned branch.
     template <class Prepare, class Done>
     task::Task<FinalizationReport> finalizeUpToWithHooks(NodeId target, Prepare prepare, Done done)
     {
+        static_assert(std::is_nothrow_invocable_v<Done&, NodeId const&, std::vector<NodeId> const&>,
+            "finalizeUpToWithHooks completion hook must be noexcept");
         FinalizationGuard finalizeGuard(m_finalizeSemaphore);
         FinalizationReport report;
         std::vector<NodeId> path;
@@ -529,7 +531,7 @@ public:
                 }
                 ++m_generation;
             }
-            co_await done(id, plan.pruned);
+            done(id, plan.pruned);
         }
         co_return report;
     }
