@@ -19,9 +19,7 @@
 #include "bcos-ops/OpsError.h"
 #include "bcos-ops/RpcClient.h"
 #include <bcos-boostssl/websocket/WsSession.h>
-#include <bcos-boostssl/websocket/WsStream.h>
 #include <bcos-cpp-sdk/Sdk.h>
-#include <boost/asio/post.hpp>
 #include <algorithm>
 #include <chrono>
 #include <future>
@@ -111,9 +109,6 @@ public:
 
     void drainReplies(std::chrono::milliseconds _limit) override
     {
-        // The SDK posts sends on a single I/O thread. The barrier lets those posts reach
-        // the queue before we check it. The last frame can still be in an async write after
-        // it leaves the queue, so wait for in-flight writes too before the CLI exits.
         std::vector<std::weak_ptr<bcos::boostssl::ws::WsSession>> sessions;
         {
             std::lock_guard<std::mutex> lock(m_replied->mutex);
@@ -123,26 +118,10 @@ public:
         for (auto const& weak : sessions)
         {
             auto session = weak.lock();
-            if (!session)
-            {
-                continue;
-            }
-            auto barrier = std::make_shared<std::promise<bool>>();
-            auto passed = barrier->get_future();
-            boost::asio::post(
-                session->wsStreamDelegate()->tcpStream().get_executor(), [barrier, weak]() {
-                    auto current = weak.lock();
-                    barrier->set_value(current && current->isConnected());
-                });
-            if (passed.wait_until(deadline) != std::future_status::ready)
-            {
-                return;
-            }
-            if (!passed.get())
-            {
-                continue;
-            }
-            while (session->hasPendingWrites() && std::chrono::steady_clock::now() < deadline)
+            // The subscriber exits immediately after draining. Keep it alive while any reply
+            // is posted to the executor, in the write queue, or still being written.
+            while (session && std::chrono::steady_clock::now() < deadline &&
+                   session->hasPendingWrites())
             {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
