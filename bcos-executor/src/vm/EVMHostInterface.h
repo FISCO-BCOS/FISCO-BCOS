@@ -29,5 +29,23 @@ namespace bcos
 namespace executor
 {
 const evmc_host_interface* getHostInterface();
+
+// EVMC ABI 19 returns the entire state-gas budget on any failure, including REVERT.
+// Apply this after the host has mapped the child's final status.
+inline evmc_result makeHostCallResult(const evmc_message& message, evmc_result result) noexcept
+{
+    if (result.status_code != EVMC_SUCCESS)
+    {
+        result.state_gas = {.left = message.state_gas, .spilled = 0};
+    }
+    return result;
+}
+
+inline evmc_result makeHostCallResult(const evmc_message& message, evmc_status_code status) noexcept
+{
+    evmc_result result{};
+    result.status_code = status;
+    return makeHostCallResult(message, result);
+}
 }  // namespace executor
 }  // namespace bcos
