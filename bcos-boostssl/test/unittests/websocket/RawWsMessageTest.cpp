@@ -10,7 +10,9 @@
 
 #include <bcos-boostssl/websocket/Common.h>
 #include <bcos-boostssl/websocket/WsMessage.h>
+#include <bcos-boostssl/websocket/WsSession.h>
 #include <boost/test/unit_test.hpp>
+#include <functional>
 
 using namespace bcos;
 using namespace bcos::boostssl::ws;
@@ -71,6 +73,39 @@ BOOST_AUTO_TEST_CASE(encodeAppendsPayloadDecodeRestoresIt)
     auto consumed = decoded.decode(bcos::ref(buffer));
     BOOST_CHECK_EQUAL(consumed, static_cast<int64_t>(buffer.size()));
     BOOST_CHECK(decoded.payload().toBytes() == data);
+}
+
+BOOST_AUTO_TEST_CASE(backloggedSendsDequeueInSubmissionOrder)
+{
+    struct BusySession : WsSession
+    {
+        BusySession() : WsSession(nullptr) { m_writing = true; }
+
+        void completeWrite()
+        {
+            m_writing = false;
+            onWritePacket();
+        }
+    } session;
+    session.setRawMessage(true);
+    auto first = std::make_shared<WsSession::Message>();
+    auto second = std::make_shared<WsSession::Message>();
+    // Force the second packet to have the higher pointer priority, so a priority queue
+    // with default shared_ptr ordering cannot accidentally pass the regression.
+    if (std::less<std::shared_ptr<WsSession::Message>>{}(second, first))
+    {
+        std::swap(first, second);
+    }
+    session.send(first);
+    session.send(second);
+    BOOST_REQUIRE_EQUAL(session.writeQueueSize(), 2U);
+
+    // A disconnected test session discards the packet after the production dequeue.
+    session.completeWrite();
+    BOOST_CHECK_EQUAL(first.use_count(), 1);
+    BOOST_CHECK_EQUAL(second.use_count(), 2);
+    session.completeWrite();
+    BOOST_CHECK_EQUAL(session.writeQueueSize(), 0U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
