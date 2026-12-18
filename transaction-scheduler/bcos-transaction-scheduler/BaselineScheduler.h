@@ -15,6 +15,7 @@
 #include "bcos-framework/transaction-scheduler/TransactionScheduler.h"
 #include "bcos-ledger/mpt/CommitObserver.h"
 #include "bcos-ledger/mpt/MPTDeltaLayer.h"
+#include <bcos-task/Mutex.h>
 #include <bcos-utilities/BlockStat.h>
 #include <bcos-utilities/BoostLog.h>
 #include <bcos-utilities/Common.h>
@@ -125,7 +126,7 @@ private:
     // atomics needed. m_lastExecutedBlockNumber is owned by m_executeMutex;
     // m_lastCommittedBlockNumber is owned by m_commitMutex.
     int64_t m_lastExecutedBlockNumber{-1};
-    std::mutex m_executeMutex;
+    task::Mutex m_executeMutex;
     int64_t m_lastCommittedBlockNumber{-1};
     std::mutex m_commitMutex;
     tbb::task_group m_asyncGroup;
