@@ -25,6 +25,7 @@
 #include "BodySequence.h"
 #include "HeaderChain.h"
 #include <functional>
+#include <span>
 
 namespace bcos::devp2p::sync
 {
@@ -68,9 +69,8 @@ public:
             size_t processed = 0;
             while (processed < headers.size())
             {
-                std::vector<HeaderWithHash> pending(
-                    headers.begin() + static_cast<std::ptrdiff_t>(processed), headers.end());
-                auto blocks = m_bodySequence.requestBodies(_session, pending);
+                auto blocks = m_bodySequence.requestBodiesForRange(
+                    _session, std::span{headers}.subspan(processed));
                 if (blocks.empty())
                 {
                     throw std::runtime_error("BlockExchange: peer returned no bodies");

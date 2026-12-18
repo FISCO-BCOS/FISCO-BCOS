@@ -25,9 +25,7 @@
 #include "AirNodeInitializer.h"
 #include "Common.h"
 #include "libinitializer/CommandHelper.h"
-#include <bcos-crypto/signature/key/KeyFactoryImpl.h>
 #include <bcos-ops/Cli.h>
-#include <bcos-tool/NodeConfig.h>
 #include <bcos-utilities/BoostLogInitializer.h>
 #include <execinfo.h>
 
@@ -116,12 +114,9 @@ int main(int argc, const char* argv[])
             }
             auto logInitializer = std::make_shared<bcos::BoostLogInitializer>();
             logInitializer->initLog(param.configFilePath);
-            auto nodeConfig = std::make_shared<bcos::tool::NodeConfig>(
-                std::make_shared<bcos::crypto::KeyFactoryImpl>());
-            nodeConfig->loadGenesisConfig(param.genesisFilePath);
-            nodeConfig->loadConfig(param.configFilePath);
             auto nodeInitializer = std::make_shared<bcos::initializer::Initializer>();
             nodeInitializer->initConfig(param.configFilePath, param.genesisFilePath, "", true);
+            auto nodeConfig = nodeInitializer->nodeConfig();
             if (param.hasOp(bcos::initializer::Params::operation::Snapshot) ||
                 param.hasOp(bcos::initializer::Params::operation::SnapshotWithoutTxAndReceipt))
             {

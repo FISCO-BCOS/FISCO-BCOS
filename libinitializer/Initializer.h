@@ -185,6 +185,9 @@ public:
     virtual void initConfig(std::string const& _configFilePath, std::string const& _genesisFile,
         std::string const& _privateKeyPath, bool _airVersion);
 
+    void initConfig(tool::NodeConfig::Ptr nodeConfig, boost::property_tree::ptree const& config,
+        std::string const& _privateKeyPath, bool _airVersion);
+
     /// NOTE: this should be last called
     void initSysContract();
     bcos::storage::TransactionalStorageInterface::Ptr storage() { return m_storage; }

@@ -16,6 +16,7 @@
 #
 # Usage (from repo root after building fisco-bcos):
 #   bash tools/.ci/c2-e2e.sh
+#   bash tools/.ci/c2-e2e.sh --build-only  # stage the OP tools without starting the devnet
 set -euo pipefail
 
 REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
@@ -72,7 +73,7 @@ prepare_op_monorepo_for_go_build() {
 # optimism pins forge in mise.toml; newer forge runs forge-lint during build and fails.
 # Scope only forge (not cast) so e2e can keep a newer cast with `send --data`.
 ensure_op_forge() {
-  local pin forge_dir
+  local pin forge_dir active_forge forge_version
   pin="$(yq -r '.tools.forge' "$OP_MONOREPO/mise.toml" 2>/dev/null || true)"
   # An unreadable pin must be loud, not silently fall back to a hardcoded version:
   # the pin exists precisely because a wrong-version forge fails the op-deployer
@@ -85,6 +86,17 @@ ensure_op_forge() {
     else
       die "cannot read the forge pin from $OP_MONOREPO/mise.toml (got '${pin}') — fix yq or the pin file"
     fi
+  fi
+  # CI installs the pinned forge on PATH. Local runs may instead have that version
+  # in foundryup's version directory alongside a different default forge.
+  if active_forge="$(command -v forge)" && forge_version="$("$active_forge" --version)" &&
+      [[ "$forge_version" =~ (^|[[:space:]])v?([0-9]+\.[0-9]+\.[0-9]+)([-+[:space:]]|$) ]] &&
+      [[ "${BASH_REMATCH[2]}" == "$pin" ]]; then
+    OP_FORGE_BIN_DIR="$(dirname "$active_forge")"
+    return
+  fi
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    die "forge on PATH must match the OP monorepo pin ${pin} (got '${forge_version:-not found}')"
   fi
   forge_dir="${HOME}/.foundry/versions/v${pin}"
   if [[ ! -x "${forge_dir}/forge" ]]; then
@@ -147,6 +159,10 @@ fi
 for b in op-deployer op-node op-batcher; do
   [ -x "$BIN_DIR/$b" ] || die "missing $BIN_DIR/$b"
 done
+
+if [[ "${1:-}" == "--build-only" ]]; then
+  exit 0
+fi
 
 # The existence check runs in BOTH modes: SKIP_FISCO_BUILD=1 only documents that the
 # binary came from the prebuilt artifact instead of a local build — it must not skip the
