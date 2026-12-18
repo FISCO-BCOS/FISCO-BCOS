@@ -129,7 +129,11 @@ public:
                                   // byte of deployed code; was nothing up front on v0 (21000
                                   // for a value transfer only), 21000 for a top-level call
                                   // only on v1, and 20 gas per byte on both.
+        bugfix_v0_web3_receipt_gas_price,  // #5776: opt in to pricing v0 Web3 receipts as V1.
     };
+
+    static constexpr auto c_v0Web3ReceiptGasPriceMinVersion =
+        protocol::BlockVersion::V3_18_0_VERSION;
 
     // magic_enum reflects values in its default range [-128, 127]; a flag past it would drop out
     // of get/set/string2Flag.

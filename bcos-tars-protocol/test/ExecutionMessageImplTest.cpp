@@ -9,6 +9,7 @@
  */
 
 #include "bcos-tars-protocol/protocol/ExecutionMessageImpl.h"
+#include "bcos-tars-protocol/Common.h"
 #include <bcos-utilities/Common.h>
 #include <boost/test/unit_test.hpp>
 #include <stdexcept>
@@ -130,6 +131,39 @@ BOOST_AUTO_TEST_CASE(gasPriceFieldsRoundTrip)
     BOOST_CHECK_EQUAL(msg->maxFeePerGas(), "0x20");
     BOOST_CHECK_EQUAL(msg->maxPriorityFeePerGas(), "0x5");
     BOOST_CHECK_EQUAL(msg->effectiveGasPrice(), "0x15");
+}
+
+BOOST_AUTO_TEST_CASE(actualGasChargeIsAnOptionalResultField)
+{
+    bcostars::ExecutionMessage raw;
+    ExecutionMessageImpl message([&raw] { return &raw; });
+    message.setType(bcos::protocol::ExecutionMessage::FINISHED);
+    message.setGasPrice("0x7");
+    auto const encode = [&] {
+        tars::TarsOutputStream<bcostars::protocol::BufferWriterByteVector> output;
+        message.inner().writeTo(output);
+        bytes buffer;
+        output.swap(buffer);
+        return buffer;
+    };
+    auto const decode = [](bytes const& buffer) {
+        tars::TarsInputStream<tars::BufferReader> input;
+        input.setBuffer(reinterpret_cast<char const*>(buffer.data()), buffer.size());
+        bcostars::ExecutionMessage result;
+        result.readFrom(input);
+        return result;
+    };
+    auto const legacy = encode();
+    BOOST_CHECK(!decode(legacy).gasCharged);
+    message.setGasCharged(true);
+    auto const charged = encode();
+    BOOST_CHECK_GT(charged.size(), legacy.size());
+    auto paid = decode(charged);
+    ExecutionMessageImpl result([&paid] { return &paid; });
+    BOOST_CHECK(result.gasCharged());
+    BOOST_CHECK_EQUAL(result.gasPrice(), "0x7");
+    message.setGasCharged(false);
+    BOOST_CHECK(encode() == legacy);
 }
 
 // --- Added coverage for take* movers, salt parsing, log entries, contract-table
