@@ -1462,6 +1462,13 @@ public:
         m_testBeforePendingInsertHook = std::move(hook);
     }
 
+    /// Test-only failpoint invoked after a completed physical rollback and before construction
+    /// of the observer-rebuild Task.
+    void setTestBeforeObserverRebuildHook(std::function<void()> hook)
+    {
+        m_testBeforeObserverRebuildHook = std::move(hook);
+    }
+
     template <class GlobalStateStorage>
     void attachPending(GlobalStateStorage& storage, bcos::protocol::BlockNumber number,
         bcos::crypto::HashType const& blockHash, bcos::crypto::HashType const& parentHash,
@@ -1774,6 +1781,11 @@ private:
         auto result =
             co_await rollbackCommittedChain(globalStateStorage, targetNumber, m_reorgWindow);
         m_rollbackAwaitingObserver = result;
+        m_commitObserverUnavailable = true;
+        if (m_testBeforeObserverRebuildHook)
+        {
+            m_testBeforeObserverRebuildHook();
+        }
         co_await rebuildCommitObserver(globalStateStorage, result);
         co_return result;
     }
@@ -1806,15 +1818,17 @@ private:
     // Test-only failpoint; empty in production. Regression tests force pending registration
     // to fail before any candidate node is attached.
     std::function<void()> m_testBeforePendingInsertHook;
+    // Empty in production; tests fail the boundary before observer-rebuild Task construction.
+    std::function<void()> m_testBeforeObserverRebuildHook;
     // EL shallow-reorg window (EthereumChainRollback.h): 0 disables journaling and the
     // stale-reorg retry entirely (the default, keeping pre-Phase-3 behavior and cost);
     // N > 0 journals every commit and allows rewinds of up to N committed blocks.
     int64_t m_reorgWindow = 0;
-    // Set when a rollback could not rebuild the observer (or re-anchor the versioned tree).
-    // All new commits/finalizations fail closed until a successful rollback rebuild or restart.
+    // Set after physical rollback until tree-root/observer reconstruction succeeds. All new
+    // commits/finalizations fail closed until a successful rollback rebuild or restart.
     bool m_commitObserverUnavailable = false;
-    // Physical rollback completed but tree-root/observer reconstruction failed. Retrying
-    // rollbackChain with this newHead rebuilds only the derived state.
+    // Physical rollback completed and tree-root/observer reconstruction is pending or failed.
+    // Retrying rollbackChain with this newHead rebuilds only the derived state.
     std::optional<RollbackResult> m_rollbackAwaitingObserver;
     // Serializes parent resolution, attach and [prepareMPTPruneRows -> merge -> onCommit]
     // against every other call on this instance, including the devp2p sync loop, the Engine

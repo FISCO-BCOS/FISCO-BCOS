@@ -73,6 +73,7 @@
 #include <magic_enum/magic_enum.hpp>
 #include <map>
 #include <memory>
+#include <new>
 #include <sstream>
 #include <vector>
 
@@ -474,8 +475,8 @@ task::Task<void> RBDriveChain(RBFixture& fixture, SchedulerSerialImpl& scheduler
 }
 
 template <class VerifierStorage>
-task::Task<void> RBObserverFailureRecovery(
-    RBFixture& fixture, SchedulerSerialImpl& scheduler, VerifierStorage& verifierStorage)
+task::Task<void> RBObserverFailureRecovery(RBFixture& fixture, SchedulerSerialImpl& scheduler,
+    VerifierStorage& verifierStorage, bool failBeforeObserverRebuild = false)
 {
     RBChain chain;
     co_await RBSetupGenesis(fixture, chain);
@@ -487,12 +488,21 @@ task::Task<void> RBObserverFailureRecovery(
     Verifier verifier(scheduler, *fixture.executor, *fixture.blockFactory, observer, c_reorgWindow);
     co_await RBDriveChain(fixture, scheduler, verifier, *fakeLedger, verifierStorage, chain, 4);
 
-    observer->throwOnRollback = true;
-    BOOST_CHECK_THROW(co_await verifier.rollbackChain(verifierStorage, 2), std::runtime_error);
-    BOOST_CHECK_EQUAL(observer->rollbackCalls, 1);
+    if (failBeforeObserverRebuild)
+    {
+        verifier.setTestBeforeObserverRebuildHook([] { BOOST_THROW_EXCEPTION(std::bad_alloc{}); });
+        BOOST_CHECK_THROW(co_await verifier.rollbackChain(verifierStorage, 2), std::bad_alloc);
+    }
+    else
+    {
+        observer->throwOnRollback = true;
+        BOOST_CHECK_THROW(co_await verifier.rollbackChain(verifierStorage, 2), std::runtime_error);
+    }
+    BOOST_CHECK_EQUAL(observer->rollbackCalls, failBeforeObserverRebuild ? 0 : 1);
     if constexpr (requires { verifierStorage.finalizedTip(); })
     {
-        BOOST_CHECK_EQUAL(verifierStorage.finalizedTip(), chain.hashes[2]);
+        BOOST_CHECK_EQUAL(verifierStorage.finalizedTip(),
+            failBeforeObserverRebuild ? chain.hashes[4] : chain.hashes[2]);
         BOOST_CHECK_EQUAL(verifierStorage.size(), 0U);
     }
     auto headEntry = co_await storage2::readOne(fixture.backendStorage,
@@ -522,11 +532,12 @@ task::Task<void> RBObserverFailureRecovery(
 
     // Retrying the completed target must only rebuild tree/observer state, not re-enter the
     // physical rollback (which would reject target == head).
+    verifier.setTestBeforeObserverRebuildHook({});
     observer->throwOnRollback = false;
     auto recovered = co_await verifier.rollbackChain(verifierStorage, 2);
     BOOST_CHECK_EQUAL(recovered.newHead, 2);
     BOOST_CHECK_EQUAL(recovered.targetHash, chain.hashes[2]);
-    BOOST_CHECK_EQUAL(observer->rollbackCalls, 2);
+    BOOST_CHECK_EQUAL(observer->rollbackCalls, failBeforeObserverRebuild ? 1 : 2);
     if constexpr (requires { verifierStorage.finalizedTip(); })
     {
         BOOST_CHECK_EQUAL(verifierStorage.finalizedTip(), chain.hashes[2]);
@@ -1065,6 +1076,28 @@ BOOST_FIXTURE_TEST_CASE(rollbackObserverFailureRecoversAtSameTargetFifo, RBFixtu
         SchedulerSerialImpl scheduler(ioServicePool);
         RBFifoMultiLayerStorage fifoStorage{checkpointBackend};
         co_await RBObserverFailureRecovery(*this, scheduler, fifoStorage);
+    }());
+}
+
+BOOST_FIXTURE_TEST_CASE(rollbackRebuildTaskFailureRecoversAtSameTargetVersioned, RBFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testRBRebuildTaskRecovery");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        co_await RBObserverFailureRecovery(
+            *this, scheduler, multiLayerStorage, /*failBeforeObserverRebuild=*/true);
+    }());
+}
+
+BOOST_FIXTURE_TEST_CASE(rollbackRebuildTaskFailureRecoversAtSameTargetFifo, RBFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool =
+            std::make_shared<bcos::IOServicePool>(1, "testRBRebuildTaskRecoveryFifo");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        RBFifoMultiLayerStorage fifoStorage{checkpointBackend};
+        co_await RBObserverFailureRecovery(
+            *this, scheduler, fifoStorage, /*failBeforeObserverRebuild=*/true);
     }());
 }
 
