@@ -138,7 +138,6 @@ public:
 
     tool::TreeTopology::Ptr treeRouter() const;
 
-    void setCheckBlockLimit(bool _checkBlockLimit);
     // pre-store backpressure controls (NodeConfig-driven)
     void setPreStoreBackpressureEnabled(bool _enabled);
     void setPreStoreMaxInflight(std::size_t _max);
@@ -197,6 +196,5 @@ private:
     std::unique_ptr<Strand> m_preStoreStrand;
     tool::TreeTopology::Ptr m_treeRouter = nullptr;
     std::atomic_bool m_running = {false};
-    bool m_checkBlockLimit = true;
 };
 }  // namespace bcos::txpool

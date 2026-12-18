@@ -349,7 +349,7 @@ std::function<bool(bool, boost::asio::ssl::verify_context&)> Host::newVerifyCall
         try
         {
             /// return early when the certificate verify failed
-            if (!preverified && hostPtr->m_enableSSLVerify)
+            if (!preverified)
             {
                 HOST_LOG(DEBUG) << LOG_DESC("ssl handshake certificate verify failed")
                                 << LOG_KV("preverified", preverified);
@@ -368,14 +368,13 @@ std::function<bool(bool, boost::asio::ssl::verify_context&)> Host::newVerifyCall
             {
                 return preverified;
             }
-            ////  always return true when disable ssl, return preverified when enable ssl ///
             int crit = 0;
             auto* basic =
                 (BASIC_CONSTRAINTS*)X509_get_ext_d2i(cert, NID_basic_constraints, &crit, NULL);
             if (!basic)
             {
                 HOST_LOG(INFO) << LOG_DESC("Get ca basic failed");
-                return preverified || (!hostPtr->m_enableSSLVerify);
+                return preverified;
             }
 
             /// ignore ca
@@ -384,7 +383,7 @@ std::function<bool(bool, boost::asio::ssl::verify_context&)> Host::newVerifyCall
                 // ca or agency certificate
                 HOST_LOG(TRACE) << LOG_DESC("Ignore CA certificate");
                 BASIC_CONSTRAINTS_free(basic);
-                return preverified || (!hostPtr->m_enableSSLVerify);
+                return preverified;
             }
 
             BASIC_CONSTRAINTS_free(basic);
@@ -428,7 +427,7 @@ std::function<bool(bool, boost::asio::ssl::verify_context&)> Host::newVerifyCall
             OPENSSL_free((void*)certName);
             OPENSSL_free((void*)issuerName);
 
-            return preverified || (!hostPtr->m_enableSSLVerify);
+            return preverified;
         }
         catch (std::exception& e)
         {
@@ -1153,12 +1152,6 @@ void bcos::gateway::Host::setPeerWhitelist(PeerBlackWhitelist _peerWhitelist)
 bcos::gateway::PeerBlackWhitelist& bcos::gateway::Host::peerWhitelist()
 {
     return m_peerWhitelist;
-}
-void bcos::gateway::Host::setEnableSslVerify(bool _enableSSLVerify)
-{
-    m_enableSSLVerify = _enableSSLVerify;
-    HOST_LOG(INFO) << LOG_DESC("setEnableSslVerify")
-                   << LOG_KV("enableSSLVerify", m_enableSSLVerify);
 }
 void bcos::gateway::Host::erasePendingConns(NodeIPEndpoint const& nodeIPEndpoint)
 {

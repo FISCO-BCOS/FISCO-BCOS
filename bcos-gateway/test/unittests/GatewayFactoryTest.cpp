@@ -165,7 +165,6 @@ std::string verifyLegacyNodeId(const std::vector<X509*>& certificates, X509* sig
     auto host = std::make_shared<TestHost>(nullptr, nullptr, nullptr);
     host->setSSLContextPubHandler(factory.sslContextPubHandler());
     host->setSSLContextPubHandlerWithoutExtInfo(factory.sslContextPubHandlerWithoutExtInfo());
-    host->setEnableSslVerify(true);
     std::string signingNodeId;
     BOOST_REQUIRE(factory.sslContextPubHandlerWithoutExtInfo()(sign, signingNodeId));
     host->setPeerWhitelist(PeerBlackWhitelist(PeerBlackWhitelist::Type::Whitelist,

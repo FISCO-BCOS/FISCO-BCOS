@@ -24,6 +24,7 @@
 #include "bcos-framework/protocol/ProtocolInfo.h"
 #include "bcos-front/FrontServiceFactory.h"
 #include "bcos-gateway/Gateway.h"
+#include "bcos-gateway/libp2p/Service.h"
 #include "bcos-gateway/protocol/GatewayNodeStatus.h"
 #include "bcos-utilities/testutils/TestPromptFixture.h"
 
@@ -38,7 +39,8 @@ BOOST_FIXTURE_TEST_SUITE(GatewayNodeManagerTest, TestPromptFixture)
 class FakeGatewayNodeManager : public GatewayNodeManager
 {
 public:
-    FakeGatewayNodeManager() : GatewayNodeManager("", nullptr, nullptr)
+    explicit FakeGatewayNodeManager(P2PInterface::Ptr p2p = nullptr)
+      : GatewayNodeManager("", nullptr, std::move(p2p))
     {
         m_keyFactory = std::make_shared<bcos::crypto::KeyFactoryImpl>();
     }
@@ -473,5 +475,102 @@ BOOST_AUTO_TEST_CASE(test_GatewayNodeManager_remove)
         auto p2pIDs2 = gatewayNodeManager->peersRouterTable()->queryP2pIDs(group1, "a0");
         BOOST_CHECK(p2pIDs2.empty());
     }
+}
+
+BOOST_AUTO_TEST_CASE(test_gatewayStatusFollowsCurrentPeers)
+{
+    FakeGatewayNodeManager manager;
+    auto table = manager.peersRouterTable();
+    auto group = createGroupNodeInfo("group", {"node"});
+    group->setType(GroupType::GROUP_WITH_CONSENSUS_NODE);
+    manager.updatePeerStatus("peer-a", createGatewayNodeStatus(1, "gateway-a", {group}));
+    manager.updatePeerStatus("peer-b", createGatewayNodeStatus(1, "gateway-a", {group}));
+
+    // A new snapshot withdraws groups, even when the gateway UUID stays the same.
+    manager.updatePeerStatus("peer-b", createGatewayNodeStatus(2, "gateway-a", {}));
+    manager.updatePeerStatus("peer-a", createGatewayNodeStatus(2, "gateway-b", {group}));
+    auto previous = table->gatewayInfo("gateway-a");
+    BOOST_REQUIRE(previous);
+    std::string chosenPeer;
+    BOOST_CHECK(!previous->randomChooseP2PNode(chosenPeer, NodeType::CONSENSUS_NODE, "group"));
+
+    manager.onRemoveNodeIDs("peer-b");
+    BOOST_CHECK(!table->gatewayInfo("gateway-a"));
+    BOOST_CHECK(table->gatewayInfo("gateway-b"));
+    manager.onRemoveNodeIDs("peer-a");
+    BOOST_CHECK(!table->gatewayInfo("gateway-b"));
+}
+
+BOOST_AUTO_TEST_CASE(test_rejectedGatewayUUIDDoesNotAdvanceStatus)
+{
+    FakeGatewayNodeManager manager;
+    auto table = manager.peersRouterTable();
+    const auto oversized = std::string(MAX_GATEWAY_UUID_LENGTH + 1, 'a');
+    manager.updatePeerStatus("peer", createGatewayNodeStatus(1, oversized, {}));
+    BOOST_CHECK(table->getAllPeers().empty());
+
+    const auto valid = std::string(MAX_GATEWAY_UUID_LENGTH, 'a');
+    manager.updatePeerStatus("peer", createGatewayNodeStatus(1, valid, {}));
+    BOOST_CHECK(table->gatewayInfo(valid));
+}
+
+BOOST_AUTO_TEST_CASE(test_unreachablePeerDoesNotEnterGatewayStatus)
+{
+    struct ReachabilityProbe : Service
+    {
+        ReachabilityProbe() : Service(P2PInfo{}) {}
+        bool isReachable(P2pID const&) const override { return reachable; }
+        bool reachable = false;
+    };
+    auto service = std::make_shared<ReachabilityProbe>();
+    FakeGatewayNodeManager manager(service);
+    auto status = createGatewayNodeStatus(1, "gateway", {});
+    manager.updatePeerStatus("peer", status);
+    BOOST_CHECK(!manager.peersRouterTable()->gatewayInfo("gateway"));
+    BOOST_CHECK(manager.statusChanged("peer", status->seq()));
+
+    service->reachable = true;
+    manager.updatePeerStatus("peer", status);
+    BOOST_CHECK(manager.peersRouterTable()->gatewayInfo("gateway"));
+    BOOST_CHECK(!manager.statusChanged("peer", status->seq()));
+}
+
+BOOST_AUTO_TEST_CASE(test_failedGatewayStatusUpdateKeepsPreviousMembership)
+{
+    struct FailingStatus : GatewayNodeStatus
+    {
+        const std::vector<GroupNodeInfo::Ptr>& groupNodeInfos() const override
+        {
+            if (read)
+            {
+                throw std::logic_error("gateway status unavailable");
+            }
+            read = true;
+            return GatewayNodeStatus::groupNodeInfos();
+        }
+        mutable bool read = false;
+    };
+    FakeGatewayNodeManager manager;
+    auto table = manager.peersRouterTable();
+    auto group = createGroupNodeInfo("group", {"node"});
+    group->setType(GroupType::GROUP_WITH_CONSENSUS_NODE);
+    manager.updatePeerStatus("peer-a", createGatewayNodeStatus(1, "gateway-a", {group}));
+    manager.updatePeerStatus("peer-b", createGatewayNodeStatus(1, "gateway-a", {group}));
+
+    auto failed = std::make_shared<FailingStatus>();
+    failed->setUUID("gateway-b");
+    failed->setSeq(2);
+    BOOST_CHECK_THROW(manager.updatePeerStatus("peer-a", failed), std::logic_error);
+    BOOST_CHECK(!table->gatewayInfo("gateway-b"));
+
+    manager.onRemoveNodeIDs("peer-b");
+    auto previous = table->gatewayInfo("gateway-a");
+    BOOST_REQUIRE(previous);
+    std::string chosenPeer;
+    BOOST_REQUIRE(previous->randomChooseP2PNode(chosenPeer, NodeType::CONSENSUS_NODE, "group"));
+    BOOST_CHECK_EQUAL(chosenPeer, "peer-a");
+    BOOST_CHECK(table->queryP2pIDs("group", "node") == std::set<P2pID>{"peer-a"});
+    manager.onRemoveNodeIDs("peer-a");
+    BOOST_CHECK(!table->gatewayInfo("gateway-a"));
 }
 BOOST_AUTO_TEST_SUITE_END()

@@ -473,8 +473,7 @@ bcos::task::Task<void> ServiceV2::broadcastMessageToAll(Message::Ptr message,
 
 bool ServiceV2::isReachable(P2pID const& _nodeID) const
 {
-    auto reachableNodes = m_routerTable->getAllReachableNode();
-    return reachableNodes.contains(_nodeID);
+    return m_routerTable->isReachable(_nodeID);
 }
 
 void ServiceV2::sendRespMessageBySession(bytesConstRef _payload, uint32_t _requestSeq,

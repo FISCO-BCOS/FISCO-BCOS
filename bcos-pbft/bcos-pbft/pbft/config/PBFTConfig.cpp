@@ -522,23 +522,14 @@ bool PBFTConfig::verifyProposalQuorumSignatures(PBFTProposalInterface::Ptr const
 
 void PBFTConfig::updateQuorum()
 {
-    if (!m_singlePointConsensus)
+    m_totalQuorum.store(0);
+    ReadGuard lock(x_consensusNodeList);
+    for (const auto& consensusNode : m_consensusNodeList)
     {
-        m_totalQuorum.store(0);
-        ReadGuard lock(x_consensusNodeList);
-        for (const auto& consensusNode : m_consensusNodeList)
-        {
-            m_totalQuorum += consensusNode.voteWeight;
-        }
-        // get m_maxFaultyQuorum
-        m_maxFaultyQuorum = (m_totalQuorum - 1) / 3;
-        m_minRequiredQuorum = m_totalQuorum - m_maxFaultyQuorum;
+        m_totalQuorum += consensusNode.voteWeight;
     }
-    else
-    {
-        m_minRequiredQuorum = 1;
-        m_maxFaultyQuorum = 0;
-    }
+    m_maxFaultyQuorum = (m_totalQuorum - 1) / 3;
+    m_minRequiredQuorum = m_totalQuorum - m_maxFaultyQuorum;
 }
 
 IndexType PBFTConfig::leaderIndex(BlockNumber _proposalIndex)
