@@ -129,6 +129,22 @@ public:
         }
     }
 
+    // Non-blocking teardown for error/overflow drops: cancels pending I/O and closes the
+    // underlying socket without a synchronous WebSocket/TLS close handshake that can block
+    // the shared io_context or race with in-flight async operations.
+    void abort()
+    {
+        bool falseValue = false;
+        if (m_closed.compare_exchange_strong(falseValue, true))
+        {
+            tcpStream().cancel();
+            tcpStream().close();
+            auto& ss = boost::beast::get_lowest_layer(m_stream);
+            ws::WsTools::close(ss.socket());
+            WEBSOCKET_STREAM(INFO) << LOG_DESC("aborted websocket stream") << LOG_KV("this", this);
+        }
+    }
+
     void shutdown(boost::beast::tcp_stream& tcpStream)
     {
         // do nothing
@@ -226,6 +242,7 @@ public:
     void setMaxReadMsgSize(uint32_t _maxValue);
     bool open();
     void close();
+    void abort();
     std::string localEndpoint();
     std::string remoteEndpoint();
 
