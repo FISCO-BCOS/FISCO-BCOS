@@ -903,13 +903,14 @@ BOOST_FIXTURE_TEST_CASE(attachPendingKeepsPendingConsistent, EEBVFixture)
 
         // a already belongs to finalized; claiming parent b must fail before the pending
         // delta of the failed registration survives.
-        BOOST_CHECK_THROW(verifier.attachPending(multiLayerStorage, 1, a, b, layers, makeDelta(99)),
+        BOOST_CHECK_THROW(
+            co_await verifier.attachPending(multiLayerStorage, 1, a, b, layers, makeDelta(99)),
             bcos::storage2::StorageNodeConflictError);
 
-        verifier.attachPending(multiLayerStorage, 1, a, finalized, layers, makeDelta(11));
+        co_await verifier.attachPending(multiLayerStorage, 1, a, finalized, layers, makeDelta(11));
         // Duplicate registration must keep the delta already associated with the attached
         // candidate (11), not replace it with 22.
-        verifier.attachPending(multiLayerStorage, 1, a, finalized, layers, makeDelta(22));
+        co_await verifier.attachPending(multiLayerStorage, 1, a, finalized, layers, makeDelta(22));
 
         auto report = co_await verifier.finalizeUpTo(multiLayerStorage, a);
         BOOST_REQUIRE_EQUAL(report.finalized.size(), 1U);
@@ -944,14 +945,14 @@ BOOST_FIXTURE_TEST_CASE(attachPendingRegistrationFailureLeavesNoCandidate, EEBVF
 
         verifier.setTestBeforePendingInsertHook(
             [] { BOOST_THROW_EXCEPTION(std::runtime_error{"injected pending registration"}); });
-        BOOST_CHECK_THROW(
-            verifier.attachPending(multiLayerStorage, 1, candidate, finalized, layers, delta),
+        BOOST_CHECK_THROW(co_await verifier.attachPending(
+                              multiLayerStorage, 1, candidate, finalized, layers, delta),
             std::runtime_error);
         BOOST_CHECK(!multiLayerStorage.contains(candidate));
         BOOST_CHECK(observer->commits.empty());
 
         verifier.setTestBeforePendingInsertHook({});
-        verifier.attachPending(multiLayerStorage, 1, candidate, finalized, layers, delta);
+        co_await verifier.attachPending(multiLayerStorage, 1, candidate, finalized, layers, delta);
         auto report = co_await verifier.finalizeUpTo(multiLayerStorage, candidate);
         BOOST_REQUIRE_EQUAL(report.finalized.size(), 1U);
         BOOST_REQUIRE_EQUAL(observer->commits.size(), 1U);

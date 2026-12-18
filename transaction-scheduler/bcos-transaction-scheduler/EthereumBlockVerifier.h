@@ -47,6 +47,7 @@
 #include "bcos-rlp-protocol/EthBlockHeader.h"
 #include "bcos-rlp-protocol/EthPoSHeaderValidation.h"
 #include "bcos-rlp-protocol/EthWithdrawal.h"
+#include "bcos-task/Mutex.h"
 #include "bcos-task/Task.h"
 #include "bcos-transaction-scheduler/BaselineSchedulerMPTHelpers.h"
 #include "bcos-transaction-scheduler/EthereumChainRollback.h"
@@ -1092,7 +1093,7 @@ public:
             // devp2p sync and the Engine external-payload lane. (The lock also keeps its original
             // role —
             // serializing the commit section's [prepare -> merge -> onCommit] triple.)
-            std::unique_lock commitLock(m_commitMutex);
+            auto commitLock = co_await m_commitMutex.lock();
             ensureCommitAllowed();
 
             // 1b. Parent-relative consensus validation (EIP-1559 base fee, EIP-4844/7918
@@ -1239,7 +1240,7 @@ private:
             result.error = std::move(message);
             co_return std::move(result);
         };
-        std::unique_lock commitLock(m_commitMutex);
+        auto commitLock = co_await m_commitMutex.lock();
         ensureCommitAllowed();
         if (auto error =
                 validateCommitHeaderPoS(ethHeader, parentHeader, forkSchedule, chainId, mergeBlock);
@@ -1470,12 +1471,12 @@ public:
     }
 
     template <class GlobalStateStorage>
-    void attachPending(GlobalStateStorage& storage, bcos::protocol::BlockNumber number,
+    task::Task<void> attachPending(GlobalStateStorage& storage, bcos::protocol::BlockNumber number,
         bcos::crypto::HashType const& blockHash, bcos::crypto::HashType const& parentHash,
         std::vector<typename GlobalStateStorage::LayerPtr> layers,
         std::shared_ptr<const ledger::mpt::MPTDeltaLayer> delta)
     {
-        std::unique_lock commitLock(m_commitMutex);
+        auto commitLock = co_await m_commitMutex.lock();
         ensureCommitAllowed();
         bool pendingInserted = false;
         if (delta)
@@ -1501,14 +1502,15 @@ public:
         }
     }
 
-    void trackPending(bcos::protocol::BlockNumber number, bcos::crypto::HashType const& blockHash,
+    task::Task<void> trackPending(bcos::protocol::BlockNumber number,
+        bcos::crypto::HashType const& blockHash,
         std::shared_ptr<const ledger::mpt::MPTDeltaLayer> delta)
     {
         if (!delta)
         {
-            return;
+            co_return;
         }
-        std::unique_lock commitLock(m_commitMutex);
+        auto commitLock = co_await m_commitMutex.lock();
         ensureCommitAllowed();
         m_pending.try_emplace(blockHash, PendingCommit{number, std::move(delta)});
     }
@@ -1517,7 +1519,7 @@ public:
     task::Task<typename GlobalStateStorage::FinalizationReport> finalizeUpTo(
         GlobalStateStorage& globalStateStorage, bcos::crypto::HashType target)
     {
-        std::unique_lock commitLock(m_commitMutex);
+        auto commitLock = co_await m_commitMutex.lock();
         ensureCommitAllowed();
         co_return co_await finalizeUpToLocked(globalStateStorage, std::move(target), commitLock);
     }
@@ -1526,7 +1528,7 @@ private:
     template <class GlobalStateStorage>
     task::Task<typename GlobalStateStorage::FinalizationReport> finalizeUpToLocked(
         GlobalStateStorage& globalStateStorage, bcos::crypto::HashType target,
-        std::unique_lock<std::mutex> const&)
+        task::Mutex::Guard const&)
     {
         auto prepare = [this](typename GlobalStateStorage::NodeId const& blockHash)
             -> task::Task<std::vector<typename GlobalStateStorage::LayerPtr>> {
@@ -1572,7 +1574,7 @@ public:
     task::Task<RollbackResult> rollbackChain(
         GlobalStateStorage& globalStateStorage, protocol::BlockNumber targetNumber)
     {
-        std::unique_lock commitLock(m_commitMutex);
+        auto commitLock = co_await m_commitMutex.lock();
         co_return co_await rollbackChainLocked(globalStateStorage, targetNumber);
     }
 
@@ -1835,7 +1837,7 @@ private:
     // external-payload lane and explicit finalization. The MPTPruner stages the block's
     // counting work on one shared overlay between prepare and onCommit —
     // BaselineSchedulerMPTHelpers.h's serialization contract).
-    std::mutex m_commitMutex;
+    task::Mutex m_commitMutex;
 };
 
 }  // namespace bcos::scheduler_v1

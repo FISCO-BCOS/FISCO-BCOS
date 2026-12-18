@@ -757,7 +757,7 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
     // idempotent VALID) — never a header-only artifact it would commit without a state
     // layer. The same mutual exclusion lets a capture failure hand the view back to the
     // artifact for the CL's retry (see the catch below).
-    std::unique_lock commitLock(m_commitMutex);
+    auto commitLock = co_await m_commitMutex.lock();
     {
         auto guard = m_tracker.lockExclusive();
         auto artifactIt = m_artifacts.find(payloadId);

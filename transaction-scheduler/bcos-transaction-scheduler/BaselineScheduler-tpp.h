@@ -339,7 +339,7 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coExecute
         // FIB-102: m_lastExecutedBlockNumber is owned by m_executeMutex; the
         // continuity check below must run while this lock is held to avoid
         // the write-here / read-elsewhere race that the original code had.
-        std::unique_lock executeLock(m_executeMutex, std::try_to_lock);
+        auto executeLock = m_executeMutex.tryLock();
         if (!executeLock.owns_lock())
         {
             auto message = std::string{"Another block is executing!"};
