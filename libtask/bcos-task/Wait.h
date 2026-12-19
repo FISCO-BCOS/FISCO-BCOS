@@ -57,10 +57,9 @@ constexpr inline struct Wait
 constexpr inline struct SyncWait
 {
     template <IsAwaitable Task>
-    auto operator()(Task&& task, auto&&... args) const
-        -> AwaitableReturnType<std::remove_cvref_t<Task>>
+    auto operator()(Task&& task, auto&&... args) const -> AwaitableReturnType<Task>
     {
-        using ReturnType = AwaitableReturnType<std::remove_cvref_t<Task>>;
+        using ReturnType = AwaitableReturnType<Task>;
         using ReturnTypeWrap = std::conditional_t<std::is_reference_v<ReturnType>,
             std::add_pointer_t<ReturnType>, ReturnType>;
         using ReturnVariant = std::conditional_t<std::is_void_v<ReturnType>,
@@ -79,7 +78,7 @@ constexpr inline struct SyncWait
                 {
                     if constexpr (std::is_reference_v<ReturnType>)
                     {
-                        decltype(auto) ref = co_await task;
+                        decltype(auto) ref = co_await std::forward<Task>(task);
                         result = std::addressof(ref);
                     }
                     else

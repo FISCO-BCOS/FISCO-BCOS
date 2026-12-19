@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <concepts>
+#include <coroutine>
 #include <type_traits>
 #include <utility>
 
@@ -23,55 +25,128 @@ namespace bcos::task
 {
 
 template <class Task>
-concept HasADLCoAwait = requires(Task&& task) { operator co_await(task); };
+concept HasADLCoAwait = requires(Task&& task) { operator co_await(std::forward<Task>(task)); };
 template <class Task>
 concept HasMemberCoAwait = requires(Task&& task) { std::forward<Task>(task).operator co_await(); };
-template <class Awaitable>
-concept HasAwaitable = requires(Awaitable&& awaitable) { awaitable.await_resume(); };
 
-auto getAwaitable(auto&& task)
+namespace detail
 {
-    using TaskType = std::remove_cvref_t<decltype(task)>;
-    if constexpr (HasADLCoAwait<TaskType>)
+template <class Type>
+consteval bool isCoroutineHandle(std::type_identity<Type>)
+{
+    return false;
+}
+template <class Promise>
+consteval bool isCoroutineHandle(std::type_identity<std::coroutine_handle<Promise>>)
+{
+    return true;
+}
+
+template <class Type>
+concept IsCoroutineHandle = isCoroutineHandle(std::type_identity<Type>{});
+
+template <class Type>
+concept AwaitSuspendResult =
+    std::same_as<Type, void> || std::same_as<Type, bool> || IsCoroutineHandle<Type>;
+
+template <class Awaitable, class Promise>
+concept HasAwaitTransform = requires(Awaitable&& awaitable, Promise& promise) {
+    promise.await_transform(std::forward<Awaitable>(awaitable));
+};
+
+template <class Awaitable>
+constexpr decltype(auto) getAwaitable(Awaitable&& awaitable) noexcept
+{
+    return std::forward<Awaitable>(awaitable);
+}
+
+template <class Awaitable, class Promise>
+constexpr decltype(auto) getAwaitable(Awaitable&& awaitable, Promise& promise)
+{
+    if constexpr (HasAwaitTransform<Awaitable, Promise>)
     {
-        return operator co_await(task);
-    }
-    else if constexpr (HasMemberCoAwait<TaskType>)
-    {
-        return std::forward<decltype(task)>(task).operator co_await();
-    }
-    else if constexpr (HasAwaitable<TaskType>)
-    {
-        return std::forward<decltype(task)>(task);
+        return promise.await_transform(std::forward<Awaitable>(awaitable));
     }
     else
     {
-        static_assert(!sizeof(TaskType*), "Not a valid task or an await_transform task!");
+        return std::forward<Awaitable>(awaitable);
     }
 }
 
 template <class Awaitable>
-concept IsAwaitable =
-    HasADLCoAwait<Awaitable> || HasMemberCoAwait<Awaitable> || HasAwaitable<Awaitable>;
-
-template <class Task>
-    requires IsAwaitable<Task>
-struct AwaitableTrait
+constexpr decltype(auto) getAwaiter(Awaitable&& awaitable)
 {
-    using type = std::remove_cvref_t<decltype(getAwaitable(std::declval<Task>()))>;
+    if constexpr (HasMemberCoAwait<Awaitable>)
+    {
+        return std::forward<Awaitable>(awaitable).operator co_await();
+    }
+    else if constexpr (HasADLCoAwait<Awaitable>)
+    {
+        return operator co_await(std::forward<Awaitable>(awaitable));
+    }
+    else
+    {
+        return std::forward<Awaitable>(awaitable);
+    }
+}
+
+template <class Awaiter>
+auto asLvalue(Awaiter&&) -> Awaiter&;
+}  // namespace detail
+
+template <class Awaiter, class... Promise>
+concept IsAwaiter = requires(Awaiter& awaiter, std::coroutine_handle<Promise...> handle) {
+    awaiter.await_ready() ? 1 : 0;
+    { awaiter.await_suspend(handle) } -> detail::AwaitSuspendResult;
+    awaiter.await_resume();
 };
-template <class Task>
-using AwaitableType = typename AwaitableTrait<Task>::type;
+
+template <class Awaitable>
+concept HasAwaitable = IsAwaiter<Awaitable>;
 
 template <class Task>
-struct AwaitableReturnTrait
+constexpr decltype(auto) getAwaiter(Task&& task)
 {
-    using type = decltype(std::declval<AwaitableType<Task>>().await_resume());
-};
-template <class Task>
-using AwaitableReturnType = typename AwaitableReturnTrait<Task>::type;
+    return detail::getAwaiter(detail::getAwaitable(std::forward<Task>(task)));
+}
 
-template <class ReturnValue, class ValueType>
-concept IsAwaitableReturnValue = std::same_as<task::AwaitableReturnType<ReturnValue>, ValueType>;
+template <class Task>
+constexpr decltype(auto) getAwaitable(Task&& task)
+{
+    return getAwaiter(std::forward<Task>(task));
+}
+
+template <class Task, class... Promise>
+using AwaiterType = decltype(detail::getAwaiter(
+    detail::getAwaitable(std::declval<Task>(), std::declval<Promise&>()...)));
+
+template <class Task, class... Promise>
+concept IsAwaitable = requires(Task&& task, Promise&... promise) {
+    {
+        detail::getAwaiter(detail::getAwaitable(std::forward<Task>(task), promise...))
+    } -> IsAwaiter<Promise...>;
+};
+
+template <class Task, class... Promise>
+    requires IsAwaitable<Task, Promise...>
+using AwaitableTrait = std::type_identity<AwaiterType<Task, Promise...>>;
+template <class Task, class... Promise>
+using AwaitableType = typename AwaitableTrait<Task, Promise...>::type;
+
+template <class Task, class... Promise>
+    requires IsAwaitable<Task, Promise...>
+using AwaitableReturnTrait = std::type_identity<
+    decltype(detail::asLvalue(std::declval<AwaitableType<Task, Promise...>>()).await_resume())>;
+template <class Task, class... Promise>
+using AwaitableReturnType = typename AwaitableReturnTrait<Task, Promise...>::type;
+
+template <class ReturnValue, class ValueType, class... Promise>
+concept IsAwaitableReturnValue =
+    IsAwaitable<ReturnValue, Promise...> &&
+    std::same_as<AwaitableReturnType<ReturnValue, Promise...>, ValueType>;
+
+template <class Return, class... Args>
+concept IsCoroutineReturnObject =
+    requires { typename std::coroutine_traits<Return, Args...>::promise_type; };
 
 }  // namespace bcos::task
