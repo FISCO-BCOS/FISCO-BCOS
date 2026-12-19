@@ -111,11 +111,8 @@ public:
         return storage;
     }
 
-    // Helper: encode an item into a std::string via the resolver's sink-based encode.
-    // NOTE: This allocates a std::string for RocksDB Slice compatibility on read
-    // paths (readSomeRaw / readOneRaw / range).  Zero-copy optimization in this PR
-    // covers the write path, where the sink-based encode() feeds bytes directly to
-    // rocksdb::Slice construction without an intermediate string allocation.
+    // Single-key read and range-seek paths use a short-lived string for RocksDB Slice
+    // compatibility. Batch reads encode into one contiguous arena in readSomeRaw instead.
     template <typename Resolver, typename Item>
     static auto encodeToBuffer(Resolver& resolver, Item&& item) -> std::string
     {
@@ -126,19 +123,36 @@ public:
         return buffer;
     }
 
-    auto readSomeRaw(std::ranges::input_range auto keys, auto&&... /*args*/)
+    auto readSomeRaw(std::ranges::input_range auto&& keys, auto&&... /*args*/)
         -> task::Immediate<std::vector<StorageValueType<ValueType>>>
     {
-        auto encodedKeys = keys | std::ranges::views::transform([&](auto&& key) {
-            return encodeToBuffer(m_keyResolver, std::forward<decltype(key)>(key));
-        }) | std::ranges::to<std::vector>();
+        std::string encodedKeys;
+        std::vector<std::pair<size_t, size_t>> encodedKeyOffsets;
+        if constexpr (std::ranges::sized_range<decltype(keys)>)
+        {
+            encodedKeyOffsets.reserve(std::ranges::size(keys));
+        }
+        for (auto&& key : keys)
+        {
+            auto offset = encodedKeys.size();
+            m_keyResolver.encode(std::forward<decltype(key)>(key), [&](bytesConstRef data) {
+                if (data.size() != 0)
+                {
+                    encodedKeys.append(reinterpret_cast<const char*>(data.data()), data.size());
+                }
+            });
+            encodedKeyOffsets.emplace_back(offset, encodedKeys.size() - offset);
+        }
 
-        std::vector<::rocksdb::PinnableSlice> results(std::ranges::size(encodedKeys));
-        std::vector<::rocksdb::Status> status(std::ranges::size(encodedKeys));
-
-        auto rocksDBKeys = encodedKeys | std::ranges::views::transform([](const auto& encodedKey) {
-            return ::rocksdb::Slice(std::ranges::data(encodedKey), std::ranges::size(encodedKey));
-        }) | std::ranges::to<std::vector>();
+        std::vector<::rocksdb::PinnableSlice> results(encodedKeyOffsets.size());
+        std::vector<::rocksdb::Status> status(encodedKeyOffsets.size());
+        std::vector<::rocksdb::Slice> rocksDBKeys;
+        rocksDBKeys.reserve(encodedKeyOffsets.size());
+        auto const* encodedKeysData = encodedKeys.empty() ? "" : encodedKeys.data();
+        for (auto [offset, size] : encodedKeyOffsets)
+        {
+            rocksDBKeys.emplace_back(encodedKeysData + offset, size);
+        }
         rocksDBRef().MultiGet(readOptions(), rocksDBRef().DefaultColumnFamily(), rocksDBKeys.size(),
             rocksDBKeys.data(), results.data(), status.data());
 
@@ -184,10 +198,11 @@ public:
         return StorageValueType<ValueType>{m_valueResolver.decode(result.ToStringView())};
     }
 
-    auto readSome(std::ranges::input_range auto keys, auto&&... args)
+    auto readSome(std::ranges::input_range auto&& keys, auto&&... args)
         -> task::Immediate<std::vector<std::optional<ValueType>>>
     {
-        auto rawValues = readSomeRaw(std::move(keys), std::forward<decltype(args)>(args)...);
+        auto rawValues =
+            readSomeRaw(std::forward<decltype(keys)>(keys), std::forward<decltype(args)>(args)...);
         return std::ranges::views::transform(rawValues.value(),
                    [](auto&& value) -> std::optional<ValueType> {
                        if (auto* entry = std::get_if<ValueType>(std::addressof(value)))
@@ -209,7 +224,7 @@ public:
         return std::optional<ValueType>{};
     }
 
-    task::Immediate<void> writeSome(std::ranges::input_range auto keyValues)
+    task::Immediate<void> writeSome(std::ranges::input_range auto&& keyValues)
     {
         ::rocksdb::WriteBatch writeBatch;
         for (auto&& [key, value] : keyValues)
@@ -264,7 +279,7 @@ public:
         return removeSome(std::ranges::single_view(key));
     }
 
-    task::Immediate<void> removeSome(std::ranges::input_range auto keys)
+    task::Immediate<void> removeSome(std::ranges::input_range auto&& keys)
     {
         ::rocksdb::WriteBatch writeBatch;
 

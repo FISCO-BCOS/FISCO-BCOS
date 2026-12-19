@@ -65,69 +65,84 @@ inline constexpr bool kIsImmediateResult = task::IsImmediate<std::remove_cvref_t
 
 inline constexpr struct ReadSome
 {
-    auto operator()(auto& storage, std::ranges::input_range auto keys, auto&&... args) const
-        -> decltype(storage.readSome(std::move(keys), std::forward<decltype(args)>(args)...))
+    auto operator()(auto& storage, std::ranges::input_range auto&& keys, auto&&... args) const
+        -> decltype(storage.readSome(
+            std::forward<decltype(keys)>(keys), std::forward<decltype(args)>(args)...))
         requires requires {
-            storage.readSome(std::move(keys), std::forward<decltype(args)>(args)...);
+            storage.readSome(
+                std::forward<decltype(keys)>(keys), std::forward<decltype(args)>(args)...);
         }
     {
-        return storage.readSome(std::move(keys), std::forward<decltype(args)>(args)...);
+        return storage.readSome(
+            std::forward<decltype(keys)>(keys), std::forward<decltype(args)>(args)...);
     }
 
-    auto operator()(auto& storage, std::ranges::input_range auto keys, auto&&... args) const
-        -> decltype(tag_invoke(
-            *this, storage, std::move(keys), std::forward<decltype(args)>(args)...))
-        requires(
-            !requires { storage.readSome(std::move(keys), std::forward<decltype(args)>(args)...); })
+    auto operator()(auto& storage, std::ranges::input_range auto&& keys, auto&&... args) const
+        -> decltype(tag_invoke(*this, storage, std::forward<decltype(keys)>(keys),
+            std::forward<decltype(args)>(args)...))
+        requires(!requires {
+            storage.readSome(
+                std::forward<decltype(keys)>(keys), std::forward<decltype(args)>(args)...);
+        })
     {
-        return tag_invoke(*this, storage, std::move(keys), std::forward<decltype(args)>(args)...);
+        return tag_invoke(*this, storage, std::forward<decltype(keys)>(keys),
+            std::forward<decltype(args)>(args)...);
     }
 } readSome;
 
 inline constexpr struct WriteSome
 {
-    auto operator()(auto& storage, std::ranges::input_range auto keyValues, auto&&... args) const
-        -> decltype(storage.writeSome(std::move(keyValues), std::forward<decltype(args)>(args)...))
+    auto operator()(auto& storage, std::ranges::input_range auto&& keyValues, auto&&... args) const
+        -> decltype(storage.writeSome(
+            std::forward<decltype(keyValues)>(keyValues), std::forward<decltype(args)>(args)...))
         requires(std::tuple_size_v<std::ranges::range_value_t<decltype(keyValues)>> >= 2) &&
                 requires {
-                    storage.writeSome(std::move(keyValues), std::forward<decltype(args)>(args)...);
+                    storage.writeSome(std::forward<decltype(keyValues)>(keyValues),
+                        std::forward<decltype(args)>(args)...);
                 }
     {
-        return storage.writeSome(std::move(keyValues), std::forward<decltype(args)>(args)...);
+        return storage.writeSome(
+            std::forward<decltype(keyValues)>(keyValues), std::forward<decltype(args)>(args)...);
     }
 
-    auto operator()(auto& storage, std::ranges::input_range auto keyValues, auto&&... args) const
-        -> decltype(tag_invoke(
-            *this, storage, std::move(keyValues), std::forward<decltype(args)>(args)...))
+    auto operator()(auto& storage, std::ranges::input_range auto&& keyValues, auto&&... args) const
+        -> decltype(tag_invoke(*this, storage, std::forward<decltype(keyValues)>(keyValues),
+            std::forward<decltype(args)>(args)...))
         requires(std::tuple_size_v<std::ranges::range_value_t<decltype(keyValues)>> >= 2) &&
                 (!requires {
-                    storage.writeSome(std::move(keyValues), std::forward<decltype(args)>(args)...);
+                    storage.writeSome(std::forward<decltype(keyValues)>(keyValues),
+                        std::forward<decltype(args)>(args)...);
                 })
     {
-        return tag_invoke(
-            *this, storage, std::move(keyValues), std::forward<decltype(args)>(args)...);
+        return tag_invoke(*this, storage, std::forward<decltype(keyValues)>(keyValues),
+            std::forward<decltype(args)>(args)...);
     }
 } writeSome;
 
 inline constexpr struct RemoveSome
 {
-    auto operator()(auto& storage, std::ranges::input_range auto keys, auto&&... args) const
-        -> decltype(storage.removeSome(std::move(keys), std::forward<decltype(args)>(args)...))
+    auto operator()(auto& storage, std::ranges::input_range auto&& keys, auto&&... args) const
+        -> decltype(storage.removeSome(
+            std::forward<decltype(keys)>(keys), std::forward<decltype(args)>(args)...))
         requires requires {
-            storage.removeSome(std::move(keys), std::forward<decltype(args)>(args)...);
+            storage.removeSome(
+                std::forward<decltype(keys)>(keys), std::forward<decltype(args)>(args)...);
         }
     {
-        return storage.removeSome(std::move(keys), std::forward<decltype(args)>(args)...);
+        return storage.removeSome(
+            std::forward<decltype(keys)>(keys), std::forward<decltype(args)>(args)...);
     }
 
-    auto operator()(auto& storage, std::ranges::input_range auto keys, auto&&... args) const
-        -> decltype(tag_invoke(
-            *this, storage, std::move(keys), std::forward<decltype(args)>(args)...))
+    auto operator()(auto& storage, std::ranges::input_range auto&& keys, auto&&... args) const
+        -> decltype(tag_invoke(*this, storage, std::forward<decltype(keys)>(keys),
+            std::forward<decltype(args)>(args)...))
         requires(!requires {
-            storage.removeSome(std::move(keys), std::forward<decltype(args)>(args)...);
+            storage.removeSome(
+                std::forward<decltype(keys)>(keys), std::forward<decltype(args)>(args)...);
         })
     {
-        return tag_invoke(*this, storage, std::move(keys), std::forward<decltype(args)>(args)...);
+        return tag_invoke(*this, storage, std::forward<decltype(keys)>(keys),
+            std::forward<decltype(args)>(args)...);
     }
 } removeSome;
 

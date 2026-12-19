@@ -269,7 +269,7 @@ public:
         return DataValue{};
     }
 
-    auto readSomeRaw(std::ranges::input_range auto keys, auto&&... args)
+    auto readSomeRaw(std::ranges::input_range auto&& keys, auto&&... args)
         -> task::Immediate<std::vector<DataValue>>
     {
         std::vector<DataValue> values;
@@ -369,7 +369,7 @@ public:
         return !found;
     }
 
-    void removeSome(std::ranges::input_range auto keys, bool ignoreLogicalDeletion)
+    void removeSome(std::ranges::input_range auto&& keys, bool ignoreLogicalDeletion)
     {
         for (auto&& key : keys)
         {
@@ -379,17 +379,19 @@ public:
         }
     }
 
-    auto readSome(std::ranges::input_range auto keys, auto&&... args)
+    auto readSome(std::ranges::input_range auto&& keys, auto&&... args)
         -> task::Immediate<std::vector<std::optional<Value>>>
     {
-        auto rawValuesImmediate =
-            readSomeRaw(std::move(keys), std::forward<decltype(args)>(args)...);
-        auto& rawValues = rawValuesImmediate.value();
         std::vector<std::optional<Value>> values;
-        values.reserve(rawValues.size());
-        for (auto& value : rawValues)
+        if constexpr (std::ranges::sized_range<decltype(keys)>)
         {
-            values.emplace_back(toOptional(std::move(value)));
+            values.reserve(std::ranges::size(keys));
+        }
+        for (auto&& key : keys)
+        {
+            auto rawValue =
+                readOneRaw(std::forward<decltype(key)>(key), std::forward<decltype(args)>(args)...);
+            values.emplace_back(toOptional(std::move(rawValue.value())));
         }
         return values;
     }
@@ -447,7 +449,7 @@ public:
         return {true};
     }
 
-    task::Immediate<void> writeSome(std::ranges::input_range auto keyValues)
+    task::Immediate<void> writeSome(std::ranges::input_range auto&& keyValues)
     {
         for (auto&& [key, value] : keyValues)
         {
@@ -504,16 +506,16 @@ public:
         return {};
     }
 
-    task::Immediate<void> removeSome(std::ranges::input_range auto keys)
+    task::Immediate<void> removeSome(std::ranges::input_range auto&& keys)
     {
-        removeSome(std::move(keys), false);
+        removeSome(std::forward<decltype(keys)>(keys), false);
         return {};
     }
 
-    task::Immediate<void> removeSome(std::ranges::input_range auto keys, auto... tags)
+    task::Immediate<void> removeSome(std::ranges::input_range auto&& keys, auto... tags)
     {
         constexpr bool physical = contains_tag_v<BYPASS_LOGICAL_DELETE_TYPE, decltype(tags)...>;
-        removeSome(std::move(keys), physical);
+        removeSome(std::forward<decltype(keys)>(keys), physical);
         return {};
     }
 
