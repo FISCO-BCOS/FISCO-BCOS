@@ -32,13 +32,16 @@
 #include "bcos-framework/storage/Entry.h"
 #include "bcos-framework/storage/Serialize.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
-#include "bcos-framework/storage2/MultiLayerStorage.h"
+#include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-framework/testutils/faker/FakeBlock.h"
 #include "bcos-framework/testutils/faker/FakeLedger.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-framework/transaction-executor/TransactionExecutor.h"
+#include "bcos-ledger/Ledger.h"
 #include "bcos-ledger/LedgerMethods.h"
+#include "bcos-ledger/mpt/CommitObserver.h"
 #include "bcos-rlp-protocol/EthBlockHeader.h"
+#include "bcos-table/src/LegacyStorageWrapper.h"
 #include "bcos-tars-protocol/protocol/TransactionImpl.h"
 #include "bcos-tars-protocol/protocol/Web3RawTransaction.h"
 #include "bcos-task/Wait.h"
@@ -61,7 +64,7 @@
 #include <sstream>
 
 // Anonymous namespace + EEBV prefix: this TU is compiled standalone (it defines the
-// same MultiLayerStorage aliases as TestEthereumExecutorScheduler.cpp).
+// same VersionedMultiLayerStorage aliases as TestEthereumExecutorScheduler.cpp).
 namespace
 {
 using namespace bcos;
@@ -78,8 +81,29 @@ using EEBVMutableStorage = memory_storage::MemoryStorage<StateKey, StateValue,
 using EEBVBackendStorage = memory_storage::MemoryStorage<StateKey, StateValue,
     memory_storage::Attribute(memory_storage::ORDERED | memory_storage::CONCURRENT),
     std::hash<StateKey>>;
-using EEBVCheckpointBackend = TrivialCheckpointStorage<StateKey, StateValue, EEBVBackendStorage>;
-using EEBVMultiLayerStorage = MultiLayerStorage<EEBVMutableStorage, void, EEBVCheckpointBackend>;
+struct EEBVFailingBackendStorage : EEBVBackendStorage
+{
+    using Base = EEBVBackendStorage;
+    using Base::Base;
+
+    template <class... FromStorages>
+    task::Task<void> merge(FromStorages&... fromStorages)
+    {
+        ++mergeCalls;
+        if (mergeCalls == failOnMergeCall)
+        {
+            BOOST_THROW_EXCEPTION(std::runtime_error("injected finalized merge failure"));
+        }
+        co_await Base::merge(fromStorages...);
+    }
+
+    int mergeCalls = 0;
+    int failOnMergeCall = 0;
+};
+using EEBVCheckpointBackend =
+    TrivialCheckpointStorage<StateKey, StateValue, EEBVFailingBackendStorage>;
+using EEBVVersionedMultiLayerStorage =
+    VersionedMultiLayerStorage<EEBVMutableStorage, void, EEBVCheckpointBackend>;
 
 static const u256 EEBVFunding = u256(1000000000000000000ULL);  // 1 ETH
 
@@ -254,7 +278,12 @@ task::Task<void> EEBVWriteBlockHash(
     storage::Entry entry;
     entry.set(hash.asBytes());
     co_await storage2::writeOne(
-        storage, StateKey{ledger::SYS_NUMBER_2_HASH, std::to_string(number)}, std::move(entry));
+        storage, StateKey{ledger::SYS_NUMBER_2_HASH, std::to_string(number)}, entry);
+    storage::Entry numberEntry;
+    numberEntry.set(std::to_string(number));
+    co_await storage2::writeOne(storage,
+        StateKey{ledger::SYS_HASH_2_NUMBER, bcos::concepts::bytebuffer::toView(hash)},
+        std::move(numberEntry));
 }
 
 task::Task<void> EEBVWriteCurrentNumber(EEBVBackendStorage& storage, int64_t number)
@@ -277,7 +306,7 @@ task::Task<void> EEBVWriteSystemConfig(
 /// extraTransactionBytes + a 65-byte signature, mirroring the eth_sendRawTransaction
 /// ingress shape (the same construction engineServiceSealsAndExecutesRealTx uses).
 std::shared_ptr<EEBVTestTransactionImpl> EEBVMakeWeb3TransferTx(evmc_address const& sender,
-    evmc_address const& recipient, uint64_t value, std::string const& nonce)
+    evmc_address const& recipient, uint64_t value, std::string const& nonce, bcos::bytes data = {})
 {
     auto tx = std::make_shared<EEBVTestTransactionImpl>();
     auto& inner = tx->mutableInner();
@@ -292,6 +321,7 @@ std::shared_ptr<EEBVTestTransactionImpl> EEBVMakeWeb3TransferTx(evmc_address con
         oss << "0x" << std::hex << value;
         return oss.str();
     }();
+    inner.data.input.assign(data.begin(), data.end());
     inner.data.gasPrice = "0x0";
     inner.data.gasLimit = 100000;
     inner.data.maxFeePerGas = "0x3b9aca00";  // 1e9 — >= the block base fee (EIP-1559)
@@ -310,7 +340,7 @@ std::shared_ptr<EEBVTestTransactionImpl> EEBVMakeWeb3TransferTx(evmc_address con
     bcos::codec::rlp::encode(
         body, bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes))));
     bcos::codec::rlp::encode(body, static_cast<uint64_t>(value));  // value
-    bcos::codec::rlp::encode(body, bcos::bytes{});                 // data
+    bcos::codec::rlp::encode(body, data);                          // data
     body.push_back(bcos::codec::rlp::LIST_HEAD_BASE);              // empty accessList
     bcos::bytes payloadBytes;
     payloadBytes.push_back(0x02);
@@ -386,15 +416,27 @@ bcos::protocol::EthBlockHeaderData EEBVPoSHeader(
     return header;
 }
 
+bcos::protocol::EthBlockHeaderData EEBVGenesisHeader()
+{
+    auto header = EEBVPoSHeader(0, 12344, bcos::h256{}, 30000000, bcos::u256(1000000000));
+    header.gasUsed = 15000000;
+    header.stateRoot = ledger::mpt::emptyRootHash();
+    header.txsRoot = ledger::mpt::emptyRootHash();
+    header.receiptsRoot = ledger::mpt::emptyRootHash();
+    header.blobGasUsed = u256(0);
+    header.excessBlobGas = u256(0);
+    return header;
+}
+
 class EEBVFixture
 {
 public:
     bcos::crypto::CryptoSuite::Ptr cryptoSuite = std::make_shared<bcos::crypto::CryptoSuite>(
         std::make_shared<bcos::crypto::Keccak256>(), nullptr, nullptr);
     bcostars::protocol::TransactionReceiptFactoryImpl receiptFactory{cryptoSuite};
-    EEBVBackendStorage backendStorage;
+    EEBVFailingBackendStorage backendStorage;
     EEBVCheckpointBackend checkpointBackend{backendStorage};
-    EEBVMultiLayerStorage multiLayerStorage{checkpointBackend};
+    EEBVVersionedMultiLayerStorage multiLayerStorage{checkpointBackend};
     eth::BlockHashLookup blockHashLookup;
     std::shared_ptr<EthereumExecutor> executor;
     bcos::protocol::BlockFactory::Ptr blockFactory;
@@ -510,8 +552,8 @@ struct EEBVFaultyBackendStorage : EEBVBackendStorage
 
 using EEBVFaultyCheckpointBackend =
     TrivialCheckpointStorage<StateKey, StateValue, EEBVFaultyBackendStorage>;
-using EEBVFaultyMultiLayerStorage =
-    MultiLayerStorage<EEBVMutableStorage, void, EEBVFaultyCheckpointBackend>;
+using EEBVFaultyVersionedMultiLayerStorage =
+    VersionedMultiLayerStorage<EEBVMutableStorage, void, EEBVFaultyCheckpointBackend>;
 
 /// EEBVFixture over the fault-injecting backend: same real execution/verification
 /// pipeline, plus the armed request-contract read fault the block-end poison test
@@ -524,7 +566,7 @@ public:
     bcostars::protocol::TransactionReceiptFactoryImpl receiptFactory{cryptoSuite};
     EEBVFaultyBackendStorage backendStorage;
     EEBVFaultyCheckpointBackend checkpointBackend{backendStorage};
-    EEBVFaultyMultiLayerStorage multiLayerStorage{checkpointBackend};
+    EEBVFaultyVersionedMultiLayerStorage multiLayerStorage{checkpointBackend};
     eth::BlockHashLookup blockHashLookup;
     std::shared_ptr<EthereumExecutor> executor;
     bcos::protocol::BlockFactory::Ptr blockFactory;
@@ -539,6 +581,19 @@ public:
         blockFactory = bcos::test::createBlockFactory(bcos::test::createNormalCryptoSuite());
     }
 };
+
+class EEBVCountingObserver : public ledger::mpt::CommitObserver
+{
+public:
+    void onCommit(protocol::BlockNumber blockNumber,
+        ledger::mpt::MPTDeltaLayer const& delta) noexcept override
+    {
+        commits.emplace_back(blockNumber, delta.stateRoot);
+    }
+
+    std::vector<std::pair<protocol::BlockNumber, crypto::HashType>> commits;
+};
+
 }  // namespace
 
 BOOST_AUTO_TEST_SUITE(EthereumBlockVerifierTest)
@@ -558,7 +613,7 @@ BOOST_FIXTURE_TEST_CASE(verifyAndCommitValidExternalBlock, EEBVFixture)
         co_await EEBVFundAccount(backendStorage, recipient, 0);
 
         // Genesis block-0 hash mappings + height, so updateForkchoice-style lookups work.
-        auto genesisHash = cryptoSuite->hashImpl()->hash(std::string("genesis"));
+        auto genesisHash = bcos::protocol::ethHeaderHash(EEBVGenesisHeader());
         co_await EEBVWriteBlockHash(backendStorage, 0, genesisHash);
         {
             storage::Entry entry;
@@ -605,7 +660,7 @@ BOOST_FIXTURE_TEST_CASE(verifyAndCommitValidExternalBlock, EEBVFixture)
         prodHeader.setGasLimit(u256(kGasLimit));
         prodHeader.calculateHash(*cryptoSuite->hashImpl());
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         std::vector<protocol::Transaction::Ptr> txs{tx};
         auto receipts = co_await scheduler.executeBlock(
@@ -620,7 +675,7 @@ BOOST_FIXTURE_TEST_CASE(verifyAndCommitValidExternalBlock, EEBVFixture)
             std::vector<bcos::bytes>{raw});
 
         // Parent (block 0) header for the PoS field checks and the MPT parent root.
-        auto parentHeader = EEBVPoSHeader(0, kTimestamp - 1, bcos::h256{}, kGasLimit, kBaseFee);
+        auto parentHeader = EEBVGenesisHeader();
         // gasUsed exactly at the EIP-1559 elasticity target, so the child's baseFee
         // stays 1 gwei under the parent-relative recomputation
         // (bcos-rlp-protocol/EthPoSHeaderValidation.h, step 1b of verifyAndCommit).
@@ -653,8 +708,9 @@ BOOST_FIXTURE_TEST_CASE(verifyAndCommitValidExternalBlock, EEBVFixture)
 
         // ---- Verification side: the external block goes through EthereumBlockVerifier. ----
         auto fakeLedger = std::make_shared<bcos::test::FakeLedger>();
+        auto observer = std::make_shared<EEBVCountingObserver>();
         scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(
-            scheduler, *executor, *blockFactory);
+            scheduler, *executor, *blockFactory, observer);
 
         scheduler_v1::EvmcForkTimestamps forks;
         // Unset fields default to UINT64_MAX (never active) — London/Paris/Shanghai must
@@ -666,7 +722,7 @@ BOOST_FIXTURE_TEST_CASE(verifyAndCommitValidExternalBlock, EEBVFixture)
         forks.pragueTime = std::numeric_limits<uint64_t>::max();
         forks.osakaTime = std::numeric_limits<uint64_t>::max();
         auto decoder = [tx](bcos::bytes const&) -> protocol::Transaction::Ptr { return tx; };
-        using ViewType = EEBVMultiLayerStorage::ViewType;
+        using ViewType = EEBVVersionedMultiLayerStorage::ViewType;
         // v2 executor: the verifier computes the MPT state root itself; the injected legacy
         // fold must not run (throwing proves the v2 branch won).
         scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl,
@@ -676,23 +732,234 @@ BOOST_FIXTURE_TEST_CASE(verifyAndCommitValidExternalBlock, EEBVFixture)
                 std::runtime_error{"legacy state-root fold must not run for executor v2"});
         };
 
-        auto result = co_await verifier.verifyAndCommit(multiLayerStorage, *fakeLedger, ethHeader,
-            parentHeader, std::vector<bcos::bytes>{raw}, std::vector<bcos::bytes>{}, forks, 1, {},
-            0, decoder, stateRootCalc);
+        auto runVerify =
+            [&](bool finalize) -> task::Task<scheduler_v1::EthereumBlockVerificationResult> {
+            co_return co_await verifier.verifyAndCommit(multiLayerStorage, *fakeLedger, ethHeader,
+                parentHeader, std::vector<bcos::bytes>{raw}, std::vector<bcos::bytes>{}, forks, 1,
+                {}, 0, decoder, stateRootCalc, finalize);
+        };
+
+        auto const blockHash = bcos::protocol::ethHeaderHash(ethHeader);
+        verifier.setTestBeforePendingInsertHook(
+            [] { BOOST_THROW_EXCEPTION(std::runtime_error{"injected pending registration"}); });
+        BOOST_CHECK_THROW(co_await runVerify(/*finalize=*/false), std::runtime_error);
+        BOOST_CHECK(!multiLayerStorage.contains(blockHash));
+        BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), genesisHash);
+        BOOST_CHECK_EQUAL(
+            co_await EEBVReadBalance(multiLayerStorage.latestBackend(), recipient), u256(0));
+        verifier.setTestBeforePendingInsertHook({});
+
+        auto result = co_await runVerify(/*finalize=*/false);
 
         BOOST_CHECK(result.valid);
         BOOST_CHECK(result.error.empty());
         BOOST_REQUIRE(result.header);
         BOOST_CHECK_EQUAL(result.header->number(), 1);
+        BOOST_CHECK_EQUAL(
+            co_await EEBVReadBalance(multiLayerStorage.latestBackend(), recipient), u256(0));
 
-        // The committed state must show the transfer executed and be visible in the
-        // backend after pushView + mergeBackStorage.
+        auto const candidateLayers = multiLayerStorage.layersAt(blockHash);
+        BOOST_REQUIRE(candidateLayers);
+        auto const candidateLayerCount = candidateLayers->size();
+
+        // A failed finalization must leave the candidate's attached layers unchanged. Retrying
+        // verifyAndCommit must not reset the pending entry or append another prune layer.
+        backendStorage.failOnMergeCall = 1;
+        BOOST_CHECK_THROW(co_await runVerify(/*finalize=*/true), std::runtime_error);
+        BOOST_CHECK(multiLayerStorage.contains(blockHash));
+        BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), genesisHash);
+        auto const layersAfterFailure = multiLayerStorage.layersAt(blockHash);
+        BOOST_REQUIRE(layersAfterFailure);
+        BOOST_CHECK_EQUAL(layersAfterFailure->size(), candidateLayerCount);
+        BOOST_CHECK_EQUAL(
+            co_await EEBVReadBalance(multiLayerStorage.latestBackend(), recipient), u256(0));
+
+        backendStorage.failOnMergeCall = backendStorage.mergeCalls + 1;
+        BOOST_CHECK_THROW(co_await runVerify(/*finalize=*/true), std::runtime_error);
+        BOOST_CHECK(multiLayerStorage.contains(blockHash));
+        BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), genesisHash);
+        auto const layersAfterSecondFailure = multiLayerStorage.layersAt(blockHash);
+        BOOST_REQUIRE(layersAfterSecondFailure);
+        BOOST_CHECK_EQUAL(layersAfterSecondFailure->size(), candidateLayerCount);
+        BOOST_CHECK_EQUAL(
+            co_await EEBVReadBalance(multiLayerStorage.latestBackend(), recipient), u256(0));
+
+        auto retried = co_await runVerify(/*finalize=*/true);
+        BOOST_CHECK(retried.valid);
+        BOOST_CHECK(retried.error.empty());
+        BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), blockHash);
+        BOOST_CHECK_EQUAL(multiLayerStorage.size(), 0U);
         auto recipientBalance =
             co_await EEBVReadBalance(multiLayerStorage.latestBackend(), recipient);
         BOOST_CHECK_EQUAL(recipientBalance, u256(100));
+        BOOST_REQUIRE_EQUAL(observer->commits.size(), 1U);
         auto senderBalance = co_await EEBVReadBalance(multiLayerStorage.latestBackend(), sender);
         // 1 ETH - 100 value - 21000 gas * 1e9 base fee (EIP-1559).
         BOOST_CHECK_EQUAL(senderBalance, EEBVFunding - 100 - u256(21000) * u256(1000000000));
+    }());
+}
+
+// The lazy finalization wrapper must own a temporary target hash in its coroutine frame:
+// storing the Task and awaiting it later must not dereference a destroyed temporary.
+BOOST_FIXTURE_TEST_CASE(finalizeUpToOwnsTemporaryTarget, EEBVFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testEBVFinalizeTarget");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(
+            scheduler, *executor, *blockFactory);
+
+        auto const finalized = bcos::h256(300);
+        auto const target = bcos::h256(301);
+        multiLayerStorage.initializeFinalized(finalized);
+        auto layer = std::make_shared<EEBVMutableStorage>();
+        storage::Entry entry;
+        entry.set(std::string("kept"));
+        co_await storage2::writeOne(*layer, StateKey{"t", "k"}, std::move(entry));
+        multiLayerStorage.attach(target, finalized, {layer});
+
+        auto pending = verifier.finalizeUpTo(multiLayerStorage, bcos::h256(301));
+        auto report = co_await std::move(pending);
+        BOOST_REQUIRE_EQUAL(report.finalized.size(), 1U);
+        BOOST_CHECK_EQUAL(report.finalized.front(), target);
+        BOOST_CHECK_EQUAL(report.finalizedTip, target);
+    }());
+}
+
+// Finalizing a multi-node path must preserve the retired read-only views of branches pruned
+// at different depths. The verifier previously called the storage finalizer once per node,
+// replacing the earlier retired snapshot and making the first pruned branch unreachable.
+BOOST_FIXTURE_TEST_CASE(finalizeUpToRetainsAllPrunedBranches, EEBVFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testEBVRetiredBranches");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(
+            scheduler, *executor, *blockFactory);
+
+        auto const finalized = bcos::h256(500);
+        auto const a = bcos::h256(501);
+        auto const a2 = bcos::h256(502);
+        auto const b = bcos::h256(503);
+        auto const c = bcos::h256(504);
+        multiLayerStorage.initializeFinalized(finalized);
+
+        auto layerWith = [](std::string key, std::string value) {
+            auto layer = std::make_shared<EEBVMutableStorage>();
+            storage::Entry entry;
+            entry.set(std::move(value));
+            task::syncWait(
+                storage2::writeOne(*layer, StateKey{"t", std::move(key)}, std::move(entry)));
+            return layer;
+        };
+        multiLayerStorage.attach(a, finalized, {layerWith("a", "a")});
+        multiLayerStorage.attach(a2, a, {layerWith("a2", "a2")});
+        multiLayerStorage.attach(b, finalized, {layerWith("b", "b")});
+        multiLayerStorage.attach(c, a, {layerWith("c", "c")});
+
+        auto report = co_await verifier.finalizeUpTo(multiLayerStorage, a2);
+        BOOST_REQUIRE_EQUAL(report.finalized.size(), 2U);
+        BOOST_REQUIRE_EQUAL(report.pruned.size(), 2U);
+
+        auto retiredB = multiLayerStorage.viewAt(b);
+        auto retiredC = multiLayerStorage.viewAt(c);
+        BOOST_REQUIRE(retiredB);
+        BOOST_REQUIRE(retiredC);
+        BOOST_CHECK(co_await storage2::existsOne(*retiredB, StateKeyView{"t", "b"}));
+        BOOST_CHECK(co_await storage2::existsOne(*retiredC, StateKeyView{"t", "c"}));
+        BOOST_CHECK(!multiLayerStorage.viewAt(a));
+    }());
+}
+
+// A failed attach must not leave the pending delta registered (only the metadata that
+// belongs to the layers actually attached), and a duplicate attach must preserve the
+// original pending delta.
+BOOST_FIXTURE_TEST_CASE(attachPendingKeepsPendingConsistent, EEBVFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testEBVAttachPending");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        auto observer = std::make_shared<EEBVCountingObserver>();
+        scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(
+            scheduler, *executor, *blockFactory, observer);
+
+        auto const finalized = bcos::h256(600);
+        auto const a = bcos::h256(601);
+        auto const b = bcos::h256(602);
+        multiLayerStorage.initializeFinalized(finalized);
+        auto makeLayer = [] {
+            auto layer = std::make_shared<EEBVMutableStorage>();
+            storage::Entry entry;
+            entry.set(std::string("value"));
+            task::syncWait(storage2::writeOne(*layer, StateKey{"t", "k"}, std::move(entry)));
+            return layer;
+        };
+        multiLayerStorage.attach(a, finalized, {makeLayer()});
+        multiLayerStorage.attach(b, finalized, {makeLayer()});
+
+        auto makeDelta = [](uint64_t stateRoot) {
+            auto delta = std::make_shared<ledger::mpt::MPTDeltaLayer>();
+            delta->stateRoot = bcos::h256(stateRoot);
+            return delta;
+        };
+        std::vector<EEBVVersionedMultiLayerStorage::LayerPtr> layers;
+
+        // a already belongs to finalized; claiming parent b must fail before the pending
+        // delta of the failed registration survives.
+        BOOST_CHECK_THROW(
+            co_await verifier.attachPending(multiLayerStorage, 1, a, b, layers, makeDelta(99)),
+            bcos::storage2::StorageNodeConflictError);
+
+        co_await verifier.attachPending(multiLayerStorage, 1, a, finalized, layers, makeDelta(11));
+        // Duplicate registration must keep the delta already associated with the attached
+        // candidate (11), not replace it with 22.
+        co_await verifier.attachPending(multiLayerStorage, 1, a, finalized, layers, makeDelta(22));
+
+        auto report = co_await verifier.finalizeUpTo(multiLayerStorage, a);
+        BOOST_REQUIRE_EQUAL(report.finalized.size(), 1U);
+        BOOST_REQUIRE_EQUAL(observer->commits.size(), 1U);
+        BOOST_CHECK_EQUAL(observer->commits[0].first, 1);
+        BOOST_CHECK_EQUAL(observer->commits[0].second, bcos::h256(11));
+    }());
+}
+
+// F8: a failed pending registration must leave no candidate node behind; the retry
+// succeeds and the observer is notified exactly once.
+BOOST_FIXTURE_TEST_CASE(attachPendingRegistrationFailureLeavesNoCandidate, EEBVFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool =
+            std::make_shared<bcos::IOServicePool>(1, "testEBVAttachPendingInjection");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        auto observer = std::make_shared<EEBVCountingObserver>();
+        scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(
+            scheduler, *executor, *blockFactory, observer);
+
+        auto const finalized = bcos::h256(700);
+        auto const candidate = bcos::h256(701);
+        multiLayerStorage.initializeFinalized(finalized);
+        auto layer = std::make_shared<EEBVMutableStorage>();
+        storage::Entry entry;
+        entry.set(std::string("value"));
+        task::syncWait(storage2::writeOne(*layer, StateKey{"t", "k"}, std::move(entry)));
+        std::vector<EEBVVersionedMultiLayerStorage::LayerPtr> layers{layer};
+        auto delta = std::make_shared<ledger::mpt::MPTDeltaLayer>();
+        delta->stateRoot = bcos::h256(11);
+
+        verifier.setTestBeforePendingInsertHook(
+            [] { BOOST_THROW_EXCEPTION(std::runtime_error{"injected pending registration"}); });
+        BOOST_CHECK_THROW(co_await verifier.attachPending(
+                              multiLayerStorage, 1, candidate, finalized, layers, delta),
+            std::runtime_error);
+        BOOST_CHECK(!multiLayerStorage.contains(candidate));
+        BOOST_CHECK(observer->commits.empty());
+
+        verifier.setTestBeforePendingInsertHook({});
+        co_await verifier.attachPending(multiLayerStorage, 1, candidate, finalized, layers, delta);
+        auto report = co_await verifier.finalizeUpTo(multiLayerStorage, candidate);
+        BOOST_REQUIRE_EQUAL(report.finalized.size(), 1U);
+        BOOST_REQUIRE_EQUAL(observer->commits.size(), 1U);
+        BOOST_CHECK_EQUAL(observer->commits[0].second, bcos::h256(11));
     }());
 }
 
@@ -712,7 +979,7 @@ BOOST_FIXTURE_TEST_CASE(invalidTransactionInvalidatesBlock, EEBVFixture)
         co_await EEBVFundAccount(backendStorage, sender, 0);  // cannot pay gas * maxFee
         co_await EEBVFundAccount(backendStorage, recipient, 0);
 
-        auto genesisHash = cryptoSuite->hashImpl()->hash(std::string("genesis"));
+        auto genesisHash = bcos::protocol::ethHeaderHash(EEBVGenesisHeader());
         co_await EEBVWriteBlockHash(backendStorage, 0, genesisHash);
         co_await EEBVWriteCurrentNumber(backendStorage, 0);
         co_await EEBVWriteSystemConfig(backendStorage,
@@ -728,7 +995,7 @@ BOOST_FIXTURE_TEST_CASE(invalidTransactionInvalidatesBlock, EEBVFixture)
         const int64_t kTimestamp = 12345;
         const uint64_t kGasLimit = 30000000;
         const u256 kBaseFee(1000000000);
-        auto parentHeader = EEBVPoSHeader(0, kTimestamp - 1, bcos::h256{}, kGasLimit, kBaseFee);
+        auto parentHeader = EEBVGenesisHeader();
         parentHeader.gasUsed = kGasLimit / 2;
         parentHeader.stateRoot = ledger::mpt::emptyRootHash();
         parentHeader.txsRoot = ledger::mpt::emptyRootHash();
@@ -752,7 +1019,7 @@ BOOST_FIXTURE_TEST_CASE(invalidTransactionInvalidatesBlock, EEBVFixture)
         forks.pragueTime = std::numeric_limits<uint64_t>::max();
         forks.osakaTime = std::numeric_limits<uint64_t>::max();
         auto decoder = [tx](bcos::bytes const&) -> protocol::Transaction::Ptr { return tx; };
-        using ViewType = EEBVMultiLayerStorage::ViewType;
+        using ViewType = EEBVVersionedMultiLayerStorage::ViewType;
         scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl,
             EthereumExecutor>::StateRootCalculator<ViewType>
             stateRootCalc = [](ViewType&, uint32_t) -> task::Task<crypto::HashType> {
@@ -848,7 +1115,7 @@ BOOST_FIXTURE_TEST_CASE(powBlockRewardFollowsTheEra, EEBVFixture)
         header.number = 1;
         header.difficulty = 1;
         std::copy(std::begin(coinbase.bytes), std::end(coinbase.bytes), header.coinbase.begin());
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         co_await scheduler_v1::accumulatePoWBlockRewards(
             view, header, std::vector<bcos::bytes>{}, config, EVMC_FRONTIER);
@@ -869,7 +1136,7 @@ BOOST_FIXTURE_TEST_CASE(mptStateRootKeepsEmptyAccountOnlyBeforeSpuriousDragon, E
             // The builder reads the block's delta layer, so the touch is written into each
             // build's own view: the rows EthereumState::applyToStorage writes for a
             // pre-Spurious-Dragon touch of a fresh address.
-            auto view = multiLayerStorage.fork();
+            auto view = multiLayerStorage.finalizedView();
             view.newMutable();
             using namespace bcos::ledger::account;
             EVMAccount<decltype(view)> acc(view, touched, AddressTableMode::Hex);
@@ -901,7 +1168,7 @@ BOOST_FIXTURE_TEST_CASE(verifyRejectsTamperedTxsRoot, EEBVFixture)
         co_await EEBVFundAccount(backendStorage, sender, EEBVFunding);
         co_await EEBVFundAccount(backendStorage, recipient, 0);
 
-        auto genesisHash = cryptoSuite->hashImpl()->hash(std::string("genesis"));
+        auto genesisHash = bcos::protocol::ethHeaderHash(EEBVGenesisHeader());
         co_await EEBVWriteBlockHash(backendStorage, 0, genesisHash);
         co_await EEBVWriteCurrentNumber(backendStorage, 0);
         co_await EEBVWriteSystemConfig(backendStorage,
@@ -933,7 +1200,7 @@ BOOST_FIXTURE_TEST_CASE(verifyRejectsTamperedTxsRoot, EEBVFixture)
         prodHeader.setGasLimit(u256(kGasLimit));
         prodHeader.calculateHash(*cryptoSuite->hashImpl());
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         std::vector<protocol::Transaction::Ptr> txs{tx};
         auto receipts = co_await scheduler.executeBlock(
@@ -942,7 +1209,7 @@ BOOST_FIXTURE_TEST_CASE(verifyRejectsTamperedTxsRoot, EEBVFixture)
             EthereumExecutor>::computeEthereumRoots(receipts, txs | ::ranges::views::indirect,
             std::vector<bcos::bytes>{raw});
 
-        auto parentHeader = EEBVPoSHeader(0, kTimestamp - 1, bcos::h256{}, kGasLimit, kBaseFee);
+        auto parentHeader = EEBVGenesisHeader();
         // gasUsed exactly at the EIP-1559 elasticity target, so the child's baseFee
         // stays 1 gwei under the parent-relative recomputation
         // (bcos-rlp-protocol/EthPoSHeaderValidation.h, step 1b of verifyAndCommit).
@@ -986,7 +1253,7 @@ BOOST_FIXTURE_TEST_CASE(verifyRejectsTamperedTxsRoot, EEBVFixture)
         forks.pragueTime = std::numeric_limits<uint64_t>::max();
         forks.osakaTime = std::numeric_limits<uint64_t>::max();
         auto decoder = [tx](bcos::bytes const&) -> protocol::Transaction::Ptr { return tx; };
-        using ViewType = EEBVMultiLayerStorage::ViewType;
+        using ViewType = EEBVVersionedMultiLayerStorage::ViewType;
         scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl,
             EthereumExecutor>::StateRootCalculator<ViewType>
             stateRootCalc = [](ViewType&, uint32_t) -> task::Task<crypto::HashType> {
@@ -1023,7 +1290,7 @@ BOOST_FIXTURE_TEST_CASE(verifyRejectsStaleOrGapBlock, EEBVFixture)
         co_await EEBVFundAccount(backendStorage, sender, EEBVFunding);
         co_await EEBVFundAccount(backendStorage, recipient, 0);
 
-        auto genesisHash = cryptoSuite->hashImpl()->hash(std::string("genesis"));
+        auto genesisHash = bcos::protocol::ethHeaderHash(EEBVGenesisHeader());
         co_await EEBVWriteBlockHash(backendStorage, 0, genesisHash);
         {
             storage::Entry entry;
@@ -1064,7 +1331,7 @@ BOOST_FIXTURE_TEST_CASE(verifyRejectsStaleOrGapBlock, EEBVFixture)
         prodHeader.setGasLimit(u256(kGasLimit));
         prodHeader.calculateHash(*cryptoSuite->hashImpl());
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         std::vector<protocol::Transaction::Ptr> txs{tx};
         auto receipts = co_await scheduler.executeBlock(
@@ -1073,7 +1340,7 @@ BOOST_FIXTURE_TEST_CASE(verifyRejectsStaleOrGapBlock, EEBVFixture)
             EthereumExecutor>::computeEthereumRoots(receipts, txs | ::ranges::views::indirect,
             std::vector<bcos::bytes>{raw});
 
-        auto parentHeader = EEBVPoSHeader(0, kTimestamp - 1, bcos::h256{}, kGasLimit, kBaseFee);
+        auto parentHeader = EEBVGenesisHeader();
         // gasUsed exactly at the EIP-1559 elasticity target, so the child's baseFee
         // stays 1 gwei under the parent-relative recomputation
         // (bcos-rlp-protocol/EthPoSHeaderValidation.h, step 1b of verifyAndCommit).
@@ -1114,7 +1381,7 @@ BOOST_FIXTURE_TEST_CASE(verifyRejectsStaleOrGapBlock, EEBVFixture)
         forks.pragueTime = std::numeric_limits<uint64_t>::max();
         forks.osakaTime = std::numeric_limits<uint64_t>::max();
         auto decoder = [tx](bcos::bytes const&) -> protocol::Transaction::Ptr { return tx; };
-        using ViewType = EEBVMultiLayerStorage::ViewType;
+        using ViewType = EEBVVersionedMultiLayerStorage::ViewType;
         scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl,
             EthereumExecutor>::StateRootCalculator<ViewType>
             stateRootCalc = [](ViewType&, uint32_t) -> task::Task<crypto::HashType> {
@@ -1173,7 +1440,7 @@ BOOST_FIXTURE_TEST_CASE(verifyRejectsStaleOrGapBlock, EEBVFixture)
         gapHeader.number = 3;
         gapHeader.timestamp = kTimestamp + 2;
         gapHeader.parentInfo.blockNumber = 2;
-        gapHeader.parentInfo.blockHash = cryptoSuite->hashImpl()->hash(std::string("block2"));
+        gapHeader.parentInfo.blockHash = bcos::protocol::ethHeaderHash(gapParent);
         BOOST_CHECK(co_await attemptCommit(gapHeader, gapParent));
 
         // Both rejections happened BEFORE any state fork/commit: the head is still 1
@@ -1181,8 +1448,8 @@ BOOST_FIXTURE_TEST_CASE(verifyRejectsStaleOrGapBlock, EEBVFixture)
         // exactly what the single legitimate commit produced.
         // Read the head through a freshly forked view (the tag-based
         // ledger::getCurrentBlockNumber overload takes a view, not the
-        // MultiLayerStorage itself — same idiom as BaselineScheduler).
-        auto headView = multiLayerStorage.fork();
+        // VersionedMultiLayerStorage itself — same idiom as BaselineScheduler).
+        auto headView = multiLayerStorage.finalizedView();
         auto head = co_await ledger::getCurrentBlockNumber(headView, ledger::fromStorage);
         BOOST_CHECK_EQUAL(head, 1);
         auto recipientBalance =
@@ -1317,7 +1584,7 @@ BOOST_FIXTURE_TEST_CASE(cancunBeaconRootsSystemCallVerifies, EEBVFixture)
         co_await EEBVDeployCode(
             backendStorage, beaconRoots, bcos::fromHex(std::string(kEEBVBeaconRootsCode)));
 
-        auto genesisHash = cryptoSuite->hashImpl()->hash(std::string("genesis"));
+        auto genesisHash = bcos::protocol::ethHeaderHash(EEBVGenesisHeader());
         co_await EEBVWriteBlockHash(backendStorage, 0, genesisHash);
         co_await EEBVWriteCurrentNumber(backendStorage, 0);
         co_await EEBVWriteSystemConfig(backendStorage,
@@ -1351,7 +1618,7 @@ BOOST_FIXTURE_TEST_CASE(cancunBeaconRootsSystemCallVerifies, EEBVFixture)
         prodHeader.setGasLimit(u256(kGasLimit));
         prodHeader.calculateHash(*cryptoSuite->hashImpl());
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         std::vector<protocol::Transaction::Ptr> txs{tx};
         auto receipts = co_await scheduler.executeBlock(
@@ -1371,7 +1638,7 @@ BOOST_FIXTURE_TEST_CASE(cancunBeaconRootsSystemCallVerifies, EEBVFixture)
             EthereumExecutor>::computeEthereumRoots(receipts, txs | ::ranges::views::indirect,
             std::vector<bcos::bytes>{raw});
 
-        auto parentHeader = EEBVPoSHeader(0, kTimestamp - 1, bcos::h256{}, kGasLimit, kBaseFee);
+        auto parentHeader = EEBVGenesisHeader();
         // gasUsed exactly at the EIP-1559 elasticity target, so the child's baseFee
         // stays 1 gwei under the parent-relative recomputation
         // (bcos-rlp-protocol/EthPoSHeaderValidation.h, step 1b of verifyAndCommit).
@@ -1416,7 +1683,7 @@ BOOST_FIXTURE_TEST_CASE(cancunBeaconRootsSystemCallVerifies, EEBVFixture)
         forks.pragueTime = std::numeric_limits<uint64_t>::max();
         forks.osakaTime = std::numeric_limits<uint64_t>::max();
         auto decoder = [tx](bcos::bytes const&) -> protocol::Transaction::Ptr { return tx; };
-        using ViewType = EEBVMultiLayerStorage::ViewType;
+        using ViewType = EEBVVersionedMultiLayerStorage::ViewType;
         scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl,
             EthereumExecutor>::StateRootCalculator<ViewType>
             stateRootCalc = [](ViewType&, uint32_t) -> task::Task<crypto::HashType> {
@@ -1458,7 +1725,7 @@ BOOST_FIXTURE_TEST_CASE(cancunBeaconRootsMissingCodeSkipsSilently, EEBVFixture)
         co_await EEBVFundAccount(backendStorage, recipient, 0);
         // NOTE: no beacon-roots code deployed.
 
-        auto genesisHash = cryptoSuite->hashImpl()->hash(std::string("genesis"));
+        auto genesisHash = bcos::protocol::ethHeaderHash(EEBVGenesisHeader());
         co_await EEBVWriteBlockHash(backendStorage, 0, genesisHash);
         co_await EEBVWriteCurrentNumber(backendStorage, 0);
         co_await EEBVWriteSystemConfig(backendStorage,
@@ -1491,7 +1758,7 @@ BOOST_FIXTURE_TEST_CASE(cancunBeaconRootsMissingCodeSkipsSilently, EEBVFixture)
         prodHeader.setGasLimit(u256(kGasLimit));
         prodHeader.calculateHash(*cryptoSuite->hashImpl());
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         std::vector<protocol::Transaction::Ptr> txs{tx};
         auto receipts = co_await scheduler.executeBlock(
@@ -1502,7 +1769,7 @@ BOOST_FIXTURE_TEST_CASE(cancunBeaconRootsMissingCodeSkipsSilently, EEBVFixture)
             EthereumExecutor>::computeEthereumRoots(receipts, txs | ::ranges::views::indirect,
             std::vector<bcos::bytes>{raw});
 
-        auto parentHeader = EEBVPoSHeader(0, kTimestamp - 1, bcos::h256{}, kGasLimit, kBaseFee);
+        auto parentHeader = EEBVGenesisHeader();
         // gasUsed exactly at the EIP-1559 elasticity target, so the child's baseFee
         // stays 1 gwei under the parent-relative recomputation
         // (bcos-rlp-protocol/EthPoSHeaderValidation.h, step 1b of verifyAndCommit).
@@ -1542,7 +1809,7 @@ BOOST_FIXTURE_TEST_CASE(cancunBeaconRootsMissingCodeSkipsSilently, EEBVFixture)
         forks.pragueTime = std::numeric_limits<uint64_t>::max();
         forks.osakaTime = std::numeric_limits<uint64_t>::max();
         auto decoder = [tx](bcos::bytes const&) -> protocol::Transaction::Ptr { return tx; };
-        using ViewType = EEBVMultiLayerStorage::ViewType;
+        using ViewType = EEBVVersionedMultiLayerStorage::ViewType;
         scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl,
             EthereumExecutor>::StateRootCalculator<ViewType>
             stateRootCalc = [](ViewType&, uint32_t) -> task::Task<crypto::HashType> {
@@ -1665,7 +1932,7 @@ BOOST_FIXTURE_TEST_CASE(pragueSystemCallsVerify, EEBVFixture)
         co_await EEBVWriteSlot(backendStorage, consolidationRequest, kConsolidationEntrySlot + 3,
             consolidationTgtPubkey1);
 
-        auto genesisHash = cryptoSuite->hashImpl()->hash(std::string("genesis"));
+        auto genesisHash = bcos::protocol::ethHeaderHash(EEBVGenesisHeader());
         co_await EEBVWriteBlockHash(backendStorage, 0, genesisHash);
         co_await EEBVWriteCurrentNumber(backendStorage, 0);
         co_await EEBVWriteSystemConfig(backendStorage,
@@ -1698,7 +1965,7 @@ BOOST_FIXTURE_TEST_CASE(pragueSystemCallsVerify, EEBVFixture)
         prodHeader.setGasLimit(u256(kGasLimit));
         prodHeader.calculateHash(*cryptoSuite->hashImpl());
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         std::vector<protocol::Transaction::Ptr> txs{tx};
         auto receipts = co_await scheduler.executeBlock(
@@ -1734,7 +2001,7 @@ BOOST_FIXTURE_TEST_CASE(pragueSystemCallsVerify, EEBVFixture)
             EthereumExecutor>::computeEthereumRoots(receipts, txs | ::ranges::views::indirect,
             std::vector<bcos::bytes>{raw});
 
-        auto parentHeader = EEBVPoSHeader(0, kTimestamp - 1, bcos::h256{}, kGasLimit, kBaseFee);
+        auto parentHeader = EEBVGenesisHeader();
         // gasUsed exactly at the EIP-1559 elasticity target, so the child's baseFee
         // stays 1 gwei under the parent-relative recomputation
         // (bcos-rlp-protocol/EthPoSHeaderValidation.h, step 1b of verifyAndCommit).
@@ -1770,7 +2037,7 @@ BOOST_FIXTURE_TEST_CASE(pragueSystemCallsVerify, EEBVFixture)
         // verifyAndCommit: probe the block-end path directly on a throwaway fork (the
         // requests depend only on the seeded queue state, untouched by the transfer tx),
         // then pin the header's requestsHash to the assembled value so the block verifies.
-        auto probeView = multiLayerStorage.fork();
+        auto probeView = multiLayerStorage.finalizedView();
         probeView.newMutable();
         evmc::VM vm{evmc_create_evmone()};
         auto blockEnd = co_await applyBlockEndSystemCalls(probeView, vm, ethHeader, EVMC_PRAGUE);
@@ -1825,7 +2092,7 @@ BOOST_FIXTURE_TEST_CASE(pragueSystemCallsVerify, EEBVFixture)
         forks.pragueTime = 0;  // Prague active from genesis
         forks.osakaTime = std::numeric_limits<uint64_t>::max();
         auto decoder = [tx](bcos::bytes const&) -> protocol::Transaction::Ptr { return tx; };
-        using ViewType = EEBVMultiLayerStorage::ViewType;
+        using ViewType = EEBVVersionedMultiLayerStorage::ViewType;
         scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl,
             EthereumExecutor>::StateRootCalculator<ViewType>
             stateRootCalc = [](ViewType&, uint32_t) -> task::Task<crypto::HashType> {
@@ -1894,7 +2161,7 @@ BOOST_FIXTURE_TEST_CASE(pragueBlockEndCodeReadFaultThrowsInsteadOfInvalid, EEBVF
     using Verifier = scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor>;
     Verifier verifier(scheduler, *executor, *blockFactory);
 
-    using ViewType = EEBVFaultyMultiLayerStorage::ViewType;
+    using ViewType = EEBVFaultyVersionedMultiLayerStorage::ViewType;
     Verifier::TransactionDecoder decoder = [](bcos::bytes const&) -> protocol::Transaction::Ptr {
         BOOST_THROW_EXCEPTION(std::runtime_error{"the block carries no transactions"});
     };
@@ -1915,7 +2182,7 @@ BOOST_FIXTURE_TEST_CASE(pragueBlockEndCodeReadFaultThrowsInsteadOfInvalid, EEBVF
             EEBVAddressFromHex(kEEBVConsolidationRequestAddress),
             bcos::fromHex(std::string(kEEBVConsolidationRequestCode)));
 
-        auto genesisHash = cryptoSuite->hashImpl()->hash(std::string("genesis"));
+        auto genesisHash = bcos::protocol::ethHeaderHash(EEBVGenesisHeader());
         co_await EEBVWriteBlockHash(backendStorage, 0, genesisHash);
         co_await EEBVWriteCurrentNumber(backendStorage, 0);
         co_await EEBVWriteSystemConfig(backendStorage,
@@ -1928,7 +2195,7 @@ BOOST_FIXTURE_TEST_CASE(pragueBlockEndCodeReadFaultThrowsInsteadOfInvalid, EEBVF
         const uint64_t kGasLimit = 30000000;
         const u256 kBaseFee(1000000000);
 
-        parentHeader = EEBVPoSHeader(0, kTimestamp - 1, bcos::h256{}, kGasLimit, kBaseFee);
+        parentHeader = EEBVGenesisHeader();
         // gasUsed exactly at the EIP-1559 elasticity target, so the child's baseFee
         // stays 1 gwei under the parent-relative recomputation (step 1b of
         // verifyAndCommit, bcos-rlp-protocol/EthPoSHeaderValidation.h).
@@ -2160,6 +2427,191 @@ BOOST_AUTO_TEST_CASE(requestsHashVerifyAgainstHeader)
     BOOST_CHECK(!Verifier::verifyAgainstHeader(missing, computation, header.stateRoot, std::nullopt,
         noUncles, noTransactions, std::nullopt)
             .has_value());
+}
+
+BOOST_FIXTURE_TEST_CASE(discardReleasesPendingDeltasAndPreservesOtherBranches, EEBVFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testEBVDiscardPending");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        auto observer = std::make_shared<EEBVCountingObserver>();
+        scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(
+            scheduler, *executor, *blockFactory, observer);
+
+        auto const finalized = bcos::h256(700);
+        auto const a = bcos::h256(701);
+        auto const a2 = bcos::h256(702);
+        auto const b = bcos::h256(703);
+        auto const c = bcos::h256(704);
+        multiLayerStorage.initializeFinalized(finalized);
+        std::vector<EEBVVersionedMultiLayerStorage::LayerPtr> layers;
+        auto makeDelta = [](uint64_t root) {
+            auto delta = std::make_shared<ledger::mpt::MPTDeltaLayer>();
+            delta->stateRoot = bcos::h256(root);
+            return delta;
+        };
+        auto deltaA = makeDelta(11);
+        auto deltaA2 = makeDelta(12);
+        auto deltaB = makeDelta(13);
+        auto deltaC = makeDelta(14);
+        std::weak_ptr<ledger::mpt::MPTDeltaLayer> weakA = deltaA;
+        std::weak_ptr<ledger::mpt::MPTDeltaLayer> weakA2 = deltaA2;
+        std::weak_ptr<ledger::mpt::MPTDeltaLayer> weakB = deltaB;
+        std::weak_ptr<ledger::mpt::MPTDeltaLayer> weakC = deltaC;
+
+        co_await verifier.attachPending(multiLayerStorage, 1, a, finalized, layers, deltaA);
+        co_await verifier.attachPending(multiLayerStorage, 2, a2, a, layers, deltaA2);
+        co_await verifier.attachPending(multiLayerStorage, 1, b, finalized, layers, deltaB);
+        co_await verifier.attachPending(multiLayerStorage, 1, c, finalized, layers, deltaC);
+        deltaA.reset();
+        deltaA2.reset();
+        deltaB.reset();
+        deltaC.reset();
+
+        auto discardedLeaf = co_await verifier.discardLeaf(multiLayerStorage, c);
+        BOOST_REQUIRE_EQUAL(discardedLeaf.size(), 1U);
+        BOOST_CHECK(weakC.expired());
+        auto discardedBranch = co_await verifier.discardBranch(multiLayerStorage, a);
+        BOOST_REQUIRE_EQUAL(discardedBranch.size(), 2U);
+        BOOST_CHECK(weakA.expired());
+        BOOST_CHECK(weakA2.expired());
+        BOOST_CHECK(!multiLayerStorage.contains(a));
+        BOOST_CHECK(!multiLayerStorage.contains(a2));
+        BOOST_CHECK(!weakB.expired());
+
+        co_await verifier.finalizeUpTo(multiLayerStorage, b);
+        BOOST_REQUIRE_EQUAL(observer->commits.size(), 1U);
+        BOOST_CHECK_EQUAL(observer->commits[0].second, bcos::h256(13));
+        BOOST_CHECK(weakB.expired());
+    }());
+}
+
+BOOST_FIXTURE_TEST_CASE(candidateChildrenResolveBlockHashOnTheirOwnBranch, EEBVFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testEBVBranchBlockHash");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        auto observer = std::make_shared<EEBVCountingObserver>();
+        scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(
+            scheduler, *executor, *blockFactory, observer);
+        auto legacyLedgerStorage =
+            std::make_shared<bcos::storage::LegacyStorageWrapper<EEBVBackendStorage>>(
+                backendStorage);
+        auto realLedger =
+            std::make_shared<bcos::ledger::Ledger>(blockFactory, legacyLedgerStorage, 1000);
+
+        auto const sender = EEBVAddress(7);
+        auto const contract = EEBVAddress(0x42);
+        co_await EEBVFundAccount(backendStorage, sender, EEBVFunding);
+        bcos::bytes const code{0x60, 0x01, 0x40, 0x60, 0x00, 0x55, 0x00};
+        co_await EEBVDeployCode(backendStorage, contract, code);
+        auto parentHeader = EEBVGenesisHeader();
+        auto const genesisHash = bcos::protocol::ethHeaderHash(parentHeader);
+        co_await EEBVWriteBlockHash(backendStorage, 0, genesisHash);
+        co_await EEBVWriteCurrentNumber(backendStorage, 0);
+        co_await EEBVWriteSystemConfig(backendStorage,
+            std::string(magic_enum::enum_name(ledger::SystemConfig::executor_version)),
+            std::to_string(ledger::ETHEREUM_EXECUTOR_VERSION));
+        co_await EEBVWriteSystemConfig(backendStorage,
+            std::string(magic_enum::enum_name(ledger::SystemConfig::tx_gas_limit)), "30000000");
+
+        auto tx = EEBVMakeWeb3TransferTx(sender, contract, 0, "0");
+        auto raw = bcostars::protocol::reassembleWeb3RawTransaction(
+            tx->extraTransactionBytes(), tx->signatureData());
+        auto decoder = [tx](bcos::bytes const&) -> protocol::Transaction::Ptr { return tx; };
+        using ViewType = EEBVVersionedMultiLayerStorage::ViewType;
+        scheduler_v1::EthereumBlockVerifier<SchedulerSerialImpl,
+            EthereumExecutor>::StateRootCalculator<ViewType>
+            stateRootCalc = [](ViewType&, uint32_t) -> task::Task<crypto::HashType> {
+            BOOST_THROW_EXCEPTION(
+                std::runtime_error{"legacy state-root fold must not run for executor v2"});
+        };
+        scheduler_v1::EvmcForkTimestamps forks;
+        forks.londonTime = 0;
+        forks.parisTime = 0;
+        forks.shanghaiTime = 0;
+
+        auto attach = [&](protocol::EthBlockHeaderData& header,
+                          protocol::EthBlockHeaderData const& parent,
+                          bcos::bytes const& rawTransaction) -> task::Task<void> {
+            header.baseFee = protocol::computeNextBaseFee(parent);
+            auto view = multiLayerStorage.finalizedView();
+            if (auto parentView = multiLayerStorage.viewAt(header.parentInfo.blockHash))
+            {
+                view = std::move(*parentView);
+            }
+            view.newMutable();
+            std::vector<bcos::bytes> rawTransactions;
+            if (!rawTransaction.empty())
+            {
+                rawTransactions.push_back(rawTransaction);
+            }
+            auto execution = co_await verifier.executeEthereumBlock(view, header, parent,
+                rawTransactions, std::vector<bcos::bytes>{}, forks, 1, std::vector<bcos::bytes>{},
+                0, decoder, stateRootCalc, {.branchBlockHashes = true});
+            BOOST_REQUIRE(!execution.error.has_value());
+            if (!rawTransactions.empty())
+            {
+                BOOST_REQUIRE_EQUAL(execution.receipts.size(), 1U);
+                BOOST_CHECK_EQUAL(execution.receipts[0]->status(), 0);
+            }
+            header.stateRoot = execution.stateRoot;
+            header.txsRoot = execution.computation.txsRoot;
+            header.receiptsRoot = execution.computation.receiptsRoot;
+            header.gasUsed = execution.computation.gasUsed;
+            header.logsBloom = execution.computation.logsBloom;
+            header.withdrawalsHash = ledger::mpt::emptyRootHash();
+            auto result = co_await verifier.verifyAndCommit(multiLayerStorage, *realLedger, header,
+                parent, rawTransactions, std::vector<bcos::bytes>{}, forks, 1,
+                std::vector<bcos::bytes>{}, 0, decoder, stateRootCalc, /*finalize=*/false);
+            BOOST_REQUIRE_MESSAGE(result.valid, result.error);
+        };
+
+        auto headerA = EEBVPoSHeader(1, 12345, genesisHash, 30000000, u256(1000000000));
+        co_await attach(headerA, parentHeader, {});
+        auto const hashA = bcos::protocol::ethHeaderHash(headerA);
+        auto headerB = EEBVPoSHeader(1, 12346, genesisHash, 30000000, u256(1000000000));
+        co_await attach(headerB, parentHeader, {});
+        auto const hashB = bcos::protocol::ethHeaderHash(headerB);
+        BOOST_REQUIRE(hashA != hashB);
+        auto parentViewA = multiLayerStorage.viewAt(hashA);
+        BOOST_REQUIRE(parentViewA);
+        BOOST_CHECK(executor_v1::eth::ethBlockHashLookupFromStorage(*parentViewA, 1, 2) ==
+                    EEBVBytes32FromH256(hashA));
+        auto parentViewB = multiLayerStorage.viewAt(hashB);
+        BOOST_REQUIRE(parentViewB);
+        BOOST_CHECK(executor_v1::eth::ethBlockHashLookupFromStorage(*parentViewB, 1, 2) ==
+                    EEBVBytes32FromH256(hashB));
+
+        auto headerA2 = EEBVPoSHeader(2, 12346, hashA, 30000000, u256(1000000000));
+        co_await attach(headerA2, headerA, raw);
+        auto const hashA2 = bcos::protocol::ethHeaderHash(headerA2);
+        auto headerB2 = EEBVPoSHeader(2, 12347, hashB, 30000000, u256(1000000000));
+        co_await attach(headerB2, headerB, raw);
+        auto const hashB2 = bcos::protocol::ethHeaderHash(headerB2);
+
+        auto hex = [](evmc::bytes32 const& value) {
+            return bcos::toHexStringWithPrefix(
+                bcos::bytesConstRef(value.bytes, sizeof(value.bytes)));
+        };
+        auto viewA2 = multiLayerStorage.viewAt(hashA2);
+        BOOST_REQUIRE(viewA2);
+        auto storedA = co_await EEBVReadSlot(*viewA2, contract, 0);
+        BOOST_CHECK_MESSAGE(storedA == EEBVBytes32FromH256(hashA),
+            "A2 stored " << hex(storedA) << ", expected " << hashA.hex());
+        auto viewB2 = multiLayerStorage.viewAt(hashB2);
+        BOOST_REQUIRE(viewB2);
+        auto storedB = co_await EEBVReadSlot(*viewB2, contract, 0);
+        BOOST_CHECK_MESSAGE(storedB == EEBVBytes32FromH256(hashB),
+            "B2 stored " << hex(storedB) << ", expected " << hashB.hex());
+
+        co_await verifier.finalizeUpTo(multiLayerStorage, hashA2);
+        BOOST_CHECK(co_await EEBVReadSlot(multiLayerStorage.latestBackend(), contract, 0) ==
+                    EEBVBytes32FromH256(hashA));
+        auto retiredB2 = multiLayerStorage.viewAt(hashB2);
+        BOOST_REQUIRE(retiredB2);
+        BOOST_CHECK(co_await EEBVReadSlot(*retiredB2, contract, 0) == EEBVBytes32FromH256(hashB));
+    }());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

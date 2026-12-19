@@ -19,7 +19,7 @@
  *        REAL bcos::ledger::mpt::MPTPruner (window N=1, not a spy) is wired as the
  *        EthereumBlockVerifier's CommitObserver and blocks produced locally with real
  *        executed roots (the TestEthereumBlockSync harness idiom: synthetic Ethereum headers,
- *        funded accounts, decoder map, FakeLedger, memory-backed MultiLayerStorage) are
+ *        funded accounts, decoder map, FakeLedger, memory-backed VersionedMultiLayerStorage) are
  *        driven through verifyAndCommit — the commit path Ethereum EL-mode devp2p block sync
  *        uses. Asserts:
  *          (a) every committed block fires the pruner: the just-committed root reads count 1
@@ -49,7 +49,7 @@
 #include "bcos-framework/storage/Entry.h"
 #include "bcos-framework/storage/Serialize.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
-#include "bcos-framework/storage2/MultiLayerStorage.h"
+#include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-framework/testutils/faker/FakeBlock.h"
 #include "bcos-framework/testutils/faker/FakeLedger.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
@@ -77,7 +77,8 @@
 #include <vector>
 
 // Anonymous namespace + MPS prefix: this TU is compiled standalone (it defines the same
-// MultiLayerStorage aliases as TestEthereumBlockSync.cpp / TestEthereumExecutorScheduler.cpp).
+// VersionedMultiLayerStorage aliases as TestEthereumBlockSync.cpp /
+// TestEthereumExecutorScheduler.cpp).
 namespace
 {
 using namespace bcos;
@@ -94,13 +95,14 @@ using MPSBackendStorage = memory_storage::MemoryStorage<StateKey, StateValue,
     memory_storage::Attribute(memory_storage::ORDERED | memory_storage::CONCURRENT),
     std::hash<StateKey>>;
 using MPSCheckpointBackend = TrivialCheckpointStorage<StateKey, StateValue, MPSBackendStorage>;
-using MPSMultiLayerStorage = MultiLayerStorage<MPSMutableStorage, void, MPSCheckpointBackend>;
+using MPSVersionedMultiLayerStorage =
+    VersionedMultiLayerStorage<MPSMutableStorage, void, MPSCheckpointBackend>;
 
-/// The committed-state backend type: MultiLayerStorage::latestBackend() is the checkpoint
+/// The committed-state backend type: VersionedMultiLayerStorage::latestBackend() is the checkpoint
 /// storage's OPENED handle — what the pruner is parameterized on (same decltype idiom as
 /// TestMPTPrunerWiring).
 using MPSBackend =
-    std::remove_cvref_t<decltype(std::declval<MPSMultiLayerStorage&>().latestBackend())>;
+    std::remove_cvref_t<decltype(std::declval<MPSVersionedMultiLayerStorage&>().latestBackend())>;
 using MPSPruner = mpt::MPTPruner<MPSBackend>;
 
 constexpr int64_t c_syncPruneWindow = 1;
@@ -282,7 +284,7 @@ public:
     bcostars::protocol::TransactionReceiptFactoryImpl receiptFactory{cryptoSuite};
     MPSBackendStorage backendStorage;
     MPSCheckpointBackend checkpointBackend{backendStorage};
-    MPSMultiLayerStorage multiLayerStorage{checkpointBackend};
+    MPSVersionedMultiLayerStorage multiLayerStorage{checkpointBackend};
     eth::BlockHashLookup blockHashLookup;
     std::shared_ptr<EthereumExecutor> executor;
     bcos::protocol::BlockFactory::Ptr blockFactory;
@@ -301,8 +303,8 @@ public:
 
 BOOST_AUTO_TEST_SUITE(MPTPrunerSyncWiringSuite)
 
-// Produce a 5-block chain locally with real executed roots (separate MultiLayerStorage over
-// the same backend, so the production layer stack cannot leak into the verification side),
+// Produce a 5-block chain locally with real executed roots (separate VersionedMultiLayerStorage
+// over the same backend, so the production layer stack cannot leak into the verification side),
 // then replay it through EthereumBlockVerifier::verifyAndCommit with a live MPTPruner
 // (window N=1) as the CommitObserver. Every block is one sender->recipient transfer, so every
 // block produces a fresh state root and obsoletes the previous one — a new trie version per
@@ -375,7 +377,7 @@ BOOST_FIXTURE_TEST_CASE(prunerWiredIntoSyncCommitPath, MPSFixture)
         forks.cancunTime = std::numeric_limits<uint64_t>::max();
         forks.pragueTime = std::numeric_limits<uint64_t>::max();
         forks.osakaTime = std::numeric_limits<uint64_t>::max();
-        using ViewType = MPSMultiLayerStorage::ViewType;
+        using ViewType = MPSVersionedMultiLayerStorage::ViewType;
         // v2 (executor_version=2) must NOT reach the injected legacy fold — the verifier
         // computes the MPT state root itself. Throwing here proves the v2 branch won.
         Verifier::StateRootCalculator<ViewType> stateRootCalc =
@@ -386,7 +388,7 @@ BOOST_FIXTURE_TEST_CASE(prunerWiredIntoSyncCommitPath, MPSFixture)
 
         // ---- Production side: build the chain with real executed values. ----
         MPSCheckpointBackend prodCheckpoint{backendStorage};
-        MPSMultiLayerStorage prodStorage{prodCheckpoint};
+        MPSVersionedMultiLayerStorage prodStorage{prodCheckpoint};
 
         constexpr protocol::BlockNumber c_head = 5;
         const uint64_t kGasLimit = 30000000;
@@ -425,7 +427,7 @@ BOOST_FIXTURE_TEST_CASE(prunerWiredIntoSyncCommitPath, MPSFixture)
             prodHeader.setGasLimit(u256(kGasLimit));
             prodHeader.calculateHash(*cryptoSuite->hashImpl());
 
-            auto view = prodStorage.fork();
+            auto view = prodStorage.finalizedView();
             view.newMutable();
             std::vector<protocol::Transaction::Ptr> txs{tx};
             auto receipts = co_await scheduler.executeBlock(
@@ -435,10 +437,9 @@ BOOST_FIXTURE_TEST_CASE(prunerWiredIntoSyncCommitPath, MPSFixture)
             auto comp = co_await Verifier::computeEthereumRoots(
                 receipts, txs | ::ranges::views::indirect, std::vector<bcos::bytes>{raw});
             // MPT state root from the parent's root; the trie nodes written by the previous
-            // block's build are reachable through the pushed production layers.
+            // block's committed state is available through the shared backend.
             auto stateRoot =
                 co_await Verifier::computeMptStateRoot(view, prevEthHeader.stateRoot, prodConfig);
-            prodStorage.pushView(std::move(view));
 
             auto ethHeader = MPSBaseHeader(number, timestamp, prevHash, kGasLimit, baseFee);
             ethHeader.stateRoot = stateRoot;
@@ -522,7 +523,7 @@ BOOST_FIXTURE_TEST_CASE(prunerWiredIntoSyncCommitPath, MPSFixture)
         BOOST_CHECK_EQUAL(pruner->trackedCount(), trackedBefore);
         BOOST_CHECK_EQUAL(co_await mptNodeRowCount(backend), nodeCounts[c_head]);
         {
-            auto headView = multiLayerStorage.fork();
+            auto headView = multiLayerStorage.finalizedView();
             auto head = co_await ledger::getCurrentBlockNumber(headView, ledger::fromStorage);
             BOOST_CHECK_EQUAL(head, c_head);
         }

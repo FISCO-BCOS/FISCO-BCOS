@@ -46,7 +46,7 @@
 #include "bcos-framework/ledger/LedgerInterface.h"
 #include "bcos-framework/storage/Entry.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
-#include "bcos-framework/storage2/MultiLayerStorage.h"
+#include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-tars-protocol/protocol/TransactionImpl.h"
 #include "bcos-tars-protocol/protocol/TransactionReceiptImpl.h"
@@ -73,7 +73,7 @@ using SharedMutableStorage =
         storage2::memory_storage::Attribute(
             storage2::memory_storage::ORDERED | storage2::memory_storage::LOGICAL_DELETION)>;
 // Behaviourally a stock flat MemoryStorage, but a DISTINCT subclass on purpose: it anchors
-// this namespace as an associated namespace of the MultiLayerStorage ViewType, which is
+// this namespace as an associated namespace of the VersionedMultiLayerStorage ViewType, which is
 // what lets ADL find the getLedgerConfig tag_invoke stub below (an alias to MemoryStorage
 // would leave every ViewType component in bcos::storage2 and the stub would be invisible
 // to ADL — the generic LedgerMethods.h implementation would win instead).
@@ -86,8 +86,8 @@ struct SharedBackendStorage
 };
 using SharedCheckpointBackend = storage2::TrivialCheckpointStorage<executor_v1::StateKey,
     executor_v1::StateValue, SharedBackendStorage>;
-using SharedMultiLayerStorage =
-    storage2::MultiLayerStorage<SharedMutableStorage, void, SharedCheckpointBackend>;
+using SharedVersionedMultiLayerStorage =
+    storage2::VersionedMultiLayerStorage<SharedMutableStorage, void, SharedCheckpointBackend>;
 
 /// Superset of the per-test mock executors. Mode::Trivial reproduces the stock mock
 /// (empty receipt); the two probe modes reproduce TestEthCallHistory's HCProbeExecutor:
@@ -271,7 +271,7 @@ struct ScopedStubFeatures
 /// g_stubFeatures reproduces that: a fresh LedgerConfig already holds a default
 /// Features).
 inline task::Immediate<void> tag_invoke(ledger::tag_t<ledger::getLedgerConfig> /*unused*/,
-    SharedMultiLayerStorage::ViewType& /*storage*/, ledger::LedgerConfig& ledgerConfig,
+    SharedVersionedMultiLayerStorage::ViewType& /*storage*/, ledger::LedgerConfig& ledgerConfig,
     protocol::BlockNumber /*blockNumber*/, protocol::BlockFactory& /*blockFactory*/)
 {
     ledgerConfig.setFeatures(g_stubFeatures);
@@ -279,7 +279,7 @@ inline task::Immediate<void> tag_invoke(ledger::tag_t<ledger::getLedgerConfig> /
     return {};
 }
 
-using SharedBaselineScheduler = scheduler_v1::BaselineScheduler<SharedMultiLayerStorage,
+using SharedBaselineScheduler = scheduler_v1::BaselineScheduler<SharedVersionedMultiLayerStorage,
     SharedMockExecutor, SharedMockScheduler, ledger::LedgerInterface>;
 
 /// A minimal Web3-shaped (EIP-1559, type 0x02) filler transaction for Ethereum-lane
@@ -345,5 +345,6 @@ inline std::shared_ptr<bcostars::protocol::TransactionImpl> makeWeb3FillerTx(
 // Explicitly instantiated once in SharedBaselineSchedulerInst.cpp — consumer TUs must
 // not instantiate this specialization themselves.
 extern template class bcos::scheduler_v1::BaselineScheduler<
-    bcos::test::sharedmock::SharedMultiLayerStorage, bcos::test::sharedmock::SharedMockExecutor,
-    bcos::test::sharedmock::SharedMockScheduler, bcos::ledger::LedgerInterface>;
+    bcos::test::sharedmock::SharedVersionedMultiLayerStorage,
+    bcos::test::sharedmock::SharedMockExecutor, bcos::test::sharedmock::SharedMockScheduler,
+    bcos::ledger::LedgerInterface>;

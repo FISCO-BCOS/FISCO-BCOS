@@ -231,6 +231,7 @@ class IExternalPayloadVerifier
 {
 public:
     virtual ~IExternalPayloadVerifier() = default;
+    virtual task::Task<void> ensureCommitObserverReady(GlobalStateStorageType&) { co_return; }
     virtual task::Task<ExternalPayloadResult> verifyAndCommit(
         GlobalStateStorageType& storage, ExternalPayloadBlock const& block) = 0;
     /// Rewind the committed chain to @p targetNumber (EL shallow reorg). Runs under the

@@ -7,7 +7,7 @@
 #include "bcos-framework/protocol/Transaction.h"
 #include "bcos-framework/storage/Entry.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
-#include "bcos-framework/storage2/MultiLayerStorage.h"
+#include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-framework/txpool/TxPoolInterface.h"
 #include "bcos-ledger/LedgerMethods.h"
@@ -31,7 +31,7 @@ using namespace bcos::scheduler_v1;
 
 using bcos::test::sharedmock::SharedBackendStorage;
 using bcos::test::sharedmock::SharedCheckpointBackend;
-using bcos::test::sharedmock::SharedMultiLayerStorage;
+using bcos::test::sharedmock::SharedVersionedMultiLayerStorage;
 
 // Helper: empty task returning no transactions
 static bcos::task::Task<std::vector<bcos::protocol::Transaction::ConstPtr>> emptyTxsTask()
@@ -132,7 +132,7 @@ public:
     // FakeIt mocks for ledger and txpool
     fakeit::Mock<bcos::ledger::LedgerInterface> mockLedger;
     fakeit::Mock<bcos::txpool::TxPoolInterface> mockTxPool;
-    SharedMultiLayerStorage multiLayerStorage;
+    SharedVersionedMultiLayerStorage multiLayerStorage;
     bcos::test::sharedmock::SharedMockExecutor mockExecutor;
     // Resets the shared g_stubFeatures at fixture teardown (SharedBaselineSchedulerMock.h).
     bcos::test::sharedmock::ScopedStubFeatures m_featuresGuard;
@@ -168,7 +168,7 @@ BOOST_AUTO_TEST_CASE(scheduleBlock)
             BOOST_TEST(blockHeader->gasUsed() == 200);
 
             task::syncWait([&]() -> task::Task<void> {
-                auto view = multiLayerStorage.fork();
+                auto view = baselineScheduler.pendingView();
 
                 auto blockHash =
                     co_await ledger::getBlockHash(view, blockHeader->number(), ledger::fromStorage);
@@ -244,6 +244,7 @@ BOOST_AUTO_TEST_CASE(sameBlock)
 BOOST_AUTO_TEST_CASE(resultCache)
 {
     std::vector<protocol::Block::Ptr> blocks;
+    protocol::BlockHeader::Ptr previousHeader;
 
     for (auto i = 100; i < 110; ++i)
     {
@@ -251,6 +252,10 @@ BOOST_AUTO_TEST_CASE(resultCache)
         auto blockHeader = block->blockHeader();
         blockHeader->setNumber(i);
         blockHeader->setVersion(200);
+        if (previousHeader)
+        {
+            blockHeader->setParentInfo({previousHeader->number(), previousHeader->hash()});
+        }
         blockHeader->calculateHash(*hashImpl);
         bcos::bytes input;
         block->appendTransaction(transactionFactory->createTransaction(
@@ -258,14 +263,17 @@ BOOST_AUTO_TEST_CASE(resultCache)
 
         writeBlock(std::dynamic_pointer_cast<bcostars::protocol::BlockImpl>(block));
 
+        protocol::BlockHeader::Ptr executedHeader;
         baselineScheduler.executeBlock(block, false,
             [&](bcos::Error::Ptr error, bcos::protocol::BlockHeader::Ptr gotBlockHeader,
                 bool sysBlock) {
                 BOOST_CHECK(!error);
                 BOOST_CHECK(gotBlockHeader);
                 BOOST_CHECK(!sysBlock);
-                BOOST_CHECK(!error);
+                executedHeader = std::move(gotBlockHeader);
             });
+        BOOST_REQUIRE(executedHeader);
+        previousHeader = std::move(executedHeader);
     }
 
     // Try get same block
@@ -319,6 +327,8 @@ BOOST_AUTO_TEST_CASE(resultCache)
         auto blockNumber = 110;
         expectBlockHeader->setNumber(blockNumber);
         expectBlockHeader->setVersion(200);
+        BOOST_REQUIRE(previousHeader);
+        expectBlockHeader->setParentInfo({previousHeader->number(), previousHeader->hash()});
         expectBlockHeader->calculateHash(*hashImpl);
         expectBlock->appendTransaction(transactionFactory->createTransaction(
             0, "to", input, "12345", 100, "chain", "group", 0));

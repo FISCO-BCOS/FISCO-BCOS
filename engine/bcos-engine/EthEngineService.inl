@@ -149,6 +149,7 @@ task::Task<ForkchoiceUpdatedResult> EthEngineService<MemPoolType, GlobalStateSto
     bcos::protocol::BlockNumber ledgerTip = 0;
     if (m_externalPayloadVerifier)
     {
+        co_await m_externalPayloadVerifier->ensureCommitObserverReady(m_globalStateStorage);
         ledgerTip = co_await bcos::ledger::getCurrentBlockNumber(view, bcos::ledger::fromStorage);
         if (*headBlockNumber < ledgerTip)
         {
@@ -758,6 +759,10 @@ EthEngineService<MemPoolType, GlobalStateStorageType, ExecutorType, SchedulerTyp
     // layer. The same mutual exclusion lets a capture failure hand the view back to the
     // artifact for the CL's retry (see the catch below).
     auto commitLock = co_await m_commitMutex.lock();
+    if (m_externalPayloadVerifier)
+    {
+        co_await m_externalPayloadVerifier->ensureCommitObserverReady(m_globalStateStorage);
+    }
     {
         auto guard = m_tracker.lockExclusive();
         auto artifactIt = m_artifacts.find(payloadId);
@@ -1086,6 +1091,7 @@ task::Task<PayloadStatus> EthEngineService<MemPoolType, GlobalStateStorageType, 
     }
     auto external = std::move(std::get<engine_common::ExternalPayloadBlock>(converted));
 
+    co_await m_externalPayloadVerifier->ensureCommitObserverReady(m_globalStateStorage);
     auto view = m_globalStateStorage.fork();
     // Idempotent redelivery: the hash already maps to a committed number.
     auto const committedNumber =

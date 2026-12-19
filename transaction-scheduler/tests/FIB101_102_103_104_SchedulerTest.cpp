@@ -42,6 +42,7 @@
 #include <fakeit.hpp>
 #include <future>
 #include <regex>
+#include <stdexcept>
 
 #include "bcos-protocol/TransactionSubmitResultFactoryImpl.h"
 
@@ -58,7 +59,7 @@ using namespace bcos::scheduler_v1;
 
 using bcos::test::sharedmock::SharedBackendStorage;
 using bcos::test::sharedmock::SharedCheckpointBackend;
-using bcos::test::sharedmock::SharedMultiLayerStorage;
+using bcos::test::sharedmock::SharedVersionedMultiLayerStorage;
 
 bcos::task::Task<std::vector<bcos::protocol::Transaction::ConstPtr>> emptyTxsTaskFIB()
 {
@@ -146,6 +147,10 @@ public:
         auto bh = block->blockHeader();
         bh->setNumber(number);
         bh->setVersion(200);
+        if (lastExecutedHeader)
+        {
+            bh->setParentInfo({lastExecutedHeader->number(), lastExecutedHeader->hash()});
+        }
         bh->calculateHash(*hashImpl);
         bytes input;
         block->appendTransaction(transactionFactory->createTransaction(
@@ -162,7 +167,38 @@ public:
         BOOST_REQUIRE_MESSAGE(
             !execError, "executeBlock failed: " + (execError ? execError->errorMessage() : ""));
         BOOST_REQUIRE(executedHeader);
+        lastExecutedHeader = executedHeader;
         return executedHeader;
+    }
+
+    void setupCommitMocks()
+    {
+        fakeit::When(Method(mockLedger, getBlockNumber))
+            .AlwaysDo([]() -> task::Task<protocol::BlockNumber> { co_return -1; });
+        fakeit::When(Method(mockLedger, getNodeListByType))
+            .AlwaysDo([](std::string_view) -> task::Task<consensus::ConsensusNodeList> {
+                co_return consensus::ConsensusNodeList{};
+            });
+        fakeit::When(Method(mockLedger, getBlockDataByNumber))
+            .AlwaysDo([](protocol::BlockNumber, int32_t) -> task::Task<protocol::Block::Ptr> {
+                co_return nullptr;
+            });
+        fakeit::When(Method(mockLedger, getBlockHashByNumber))
+            .AlwaysDo([](protocol::BlockNumber) -> task::Task<crypto::HashType> {
+                co_return crypto::HashType{};
+            });
+        fakeit::When(Method(mockLedger, fetchAllSystemConfigs))
+            .AlwaysDo([](protocol::BlockNumber) -> task::Task<ledger::SystemConfigs> {
+                co_return ledger::SystemConfigs{};
+            });
+        fakeit::When(Method(mockLedger, fetchAllFeatures))
+            .AlwaysDo([](protocol::BlockNumber) -> task::Task<ledger::Features> {
+                co_return ledger::Features{};
+            });
+        baselineScheduler.registerBlockNumberNotifier([](protocol::BlockNumber) {});
+        baselineScheduler.registerTransactionNotifier(
+            [](protocol::BlockNumber, protocol::TransactionSubmitResultsPtr,
+                std::function<void(Error::Ptr)> callback) { callback(nullptr); });
     }
 
     SharedBackendStorage backendStorage;
@@ -176,13 +212,14 @@ public:
 
     crypto::Hash::Ptr hashImpl = std::make_shared<bcos::crypto::Keccak256>();
     protocol::BlockNumber ledgerBlockNumber = -1;
+    protocol::BlockHeader::Ptr lastExecutedHeader;
     bool prewriteBlockFails = false;
     std::string prewriteFailure = "injected prewrite failure";
 
     bcos::test::sharedmock::SharedMockScheduler mockScheduler;
     fakeit::Mock<ledger::LedgerInterface> mockLedger;
     fakeit::Mock<txpool::TxPoolInterface> mockTxPool;
-    SharedMultiLayerStorage multiLayerStorage;
+    SharedVersionedMultiLayerStorage multiLayerStorage;
     bcos::test::sharedmock::SharedMockExecutor mockExecutor;
     // Resets the shared g_stubFeatures at fixture teardown (SharedBaselineSchedulerMock.h).
     bcos::test::sharedmock::ScopedStubFeatures m_featuresGuard;
@@ -203,6 +240,178 @@ BOOST_AUTO_TEST_CASE(consecutiveExecutesAdvanceCounter)
     auto executedHeader2 = executeOneBlock(201);
     BOOST_CHECK(executedHeader2);
     BOOST_CHECK_EQUAL(executedHeader2->number(), 201);
+}
+
+// F5: two parent-linked executions can commit in order, with the child remaining a
+// descendant of the first pending block until its own commit.
+BOOST_AUTO_TEST_CASE(consecutiveParentLinkedExecutesCommitInOrder)
+{
+    auto header1 = executeOneBlock(200);
+    auto header2 = executeOneBlock(201);
+    BOOST_REQUIRE(header1);
+    BOOST_REQUIRE(header2);
+    BOOST_CHECK_EQUAL(header2->parentInfo().blockHash, header1->hash());
+
+    setupCommitMocks();
+    auto commitHeader = [&](protocol::BlockHeader::Ptr const& header) {
+        std::promise<Error::Ptr> committed;
+        baselineScheduler.commitBlock(header, [&](Error::Ptr error, ledger::LedgerConfig::Ptr) {
+            committed.set_value(std::move(error));
+        });
+        auto error = committed.get_future().get();
+        BOOST_REQUIRE_MESSAGE(
+            !error, "commit failed: " << (error ? error->errorMessage() : std::string{}));
+    };
+    commitHeader(header1);
+    commitHeader(header2);
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 0U);
+}
+
+// F8: an enqueue failure after execution must not leave a candidate node attached.
+BOOST_AUTO_TEST_CASE(resultEnqueueFailureDoesNotAttachCandidate)
+{
+    auto makeBlock = [&] {
+        auto block = std::make_shared<bcostars::protocol::BlockImpl>();
+        auto header = block->blockHeader();
+        header->setNumber(300);
+        header->setVersion(200);
+        header->calculateHash(*hashImpl);
+        bytes input;
+        block->appendTransaction(
+            transactionFactory->createTransaction(0, "to", input, "300", 100, "chain", "group", 0));
+        writeBlock(block);
+        return block;
+    };
+
+    baselineScheduler.setTestBeforeResultEnqueueHook(
+        [] { BOOST_THROW_EXCEPTION(std::runtime_error{"injected enqueue failure"}); });
+    auto failedBlock = makeBlock();
+    Error::Ptr error;
+    baselineScheduler.executeBlock(failedBlock, false,
+        [&](Error::Ptr err, protocol::BlockHeader::Ptr, bool) { error = std::move(err); });
+    BOOST_REQUIRE(error);
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 0U);
+
+    baselineScheduler.setTestBeforeResultEnqueueHook({});
+    Error::Ptr retryError;
+    protocol::BlockHeader::Ptr executedHeader;
+    baselineScheduler.executeBlock(
+        makeBlock(), false, [&](Error::Ptr err, protocol::BlockHeader::Ptr header, bool) {
+            retryError = std::move(err);
+            executedHeader = std::move(header);
+        });
+    BOOST_REQUIRE(!retryError);
+    BOOST_REQUIRE(executedHeader);
+    BOOST_CHECK_EQUAL(executedHeader->number(), 300);
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 1U);
+}
+
+// F5: an execution whose declared parent differs from the pending execution parent is
+// rejected before it mutates the candidate tree/result queue.
+BOOST_AUTO_TEST_CASE(wrongParentRejectedWithoutChangingPendingTree)
+{
+    auto header200 = executeOneBlock(200);
+    BOOST_REQUIRE(header200);
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 1U);
+
+    auto block = std::make_shared<bcostars::protocol::BlockImpl>();
+    auto header = block->blockHeader();
+    header->setNumber(201);
+    header->setVersion(200);
+    header->setParentInfo({200, bcos::h256(123456)});
+    header->calculateHash(*hashImpl);
+    bytes input;
+    block->appendTransaction(
+        transactionFactory->createTransaction(0, "to", input, "201", 100, "chain", "group", 0));
+    writeBlock(block);
+
+    Error::Ptr error;
+    baselineScheduler.executeBlock(block, false,
+        [&](Error::Ptr err, protocol::BlockHeader::Ptr, bool) { error = std::move(err); });
+    BOOST_REQUIRE(error);
+    BOOST_CHECK(error->errorMessage().find("declares parent") != std::string::npos);
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 1U);
+
+    // The queue and last-executed pointer are untouched: the correctly-linked next block
+    // executes and attaches as the child of block 200.
+    auto header201 = executeOneBlock(201);
+    BOOST_REQUIRE(header201);
+    BOOST_CHECK_EQUAL(header201->parentInfo().blockHash, header200->hash());
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 2U);
+}
+
+// F5: the first versioned execution must extend the backend's canonical head.
+BOOST_AUTO_TEST_CASE(firstExecutionRejectsNonCanonicalParent)
+{
+    auto const canonicalHead = bcos::h256(0x77);
+    storage::Entry numberEntry;
+    numberEntry.set(std::string("7"));
+    task::syncWait(storage2::writeOne(backendStorage,
+        StateKey{ledger::SYS_CURRENT_STATE, ledger::SYS_KEY_CURRENT_NUMBER},
+        std::move(numberEntry)));
+    storage::Entry hashEntry;
+    hashEntry.set(canonicalHead.asBytes());
+    task::syncWait(storage2::writeOne(backendStorage,
+        StateKey{ledger::SYS_NUMBER_2_HASH, std::string("7")}, std::move(hashEntry)));
+
+    auto block = std::make_shared<bcostars::protocol::BlockImpl>();
+    auto header = block->blockHeader();
+    header->setNumber(8);
+    header->setVersion(200);
+    header->setParentInfo({7, bcos::h256(0x88)});
+    header->calculateHash(*hashImpl);
+    bytes input;
+    block->appendTransaction(
+        transactionFactory->createTransaction(0, "to", input, "8", 100, "chain", "group", 0));
+    writeBlock(block);
+
+    Error::Ptr error;
+    baselineScheduler.executeBlock(block, false,
+        [&](Error::Ptr err, protocol::BlockHeader::Ptr, bool) { error = std::move(err); });
+    BOOST_REQUIRE(error);
+    BOOST_CHECK(error->errorMessage().find("canonical head") != std::string::npos);
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(firstExecutionAcceptsCanonicalParent)
+{
+    auto canonicalHeader = blockHeaderFactory->createBlockHeader();
+    canonicalHeader->setNumber(7);
+    canonicalHeader->setVersion(200);
+    canonicalHeader->calculateHash(*hashImpl);
+
+    storage::Entry numberEntry;
+    numberEntry.set(std::string("7"));
+    task::syncWait(storage2::writeOne(backendStorage,
+        StateKey{ledger::SYS_CURRENT_STATE, ledger::SYS_KEY_CURRENT_NUMBER},
+        std::move(numberEntry)));
+    storage::Entry hashEntry;
+    hashEntry.set(canonicalHeader->hash().asBytes());
+    task::syncWait(storage2::writeOne(backendStorage,
+        StateKey{ledger::SYS_NUMBER_2_HASH, std::string("7")}, std::move(hashEntry)));
+
+    lastExecutedHeader = canonicalHeader;
+    auto header8 = executeOneBlock(8);
+    BOOST_REQUIRE(header8);
+    BOOST_CHECK_EQUAL(header8->parentInfo().blockHash, canonicalHeader->hash());
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 1U);
+}
+
+// F5: the v1 bootstrap system-contract deploy block 0 is executed after buildGenesisBlock
+// has already written current-number=0; it has no parent and must not be rejected by the
+// canonical head+1 guard.
+BOOST_AUTO_TEST_CASE(genesisExecutionAcceptedWithCurrentNumberZero)
+{
+    storage::Entry numberEntry;
+    numberEntry.set(std::string("0"));
+    task::syncWait(storage2::writeOne(backendStorage,
+        StateKey{ledger::SYS_CURRENT_STATE, ledger::SYS_KEY_CURRENT_NUMBER},
+        std::move(numberEntry)));
+
+    auto header0 = executeOneBlock(0);
+    BOOST_REQUIRE(header0);
+    BOOST_CHECK_EQUAL(header0->number(), 0);
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 1U);
 }
 
 // FIB-102: Verify the discontinuity check fires when the input skips a number.
@@ -361,6 +570,46 @@ BOOST_AUTO_TEST_CASE(commitHeaderMustMatchOldestExecutionResult)
         [&](Error::Ptr error, ledger::LedgerConfig::Ptr) { retryError = std::move(error); });
     BOOST_REQUIRE(retryError);
     BOOST_CHECK(retryError->errorMessage().find(prewriteFailure) != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(commitRejectsSameHeightDifferentHashWithoutMutatingPendingResults)
+{
+    auto headerA = executeOneBlock(720);
+    auto headerA2 = executeOneBlock(721);
+    BOOST_REQUIRE(headerA);
+    BOOST_REQUIRE(headerA2);
+    BOOST_REQUIRE_EQUAL(multiLayerStorage.size(), 2U);
+    setupCommitMocks();
+
+    auto wrongHeader = blockHeaderFactory->createBlockHeader();
+    wrongHeader->setNumber(headerA->number());
+    wrongHeader->setVersion(headerA->version() + 1);
+    wrongHeader->setParentInfo(headerA->parentInfo());
+    wrongHeader->calculateHash(*hashImpl);
+    BOOST_REQUIRE(wrongHeader->hash() != headerA->hash());
+
+    Error::Ptr commitError;
+    baselineScheduler.commitBlock(wrongHeader,
+        [&](Error::Ptr error, ledger::LedgerConfig::Ptr) { commitError = std::move(error); });
+    BOOST_REQUIRE(commitError);
+    BOOST_CHECK_EQUAL(commitError->errorCode(), scheduler::SchedulerError::InvalidBlocks);
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 2U);
+    BOOST_CHECK(multiLayerStorage.contains(headerA->hash()));
+    BOOST_CHECK(multiLayerStorage.contains(headerA2->hash()));
+    BOOST_CHECK(!multiLayerStorage.contains(wrongHeader->hash()));
+
+    auto commit = [&](protocol::BlockHeader::Ptr const& header) {
+        std::promise<Error::Ptr> committed;
+        baselineScheduler.commitBlock(header, [&](Error::Ptr error, ledger::LedgerConfig::Ptr) {
+            committed.set_value(std::move(error));
+        });
+        auto error = committed.get_future().get();
+        BOOST_REQUIRE_MESSAGE(
+            !error, "commit failed: " << (error ? error->errorMessage() : std::string{}));
+    };
+    commit(headerA);
+    commit(headerA2);
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 0U);
 }
 
 // BlockStat at commit prints the committed block's own execution time. Two blocks execute before

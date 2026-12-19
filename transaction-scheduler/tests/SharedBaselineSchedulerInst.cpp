@@ -18,7 +18,7 @@
 
 namespace bcos::scheduler_v1
 {
-template class BaselineScheduler<test::sharedmock::SharedMultiLayerStorage,
+template class BaselineScheduler<test::sharedmock::SharedVersionedMultiLayerStorage,
     test::sharedmock::SharedMockExecutor, test::sharedmock::SharedMockScheduler,
     ledger::LedgerInterface>;
 template class BaselineScheduler<test::fullchain::FCMultiLayerStorage, test::fullchain::FCExecutor,
