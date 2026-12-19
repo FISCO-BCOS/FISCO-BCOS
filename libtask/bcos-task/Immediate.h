@@ -65,4 +65,9 @@ struct [[nodiscard]] Immediate<void>
     }
     constexpr void await_resume() noexcept {}
 };
+
+template <class T>
+inline constexpr bool IsImmediate = false;
+template <class Value>
+inline constexpr bool IsImmediate<Immediate<Value>> = true;
 }  // namespace bcos::task
