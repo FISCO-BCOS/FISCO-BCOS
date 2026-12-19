@@ -147,6 +147,40 @@ public:
         ++m_generation;
     }
 
+    task::Task<void> rollbackFinalized(MutableStorageType& rollbackBatch, NodeId const& target)
+    {
+        FinalizationGuard finalizeGuard(m_finalizeSemaphore);
+        auto snapshot = this->forkCommittedSnapshot();
+        {
+            std::unique_lock treeLock(m_treeMutex);
+            if (!m_nodes.empty())
+            {
+                BOOST_THROW_EXCEPTION(StorageTreeInitializedError{});
+            }
+            m_preFinalizeView.emplace(std::move(snapshot));
+        }
+        try
+        {
+            co_await this->mergeFinalized(rollbackBatch);
+        }
+        catch (...)
+        {
+            std::unique_lock treeLock(m_treeMutex);
+            m_preFinalizeView.reset();
+            throw;
+        }
+        {
+            std::unique_lock treeLock(m_treeMutex);
+            m_finalized = target;
+            m_children.clear();
+            m_retiredNodes.clear();
+            m_retiredAncestors.clear();
+            m_retiredView.reset();
+            m_preFinalizeView.reset();
+            ++m_generation;
+        }
+    }
+
     NodeId finalizedTip()
     {
         std::unique_lock treeLock(m_treeMutex);

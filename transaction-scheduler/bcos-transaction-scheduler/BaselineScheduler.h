@@ -136,6 +136,8 @@ private:
         protocol::ConstTransactionsPtr m_transactions;
         std::vector<protocol::TransactionReceipt::Ptr> m_receipts;
         protocol::BlockHeader::Ptr m_executedBlockHeader;
+        bcos::crypto::HashType m_blockHash{};
+        bcos::crypto::HashType m_parentHash{};
         protocol::Block::Ptr m_block;
         bool m_sysBlock{};
         /// Engaged when the block was executed with an MPT state root (shouldBuildMPT).

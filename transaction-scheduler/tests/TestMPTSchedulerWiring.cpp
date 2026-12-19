@@ -148,8 +148,8 @@ struct MWProbeObserver : public bcos::ledger::mpt::CommitObserver
     MWBackendStorage* m_backend{};
     std::vector<Record> m_records;
 
-    void onCommit(
-        protocol::BlockNumber blockNumber, bcos::ledger::mpt::MPTDeltaLayer const& delta) override
+    void onCommit(protocol::BlockNumber blockNumber,
+        bcos::ledger::mpt::MPTDeltaLayer const& delta) noexcept override
     {
         bool allVisible = true;
         for (auto const& [hash, rlp] : delta.newNodes)

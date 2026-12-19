@@ -572,6 +572,46 @@ BOOST_AUTO_TEST_CASE(commitHeaderMustMatchOldestExecutionResult)
     BOOST_CHECK(retryError->errorMessage().find(prewriteFailure) != std::string::npos);
 }
 
+BOOST_AUTO_TEST_CASE(commitRejectsSameHeightDifferentHashWithoutMutatingPendingResults)
+{
+    auto headerA = executeOneBlock(720);
+    auto headerA2 = executeOneBlock(721);
+    BOOST_REQUIRE(headerA);
+    BOOST_REQUIRE(headerA2);
+    BOOST_REQUIRE_EQUAL(multiLayerStorage.size(), 2U);
+    setupCommitMocks();
+
+    auto wrongHeader = blockHeaderFactory->createBlockHeader();
+    wrongHeader->setNumber(headerA->number());
+    wrongHeader->setVersion(headerA->version() + 1);
+    wrongHeader->setParentInfo(headerA->parentInfo());
+    wrongHeader->calculateHash(*hashImpl);
+    BOOST_REQUIRE(wrongHeader->hash() != headerA->hash());
+
+    Error::Ptr commitError;
+    baselineScheduler.commitBlock(wrongHeader,
+        [&](Error::Ptr error, ledger::LedgerConfig::Ptr) { commitError = std::move(error); });
+    BOOST_REQUIRE(commitError);
+    BOOST_CHECK_EQUAL(commitError->errorCode(), scheduler::SchedulerError::InvalidBlocks);
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 2U);
+    BOOST_CHECK(multiLayerStorage.contains(headerA->hash()));
+    BOOST_CHECK(multiLayerStorage.contains(headerA2->hash()));
+    BOOST_CHECK(!multiLayerStorage.contains(wrongHeader->hash()));
+
+    auto commit = [&](protocol::BlockHeader::Ptr const& header) {
+        std::promise<Error::Ptr> committed;
+        baselineScheduler.commitBlock(header, [&](Error::Ptr error, ledger::LedgerConfig::Ptr) {
+            committed.set_value(std::move(error));
+        });
+        auto error = committed.get_future().get();
+        BOOST_REQUIRE_MESSAGE(
+            !error, "commit failed: " << (error ? error->errorMessage() : std::string{}));
+    };
+    commit(headerA);
+    commit(headerA2);
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 0U);
+}
+
 // BlockStat at commit prints the committed block's own execution time. Two blocks execute before
 // the first commits; a scheduler-wide "last execute" value would report block 801's duration
 // (a few ms) for block 800 (at least 150 ms).

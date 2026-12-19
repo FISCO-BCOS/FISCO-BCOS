@@ -526,6 +526,8 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coExecute
                               std::move(transactions)),
                 .m_receipts = std::move(receipts),
                 .m_executedBlockHeader = executedBlockHeader,
+                .m_blockHash = executedBlockHeader->hash(),
+                .m_parentHash = executedBlockHeader->parentInfo().blockHash,
                 .m_block = std::move(block),
                 .m_sysBlock = sysBlock,
                 .m_mptDelta = std::move(mptDelta),
@@ -680,7 +682,8 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
                     nullptr};
             }
 
-            auto resultBlockNumber = m_results.back()->m_executedBlockHeader->number();
+            auto const& pending = *m_results.back();
+            auto resultBlockNumber = pending.m_executedBlockHeader->number();
             if (resultBlockNumber != header->number())
             {
                 auto message = fmt::format(
@@ -692,6 +695,18 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
                     BCOS_ERROR_UNIQUE_PTR(scheduler::SchedulerError::InvalidBlockNumber, message),
                     nullptr};
             }
+            if (pending.m_blockHash != header->hash() ||
+                pending.m_parentHash != header->parentInfo().blockHash)
+            {
+                auto message = fmt::format(
+                    "Commit block identity does not match pending execution result: input: {}/{} "
+                    "pending: {}/{}",
+                    header->number(), header->hash().hex(), pending.m_executedBlockHeader->number(),
+                    pending.m_blockHash.hex());
+                BASELINE_SCHEDULER_LOG(INFO) << message;
+                co_return {BCOS_ERROR_UNIQUE_PTR(scheduler::SchedulerError::InvalidBlocks, message),
+                    nullptr};
+            }
         }
 
         auto now = current();
@@ -699,6 +714,19 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
         {
             std::unique_lock resultsLock(m_resultsMutex);
             result = m_results.back();
+        }
+        if constexpr (VersionedStorage<MultiLayerStorage>)
+        {
+            if (!isSysContractDeploy(header->number()) &&
+                (!m_multiLayerStorage.get().contains(result->m_parentHash) ||
+                    !m_multiLayerStorage.get().contains(result->m_blockHash)))
+            {
+                auto message = std::string{
+                    "Pending execution result is no longer attached to the active storage tree"};
+                BASELINE_SCHEDULER_LOG(INFO) << message;
+                co_return {BCOS_ERROR_UNIQUE_PTR(scheduler::SchedulerError::InvalidStatus, message),
+                    nullptr};
+            }
         }
 
         Bloom logsBloom;
@@ -716,7 +744,7 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
         // is visible after the merge, or none is. Replaces the previous
         // prewriteBlock + storeTransactionsAndReceipts pair (FIB-104.1).
         auto prewriteStorage = std::make_shared<typename MultiLayerStorage::MutableStorage>();
-        auto const parentHash = result->m_block->blockHeader()->parentInfo().blockHash;
+        auto const parentHash = result->m_parentHash;
         if (result->m_block->blockHeader()->number() != 0)
         {
             ittapi::Report report(ittapi::ITT_DOMAINS::instance().BASE_SCHEDULER,
@@ -779,20 +807,12 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
                 ittapi::ITT_DOMAINS::instance().MERGE_STATE);
             if constexpr (VersionedStorage<MultiLayerStorage>)
             {
-                if (!m_multiLayerStorage.get().contains(parentHash))
-                {
-                    m_multiLayerStorage.get().initializeFinalized(parentHash);
-                }
-                if (!m_multiLayerStorage.get().contains(header->hash()))
-                {
-                    m_multiLayerStorage.get().attach(header->hash(), parentHash, {result->m_state});
-                }
                 // The prewrite (and the prune deletions it carries) stays out of the tree and
                 // is merged only by this call. A failed finalization therefore leaves no
                 // attached prewrite/prune layer that a retry would have to mutate or dedup.
                 std::vector<typename MultiLayerStorage::LayerPtr> extraLayers{prewriteStorage};
                 co_await m_multiLayerStorage.get().finalizeUpToWithExtraLayers(
-                    header->hash(), std::move(extraLayers));
+                    result->m_blockHash, std::move(extraLayers));
             }
             else
             {
@@ -812,14 +832,14 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
 
         {
             std::unique_lock resultsLock(m_resultsMutex);
-            if (m_results.empty() ||
-                m_results.back()->m_executedBlockHeader->number() != header->number())
+            if (m_results.empty() || m_results.back()->m_blockHash != header->hash())
             {
                 BOOST_THROW_EXCEPTION(
                     std::runtime_error("Pending execution result changed during commit!"));
             }
             m_results.pop_back();
         }
+        result->m_state.reset();
 
         auto ledgerConfig = co_await ledger::getLedgerConfig(m_ledger.get());
         ledgerConfig->setHash(header->hash());

@@ -48,6 +48,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <ranges>
 #include <string>
@@ -134,6 +135,14 @@ void el1bSeedParentHeaderRow(RealGlobalStateBackendStorage& backend,
     auto header = blockFactory.blockHeaderFactory()->createBlockHeader();
     header->setNumber(parent.number);
     header->setTimestamp(parent.timestamp * 1000);  // Eth data is seconds, TARS is ms
+    header->setParentInfo(parent.parentInfo);
+    header->setCoinbase(parent.coinbase);
+    header->setPrevRandao(parent.prevRandao);
+    header->setDifficulty(parent.difficulty);
+    header->setNonce(parent.nonce);
+    header->setExtraData(parent.extraData);
+    header->setUncleHash(parent.uncleHash);
+    header->setLogsBloom(bcos::bytesConstRef(parent.logsBloom.data(), parent.logsBloom.size()));
     header->setGasLimit(parent.gasLimit);
     header->setGasUsed(parent.gasUsed);
     header->setStateRoot(parent.stateRoot);
@@ -150,6 +159,18 @@ void el1bSeedParentHeaderRow(RealGlobalStateBackendStorage& backend,
     if (parent.excessBlobGas.has_value())
     {
         header->setExcessBlobGas(*parent.excessBlobGas);
+    }
+    if (parent.withdrawalsHash.has_value())
+    {
+        header->setWithdrawalsRoot(*parent.withdrawalsHash);
+    }
+    if (parent.parentBeaconRoot.has_value())
+    {
+        header->setParentBeaconBlockRoot(*parent.parentBeaconRoot);
+    }
+    if (parent.requestsHash.has_value())
+    {
+        header->setRequestsHash(*parent.requestsHash);
     }
     header->setEthBlockVersion(protocol::EthBlockVersion::CANCUN);
     bcos::bytes buffer;
@@ -178,7 +199,8 @@ struct EL1BNode
     std::shared_ptr<EL1BVerifier> verifier;
     std::shared_ptr<bcos::test::FakeLedger> fakeLedger = std::make_shared<bcos::test::FakeLedger>();
 
-    explicit EL1BNode(std::string name, int64_t reorgWindow = 0)
+    explicit EL1BNode(std::string name, int64_t reorgWindow = 0,
+        std::shared_ptr<ledger::mpt::CommitObserver> commitObserver = nullptr)
     {
         ioServicePool = std::make_shared<bcos::IOServicePool>(1, std::move(name));
         scheduler = std::make_unique<scheduler_v1::SchedulerSerialImpl>(ioServicePool);
@@ -188,8 +210,8 @@ struct EL1BNode
         };
         executor =
             std::make_shared<executor_v1::eth::EthereumExecutor>(receiptFactory, std::move(lookup));
-        verifier = std::make_shared<EL1BVerifier>(*scheduler, *executor, *blockFactory,
-            /*commitObserver=*/nullptr, reorgWindow);
+        verifier = std::make_shared<EL1BVerifier>(
+            *scheduler, *executor, *blockFactory, std::move(commitObserver), reorgWindow);
     }
 
     /// Identical genesis on both nodes: executor config, funded accounts, the canonical
@@ -272,6 +294,69 @@ struct EL1BReorgFixture
         serviceA(memPoolA, nodeA.storage, stubExecutor, stubScheduler, nodeA.blockFactory,
             /*ledger=*/nodeA.fakeLedger, static_cast<std::uint32_t>(ApiVersion::V4),
             /*commitObserver=*/nullptr,
+            /*ledgerConfigState=*/nullptr, externalVerifierA,
+            /*clSync=*/std::make_shared<engine_common::ClSyncCoordination>()),
+        serviceB(memPoolB, nodeB.storage, stubExecutor, stubScheduler, nodeB.blockFactory,
+            /*ledger=*/nodeB.fakeLedger, static_cast<std::uint32_t>(ApiVersion::V4),
+            /*commitObserver=*/nullptr,
+            /*ledgerConfigState=*/nullptr, externalVerifierB,
+            /*clSync=*/std::make_shared<engine_common::ClSyncCoordination>())
+    {}
+};
+
+class EL1BThrowingRollbackObserver : public ledger::mpt::CommitObserver
+{
+public:
+    int rollbackCalls = 0;
+    bool throwOnRollback = false;
+
+    void onCommit(protocol::BlockNumber, ledger::mpt::MPTDeltaLayer const&) noexcept override {}
+
+    task::Task<void> coOnRollback(
+        protocol::BlockNumber, ledger::mpt::CommitObserver::StateRootLookup) override
+    {
+        ++rollbackCalls;
+        if (throwOnRollback)
+        {
+            BOOST_THROW_EXCEPTION(std::runtime_error("injected observer rollback failure"));
+        }
+        co_return;
+    }
+};
+
+struct EL1BObserverRecoveryFixture
+{
+    static constexpr int64_t c_reorgWindow = 8;
+
+    std::shared_ptr<EL1BThrowingRollbackObserver> observer =
+        std::make_shared<EL1BThrowingRollbackObserver>();
+    EL1BNode nodeA{"observerRecoveryA", c_reorgWindow, observer};
+    EL1BNode nodeB{"observerRecoveryB", c_reorgWindow};
+    bcos::txpool::MemPoolImpl memPoolA{
+        bcos::txpool::MemPoolConfig{.chainKind = bcos::txpool::ChainKind::L1}};
+    bcos::txpool::MemPoolImpl memPoolB{
+        bcos::txpool::MemPoolConfig{.chainKind = bcos::txpool::ChainKind::L1}};
+    StubExecutor stubExecutor;
+    StubScheduler stubScheduler;
+    std::shared_ptr<initializer::ExternalPayloadVerifierImpl<RealGlobalStateStorage>>
+        externalVerifierA;
+    std::shared_ptr<initializer::ExternalPayloadVerifierImpl<RealGlobalStateStorage>>
+        externalVerifierB;
+    EL1BService serviceA;
+    EL1BService serviceB;
+
+    EL1BObserverRecoveryFixture()
+      : externalVerifierA(
+            std::make_shared<initializer::ExternalPayloadVerifierImpl<RealGlobalStateStorage>>(
+                nodeA.verifier, nodeA.fakeLedger, nodeA.blockFactory, el1bCancunForks(),
+                /*chainId=*/1, /*mergeBlock=*/0)),
+        externalVerifierB(
+            std::make_shared<initializer::ExternalPayloadVerifierImpl<RealGlobalStateStorage>>(
+                nodeB.verifier, nodeB.fakeLedger, nodeB.blockFactory, el1bCancunForks(),
+                /*chainId=*/1, /*mergeBlock=*/0)),
+        serviceA(memPoolA, nodeA.storage, stubExecutor, stubScheduler, nodeA.blockFactory,
+            /*ledger=*/nodeA.fakeLedger, static_cast<std::uint32_t>(ApiVersion::V4),
+            /*commitObserver=*/observer,
             /*ledgerConfigState=*/nullptr, externalVerifierA,
             /*clSync=*/std::make_shared<engine_common::ClSyncCoordination>()),
         serviceB(memPoolB, nodeB.storage, stubExecutor, stubScheduler, nodeB.blockFactory,
@@ -1231,6 +1316,119 @@ BOOST_FIXTURE_TEST_CASE(selfBuiltCommitJournalsForShallowReorg, EL1BReorgFixture
     ForkchoiceState toBPrime{requestB.executionPayload.blockHash, h256{}, h256{}};
     auto fcuToBPrime = task::syncWait(serviceA.updateForkchoice(toBPrime, nullptr, 3));
     BOOST_CHECK(fcuToBPrime.payloadStatus.status == PayloadValidationStatus::Valid);
+}
+
+BOOST_FIXTURE_TEST_CASE(fcuRetryRecoversObserver, EL1BObserverRecoveryFixture)
+{
+    auto parent = el1bParentHeader(u256(0), u256(0), u256(0));
+    auto const recipient = el1bEvmcAddress(0x56);
+    auto const recipientAddress =
+        bcos::Address(bcos::bytesConstRef(recipient.bytes, sizeof(recipient.bytes)));
+    nodeA.seedGenesis(parent, {});
+    nodeB.seedGenesis(parent, {});
+
+    h256 genesisHash;
+    {
+        auto view = nodeA.storage.fork();
+        auto parentBlock =
+            task::syncWait(ledger::getBlockData(view, 0, ledger::HEADER, *nodeA.blockFactory));
+        genesisHash =
+            protocol::ethHeaderHash(protocol::EthBlockHeader(*parentBlock->blockHeader()).data());
+        writeNumberToHash(nodeA.backendStorage, 0, genesisHash);
+        writeHashToNumber(nodeA.backendStorage, genesisHash, 0);
+        writeNumberToHash(nodeB.backendStorage, 0, genesisHash);
+        writeHashToNumber(nodeB.backendStorage, genesisHash, 0);
+    }
+    ForkchoiceState state{genesisHash, h256{}, h256{}};
+    std::map<int, NewPayloadRequest> requests;
+
+    auto build = [&](int number) {
+        auto attributes = makePayloadAttributesV3(c_blockTimestampMs + number * 1000);
+        attributes.withdrawals = std::vector<WithdrawalV1>{WithdrawalV1{.index = 0,
+            .validatorIndex = 1,
+            .amount = static_cast<uint64_t>(number),
+            .address = recipientAddress}};
+        auto fcu = task::syncWait(serviceA.updateForkchoice(state, &attributes, 3));
+        BOOST_REQUIRE_MESSAGE(fcu.payloadId.has_value(),
+            "build " << number << " returned status " << static_cast<int>(fcu.payloadStatus.status)
+                     << " with tracker head " << serviceA.getHeadBlockNumber().value_or(-1) << ": "
+                     << (fcu.payloadStatus.validationError ? *fcu.payloadStatus.validationError :
+                                                             std::string{}));
+        auto data = task::syncWait(serviceA.getPayload(*fcu.payloadId, 3));
+        BOOST_REQUIRE(data);
+        NewPayloadRequest request;
+        request.executionPayload = data->executionPayload;
+        request.parentBeaconBlockRoot = data->parentBeaconBlockRoot;
+        return request;
+    };
+    auto commit = [&](NewPayloadRequest const& request, int number) {
+        auto committed = task::syncWait(serviceA.newPayload(request, 3));
+        BOOST_REQUIRE(committed.status == PayloadValidationStatus::Valid);
+        auto converted = engine::detail::executionPayloadToEthBlock(request);
+        auto* external = std::get_if<engine_common::ExternalPayloadBlock>(&converted);
+        BOOST_REQUIRE(external != nullptr);
+        el1bSeedParentHeaderRow(nodeA.backendStorage, *nodeA.blockFactory, external->ethHeader);
+        el1bWriteCurrentNumber(nodeA.backendStorage, number);
+        writeNumberToHash(nodeA.backendStorage, number, request.executionPayload.blockHash);
+        writeHashToNumber(nodeA.backendStorage, request.executionPayload.blockHash, number);
+        state = ForkchoiceState{request.executionPayload.blockHash, h256{}, h256{}};
+    };
+    for (int number = 1; number <= 4; ++number)
+    {
+        requests[number] = build(number);
+        commit(requests[number], number);
+        if (number <= 2)
+        {
+            auto committedB = task::syncWait(serviceB.newPayload(requests[number], 3));
+            BOOST_REQUIRE(committedB.status == PayloadValidationStatus::Valid);
+            auto converted = engine::detail::executionPayloadToEthBlock(requests[number]);
+            auto* external = std::get_if<engine_common::ExternalPayloadBlock>(&converted);
+            BOOST_REQUIRE(external != nullptr);
+            el1bSeedParentHeaderRow(nodeB.backendStorage, *nodeB.blockFactory, external->ethHeader);
+            el1bWriteCurrentNumber(nodeB.backendStorage, number);
+            writeNumberToHash(
+                nodeB.backendStorage, number, requests[number].executionPayload.blockHash);
+            writeHashToNumber(
+                nodeB.backendStorage, requests[number].executionPayload.blockHash, number);
+        }
+    }
+    auto request5 = build(5);
+
+    ForkchoiceState const to2{requests[2].executionPayload.blockHash, h256{}, h256{}};
+    observer->throwOnRollback = true;
+    BOOST_CHECK_THROW(
+        task::syncWait(serviceA.updateForkchoice(to2, nullptr, 3)), std::runtime_error);
+    {
+        auto view = nodeA.storage.fork();
+        BOOST_CHECK_EQUAL(
+            task::syncWait(ledger::getCurrentBlockNumber(view, ledger::fromStorage)), 2);
+    }
+
+    // The local artifact cannot use the observer while its rollback rebuild is still failing.
+    BOOST_CHECK_THROW(task::syncWait(serviceA.newPayload(request5, 3)), std::runtime_error);
+    BOOST_CHECK_EQUAL(observer->rollbackCalls, 2);
+
+    observer->throwOnRollback = false;
+    auto recovered = task::syncWait(serviceA.updateForkchoice(to2, nullptr, 3));
+    BOOST_CHECK(recovered.payloadStatus.status == PayloadValidationStatus::Valid);
+    BOOST_CHECK_EQUAL(observer->rollbackCalls, 3);
+
+    auto attributes3 = makePayloadAttributesV3(c_blockTimestampMs + 3000);
+    attributes3.withdrawals = std::vector<WithdrawalV1>{
+        WithdrawalV1{.index = 0, .validatorIndex = 1, .amount = 3, .address = recipientAddress}};
+    auto fcuB = task::syncWait(serviceB.updateForkchoice(to2, &attributes3, 3));
+    BOOST_REQUIRE(fcuB.payloadId.has_value());
+    auto dataB = task::syncWait(serviceB.getPayload(*fcuB.payloadId, 3));
+    BOOST_REQUIRE(dataB);
+    NewPayloadRequest request3;
+    request3.executionPayload = dataB->executionPayload;
+    request3.parentBeaconBlockRoot = dataB->parentBeaconBlockRoot;
+    commit(request3, 3);
+    auto view = nodeA.storage.fork();
+    BOOST_CHECK_EQUAL(task::syncWait(ledger::getCurrentBlockNumber(view, ledger::fromStorage)), 3);
+    auto canonical = task::syncWait(ledger::getBlockHash(view, 3, ledger::fromStorage));
+    BOOST_REQUIRE(canonical.has_value());
+    BOOST_CHECK_EQUAL(*canonical, request3.executionPayload.blockHash);
 }
 
 // Rollback-refused mapping (F5): the reorg route hands a competing payload to the

@@ -722,8 +722,8 @@ public:
         co_return {};
     }
 
-    void onCommit(
-        protocol::BlockNumber blockNumber, ledger::mpt::MPTDeltaLayer const& delta) override
+    void onCommit(protocol::BlockNumber blockNumber,
+        ledger::mpt::MPTDeltaLayer const& delta) noexcept override
     {
         BOOST_CHECK(!delta.newNodes.empty());
         events.push_back("commit:" + std::to_string(blockNumber));

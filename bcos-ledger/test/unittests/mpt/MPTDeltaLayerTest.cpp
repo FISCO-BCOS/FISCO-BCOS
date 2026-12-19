@@ -47,7 +47,8 @@ BOOST_AUTO_TEST_CASE(CustomObserverReceivesDeltaOnCommit)
     {
         std::optional<bcos::protocol::BlockNumber> lastBlock;
         std::optional<MPTDeltaLayer> lastDelta;
-        void onCommit(bcos::protocol::BlockNumber blockNumber, MPTDeltaLayer const& delta) override
+        void onCommit(
+            bcos::protocol::BlockNumber blockNumber, MPTDeltaLayer const& delta) noexcept override
         {
             lastBlock = blockNumber;
             lastDelta = delta;

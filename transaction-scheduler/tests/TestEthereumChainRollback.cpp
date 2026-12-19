@@ -119,7 +119,7 @@ public:
     int rollbackCalls = 0;
     bool throwOnRollback = false;
 
-    void onCommit(protocol::BlockNumber, ledger::mpt::MPTDeltaLayer const&) override {}
+    void onCommit(protocol::BlockNumber, ledger::mpt::MPTDeltaLayer const&) noexcept override {}
 
     task::Task<void> coOnRollback(
         protocol::BlockNumber, ledger::mpt::CommitObserver::StateRootLookup) override
@@ -487,6 +487,12 @@ task::Task<void> RBObserverFailureRecovery(RBFixture& fixture, SchedulerSerialIm
     using Verifier = EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor>;
     Verifier verifier(scheduler, *fixture.executor, *fixture.blockFactory, observer, c_reorgWindow);
     co_await RBDriveChain(fixture, scheduler, verifier, *fakeLedger, verifierStorage, chain, 4);
+    std::optional<typename VerifierStorage::ViewType> previousTipView;
+    if constexpr (requires { verifierStorage.viewAt(chain.hashes[4]); })
+    {
+        previousTipView = verifierStorage.viewAt(chain.hashes[4]);
+        BOOST_REQUIRE(previousTipView.has_value());
+    }
 
     if (failBeforeObserverRebuild)
     {
@@ -501,9 +507,12 @@ task::Task<void> RBObserverFailureRecovery(RBFixture& fixture, SchedulerSerialIm
     BOOST_CHECK_EQUAL(observer->rollbackCalls, failBeforeObserverRebuild ? 0 : 1);
     if constexpr (requires { verifierStorage.finalizedTip(); })
     {
-        BOOST_CHECK_EQUAL(verifierStorage.finalizedTip(),
-            failBeforeObserverRebuild ? chain.hashes[4] : chain.hashes[2]);
+        BOOST_CHECK_EQUAL(verifierStorage.finalizedTip(), chain.hashes[2]);
         BOOST_CHECK_EQUAL(verifierStorage.size(), 0U);
+        BOOST_CHECK(!verifierStorage.viewAt(chain.hashes[4]));
+        BOOST_REQUIRE(previousTipView.has_value());
+        BOOST_CHECK_EQUAL(
+            co_await ledger::getCurrentBlockNumber(*previousTipView, ledger::fromStorage), 4);
     }
     auto headEntry = co_await storage2::readOne(fixture.backendStorage,
         StateKeyView{ledger::SYS_CURRENT_STATE, ledger::SYS_KEY_CURRENT_NUMBER});
@@ -530,8 +539,8 @@ task::Task<void> RBObserverFailureRecovery(RBFixture& fixture, SchedulerSerialIm
                           forks, 1, std::vector<bcos::bytes>{}, 0, decoder, stateRootCalc),
         CommitObserverUnavailable);
 
-    // Retrying the completed target must only rebuild tree/observer state, not re-enter the
-    // physical rollback (which would reject target == head).
+    // Retrying the completed target must only rebuild observer state, not re-enter the physical
+    // rollback (which would reject target == head).
     verifier.setTestBeforeObserverRebuildHook({});
     observer->throwOnRollback = false;
     auto recovered = co_await verifier.rollbackChain(verifierStorage, 2);

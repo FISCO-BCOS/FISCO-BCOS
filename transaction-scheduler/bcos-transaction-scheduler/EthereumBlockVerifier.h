@@ -59,6 +59,7 @@
 #include "bcos-utilities/Common.h"
 #include "bcos-utilities/DataConvertUtility.h"
 #include "ethereum-executor/EthStorageErrorGuard.h"
+#include "ethereum-executor/EthereumBlockHashLookup.h"
 #include "ethereum-executor/EthereumExecutor.h"
 #include <evmc/evmc.h>
 #include <boost/exception/diagnostic_information.hpp>
@@ -648,8 +649,9 @@ public:
     /// with no block reward and no system calls) turn both off.
     struct BlockExecutionOptions
     {
-        bool systemCalls = true;  ///< EIP-4788/2935 block-start, EIP-7002/7251 block-end
-        bool powRewards = true;   ///< pre-merge coinbase/uncle rewards
+        bool systemCalls = true;         ///< EIP-4788/2935 block-start, EIP-7002/7251 block-end
+        bool powRewards = true;          ///< pre-merge coinbase/uncle rewards
+        bool branchBlockHashes = false;  ///< resolve BLOCKHASH through the selected parent view
     };
 
     template <class ViewType>
@@ -797,6 +799,17 @@ public:
         try
         {
             typename BlockContextOf<Executor>::type blockContext{};
+            if constexpr (requires { blockContext.traceBlockHashLookup; })
+            {
+                if (options.branchBlockHashes)
+                {
+                    blockContext.traceBlockHashLookup =
+                        [&view](int64_t blockNumber, int64_t currentHeight) -> evmc::bytes32 {
+                        return executor_v1::eth::ethBlockHashLookupFromStorage(
+                            view, blockNumber, currentHeight);
+                    };
+                }
+            }
             if constexpr (requires { blockContext.storageErrorSlot = storageErrorSlot; })
             {
                 blockContext.storageErrorSlot = storageErrorSlot;
@@ -1053,8 +1066,8 @@ public:
         co_return execution;
     }
     /// Execute `ethHeader` against the supplied parent view and verify its deterministic
-    /// commitments. The default path finalizes immediately; the Engine external-payload
-    /// adapter passes finalize=false to retain an attached candidate for later forkchoice.
+    /// commitments. The default path finalizes immediately; finalize=false retains an attached
+    /// candidate for later finalization.
     ///
     /// @tparam GlobalStateStorage MultiLayerStorage-like: viewAt()/attach()/finalizeUpTo()
     /// @param rawUncles raw uncle-header RLP elements (PoW blocks only; empty on PoS)
@@ -1361,7 +1374,7 @@ private:
     {
         auto execution = co_await executeEthereumBlock(view, ethHeader, parentHeader,
             rawTransactions, rawWithdrawals, forkSchedule, chainId, rawUncles, mergeBlock, decoder,
-            stateRootCalculator);
+            stateRootCalculator, BlockExecutionOptions{.branchBlockHashes = true});
         if (execution.error.has_value())
         {
             co_return std::move(execution.error);
@@ -1502,6 +1515,34 @@ public:
         }
     }
 
+    template <VersionedStorage GlobalStateStorage>
+    task::Task<std::vector<bcos::crypto::HashType>> discardLeaf(
+        GlobalStateStorage& storage, bcos::crypto::HashType const& blockHash)
+    {
+        auto commitLock = co_await m_commitMutex.lock();
+        ensureCommitAllowed();
+        auto discarded = storage.discardLeaf(blockHash);
+        for (auto const& id : discarded)
+        {
+            m_pending.erase(id);
+        }
+        co_return std::move(discarded);
+    }
+
+    template <VersionedStorage GlobalStateStorage>
+    task::Task<std::vector<bcos::crypto::HashType>> discardBranch(
+        GlobalStateStorage& storage, bcos::crypto::HashType const& blockHash)
+    {
+        auto commitLock = co_await m_commitMutex.lock();
+        ensureCommitAllowed();
+        auto discarded = storage.discardBranch(blockHash);
+        for (auto const& id : discarded)
+        {
+            m_pending.erase(id);
+        }
+        co_return std::move(discarded);
+    }
+
     task::Task<void> trackPending(bcos::protocol::BlockNumber number,
         bcos::crypto::HashType const& blockHash,
         std::shared_ptr<const ledger::mpt::MPTDeltaLayer> delta)
@@ -1562,6 +1603,21 @@ private:
     }
 
 public:
+    template <class GlobalStateStorage>
+    task::Task<void> ensureCommitObserverReady(GlobalStateStorage& globalStateStorage)
+    {
+        auto commitLock = co_await m_commitMutex.lock();
+        if (!m_commitObserverUnavailable)
+        {
+            co_return;
+        }
+        if (!m_rollbackAwaitingObserver)
+        {
+            ensureCommitAllowed();
+        }
+        co_await recoverCommitObserverLocked(globalStateStorage);
+    }
+
     /// Roll the committed chain back to @p targetNumber (EL shallow reorg, Phase 3 —
     /// EthereumChainRollback.h), restoring flat state, counters and the ledger head and
     /// deleting the rolled-back blocks' number-keyed rows, then re-sync the commit observer
@@ -1569,7 +1625,7 @@ public:
     /// verifyAndCommit on m_commitMutex. @throws RollbackRefused when the target is beyond
     /// the reorg window or a journal row is missing — the caller turns that into a resync.
     /// If a completed rollback could not rebuild the observer, calling again with the same
-    /// target retries only tree-root/observer reconstruction without another backend rewind.
+    /// target retries only observer reconstruction without another backend rewind.
     template <class GlobalStateStorage>
     task::Task<RollbackResult> rollbackChain(
         GlobalStateStorage& globalStateStorage, protocol::BlockNumber targetNumber)
@@ -1711,21 +1767,6 @@ private:
     task::Task<void> rebuildCommitObserver(
         GlobalStateStorage& globalStateStorage, RollbackResult const& result)
     {
-        if constexpr (VersionedStorage<GlobalStateStorage>)
-        {
-            // Re-anchor the tree before touching the observer: the backend is already rolled
-            // back, and a failed observer rebuild must not leave the old head as the active
-            // tree root.
-            try
-            {
-                globalStateStorage.initializeFinalized(result.targetHash);
-            }
-            catch (...)
-            {
-                m_commitObserverUnavailable = true;
-                throw;
-            }
-        }
         try
         {
             // Re-sync the observer's chain-derived in-memory state AFTER the rollback batch
@@ -1755,6 +1796,23 @@ private:
         m_rollbackAwaitingObserver.reset();
     }
 
+    template <class GlobalStateStorage>
+    task::Task<RollbackResult> recoverCommitObserverLocked(GlobalStateStorage& globalStateStorage)
+    {
+        auto result = *m_rollbackAwaitingObserver;
+        auto committed = committedView(globalStateStorage);
+        auto const head = co_await ledger::getCurrentBlockNumber(committed, ledger::fromStorage);
+        auto const targetHash =
+            co_await ledger::getBlockHash(committed, result.newHead, ledger::fromStorage);
+        if (head != result.newHead || !targetHash || *targetHash != result.targetHash)
+        {
+            BOOST_THROW_EXCEPTION(CommitObserverUnavailable{
+                "committed head changed while observer recovery was pending"});
+        }
+        co_await rebuildCommitObserver(globalStateStorage, result);
+        co_return result;
+    }
+
     /// m_commitMutex must already be held (verifyAndCommit's stale-reorg retry and the public
     /// rollbackChain both are): the rollback body plus the observer re-sync.
     template <class GlobalStateStorage>
@@ -1773,12 +1831,7 @@ private:
         if (m_commitObserverUnavailable && m_rollbackAwaitingObserver &&
             m_rollbackAwaitingObserver->newHead == targetNumber)
         {
-            // The physical rollback completed but the derived tree/observer state did not.
-            // Retrying this canonical head must not re-enter rollbackCommittedChain (which
-            // rejects targetNumber == head); only rebuild the derived state.
-            auto result = *m_rollbackAwaitingObserver;
-            co_await rebuildCommitObserver(globalStateStorage, result);
-            co_return result;
+            co_return co_await recoverCommitObserverLocked(globalStateStorage);
         }
         auto result =
             co_await rollbackCommittedChain(globalStateStorage, targetNumber, m_reorgWindow);
@@ -1812,10 +1865,8 @@ private:
         bcos::protocol::BlockNumber number;
         std::shared_ptr<const ledger::mpt::MPTDeltaLayer> delta;
     };
-    // Per-candidate MPT deltas. Entries are erased when the node finalizes or is reported
-    // pruned. There is no storage callback for an explicit candidate discarding: any future
-    // caller of VersionedMultiLayerStorage::discardLeaf/discardBranch must also erase the
-    // discarded ids here while holding m_commitMutex.
+    // Per-candidate MPT deltas. Entries are erased when the node finalizes, is reported pruned,
+    // or is discarded through the verifier's discardLeaf/discardBranch wrappers.
     std::unordered_map<bcos::crypto::HashType, PendingCommit> m_pending;
     // Test-only failpoint; empty in production. Regression tests force pending registration
     // to fail before any candidate node is attached.
@@ -1826,10 +1877,10 @@ private:
     // stale-reorg retry entirely (the default, keeping pre-Phase-3 behavior and cost);
     // N > 0 journals every commit and allows rewinds of up to N committed blocks.
     int64_t m_reorgWindow = 0;
-    // Set after physical rollback until tree-root/observer reconstruction succeeds. All new
+    // Set after physical rollback until observer reconstruction succeeds. All new
     // commits/finalizations fail closed until a successful rollback rebuild or restart.
     bool m_commitObserverUnavailable = false;
-    // Physical rollback completed and tree-root/observer reconstruction is pending or failed.
+    // Physical rollback completed and observer reconstruction is pending or failed.
     // Retrying rollbackChain with this newHead rebuilds only the derived state.
     std::optional<RollbackResult> m_rollbackAwaitingObserver;
     // Serializes parent resolution, attach and [prepareMPTPruneRows -> merge -> onCommit]

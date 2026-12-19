@@ -69,6 +69,11 @@ public:
         };
     }
 
+    task::Task<void> ensureCommitObserverReady(GlobalStateStorage& storage) override
+    {
+        co_await m_verifier->ensureCommitObserverReady(storage);
+    }
+
     task::Task<engine::engine_common::ExternalPayloadResult> verifyAndCommit(
         GlobalStateStorage& storage,
         engine::engine_common::ExternalPayloadBlock const& block) override

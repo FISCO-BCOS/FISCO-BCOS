@@ -334,7 +334,14 @@ task::Task<RollbackResult> rollbackCommittedChain(
         executor_v1::StateKey{ledger::SYS_CURRENT_STATE, ledger::SYS_KEY_CURRENT_NUMBER},
         std::move(numberEntry));
 
-    co_await globalStateStorage.mergeFinalized(batch);
+    if constexpr (VersionedStorage<GlobalStateStorage>)
+    {
+        co_await globalStateStorage.rollbackFinalized(batch, *targetHash);
+    }
+    else
+    {
+        co_await globalStateStorage.mergeFinalized(batch);
+    }
     co_return RollbackResult{.oldHead = head, .newHead = targetNumber, .targetHash = *targetHash};
 }
 
