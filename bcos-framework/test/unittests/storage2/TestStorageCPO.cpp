@@ -494,6 +494,19 @@ BOOST_AUTO_TEST_CASE(writeSomeForwardsNamedTransformView)
     BOOST_CHECK_NO_THROW(task::syncWait(storage2::writeSome(storage, rows)));
 }
 
+BOOST_AUTO_TEST_CASE(writeSomeForwardsRvalueOwningView)
+{
+    using Storage = storage2::memory_storage::MemoryStorage<int, std::unique_ptr<int>>;
+    Storage storage;
+
+    std::vector<std::pair<int, std::unique_ptr<int>>> rows;
+    rows.emplace_back(0, std::make_unique<int>(0));
+    auto rowsView = std::views::all(std::move(rows));
+
+    // Owned rows must be consumable even though they are exposed through a view.
+    BOOST_CHECK_NO_THROW(task::syncWait(storage2::writeSome(storage, std::move(rowsView))));
+}
+
 BOOST_AUTO_TEST_CASE(immediateWriteExecutesBeforeAwait)
 {
     using Storage = storage2::memory_storage::MemoryStorage<int, int>;

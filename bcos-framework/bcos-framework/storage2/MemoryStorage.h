@@ -453,9 +453,8 @@ public:
     {
         using Range = decltype(keyValues);
         using Element = std::ranges::range_reference_t<Range>;
-        constexpr bool mayBorrow = std::is_lvalue_reference_v<Range> ||
-                                   std::ranges::borrowed_range<Range> ||
-                                   std::ranges::view<std::remove_cvref_t<Range>>;
+        constexpr bool mayBorrow =
+            std::is_lvalue_reference_v<Range> || std::ranges::borrowed_range<Range>;
 
         for (auto&& [key, value] : keyValues)
         {
