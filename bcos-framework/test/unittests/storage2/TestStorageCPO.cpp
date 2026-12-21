@@ -395,6 +395,33 @@ BOOST_AUTO_TEST_CASE(batchCpoForwardsSyncRangesAndOwnsAsyncRanges)
     BOOST_CHECK_LE(*asyncRvalue.moves, 2);
 }
 
+BOOST_AUTO_TEST_CASE(writeSomePreservesLvalueBatch)
+{
+    using Storage = storage2::memory_storage::MemoryStorage<std::string, std::string>;
+    Storage first;
+    Storage second;
+    std::vector<std::pair<std::string, std::string>> rows{
+        {"key-alpha-with-a-long-value", "value-alpha-with-a-long-value"},
+        {"key-beta-with-a-long-value", "value-beta-with-a-long-value"}};
+    const auto expected = rows;
+
+    task::syncWait(storage2::writeSome(first, rows));
+    BOOST_CHECK(rows == expected);
+
+    task::syncWait(storage2::writeSome(second, rows));
+    BOOST_CHECK(rows == expected);
+
+    for (auto* storage : {&first, &second})
+    {
+        for (const auto& [key, value] : expected)
+        {
+            auto stored = task::syncWait(storage2::readOne(*storage, key));
+            BOOST_REQUIRE(stored.has_value());
+            BOOST_CHECK_EQUAL(*stored, value);
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(immediateWriteExecutesBeforeAwait)
 {
     using Storage = storage2::memory_storage::MemoryStorage<int, int>;

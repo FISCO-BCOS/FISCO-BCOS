@@ -455,8 +455,15 @@ public:
         {
             auto& bucket = getBucket(key);
             Lock lock(bucket.mutex, true);
-            writeOne(bucket, std::forward<decltype(key)>(key), std::forward<decltype(value)>(value),
-                false);
+            if constexpr (std::is_lvalue_reference_v<decltype(keyValues)>)
+            {
+                writeOne(bucket, key, value, false);
+            }
+            else
+            {
+                writeOne(bucket, std::forward<decltype(key)>(key),
+                    std::forward<decltype(value)>(value), false);
+            }
         }
         return {};
     }
