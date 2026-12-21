@@ -1,4 +1,5 @@
 #include "bcos-framework/storage2/MemoryStorage.h"
+#include "bcos-framework/storage2/MultiLayerStorage.h"
 #include "bcos-framework/storage2/Storage.h"
 #include "bcos-task/OneShot.h"
 #include "bcos-task/Wait.h"
@@ -6,6 +7,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -278,40 +281,43 @@ BOOST_AUTO_TEST_CASE(asyncMembersOwnArgumentsAfterCpoReturns)
     AsyncStorage storage;
     storage.values.emplace("a", "A");
 
-    auto value = runDelayed(storage2::readOne(storage, std::string{"a"}), storage.resetGate());
+    // Create each task in its own full-expression so temporary arguments are destroyed
+    // before runDelayed starts the coroutine.
+    auto readOnePending = storage2::readOne(storage, std::string{"a"});
+    auto value = runDelayed(std::move(readOnePending), storage.resetGate());
     BOOST_REQUIRE(value.has_value());
     BOOST_CHECK_EQUAL(*value, "A");
 
-    auto values = runDelayed(
-        storage2::readSome(storage, std::vector<std::string>{"a", "missing"}), storage.resetGate());
+    auto readSomePending = storage2::readSome(storage, std::vector<std::string>{"a", "missing"});
+    auto values = runDelayed(std::move(readSomePending), storage.resetGate());
     BOOST_REQUIRE_EQUAL(values.size(), 2);
     BOOST_CHECK_EQUAL(values[0].value(), "A");
     BOOST_CHECK(!values[1].has_value());
 
-    runDelayed(
-        storage2::writeOne(storage, std::string{"b"}, std::string{"B"}), storage.resetGate());
+    auto writeOnePending = storage2::writeOne(storage, std::string{"b"}, std::string{"B"});
+    runDelayed(std::move(writeOnePending), storage.resetGate());
     BOOST_CHECK_EQUAL(storage.values["b"], "B");
 
-    runDelayed(storage2::writeSome(storage,
-                   std::vector<std::pair<std::string, std::string>>{{"c", "C"}, {"d", "D"}}),
-        storage.resetGate());
+    auto writeSomePending = storage2::writeSome(
+        storage, std::vector<std::pair<std::string, std::string>>{{"c", "C"}, {"d", "D"}});
+    runDelayed(std::move(writeSomePending), storage.resetGate());
     BOOST_CHECK_EQUAL(storage.values["c"], "C");
     BOOST_CHECK_EQUAL(storage.values["d"], "D");
 
-    runDelayed(
-        storage2::removeOne(storage, std::string{"d"}, TestTag{"physical"}), storage.resetGate());
+    auto removeOnePending = storage2::removeOne(storage, std::string{"d"}, TestTag{"physical"});
+    runDelayed(std::move(removeOnePending), storage.resetGate());
     BOOST_CHECK(!storage.values.contains("d"));
     BOOST_CHECK_EQUAL(storage.lastTag, "physical");
 
-    runDelayed(
-        storage2::removeSome(storage, std::vector<std::string>{"b", "c"}), storage.resetGate());
+    auto removeSomePending = storage2::removeSome(storage, std::vector<std::string>{"b", "c"});
+    runDelayed(std::move(removeSomePending), storage.resetGate());
     BOOST_CHECK(!storage.values.contains("b"));
     BOOST_CHECK(!storage.values.contains("c"));
 
     storage.values.emplace("b", "B");
     storage.values.emplace("c", "C");
-    auto iterator = runDelayed(
-        storage2::range(storage, storage2::RANGE_SEEK, std::string{"b"}), storage.resetGate());
+    auto rangePending = storage2::range(storage, storage2::RANGE_SEEK, std::string{"b"});
+    auto iterator = runDelayed(std::move(rangePending), storage.resetGate());
     auto first = task::syncWait(iterator.next());
     BOOST_REQUIRE(first.has_value());
     BOOST_CHECK_EQUAL(std::get<0>(*first), "b");
@@ -322,23 +328,26 @@ BOOST_AUTO_TEST_CASE(tagInvokeAdaptersOwnArgumentsAfterCpoReturns)
     TagInvokeStorage storage;
     storage.values.emplace("a", "A");
 
-    auto value = runDelayed(storage2::readOne(storage, std::string{"a"}), storage.resetGate());
+    // Create each task in its own full-expression so temporary arguments are destroyed
+    // before runDelayed starts the coroutine.
+    auto readOnePending = storage2::readOne(storage, std::string{"a"});
+    auto value = runDelayed(std::move(readOnePending), storage.resetGate());
     BOOST_REQUIRE(value.has_value());
     BOOST_CHECK_EQUAL(*value, "A");
 
-    auto values = runDelayed(
-        storage2::readSome(storage, std::vector<std::string>{"a", "missing"}), storage.resetGate());
+    auto readSomePending = storage2::readSome(storage, std::vector<std::string>{"a", "missing"});
+    auto values = runDelayed(std::move(readSomePending), storage.resetGate());
     BOOST_REQUIRE_EQUAL(values.size(), 2);
     BOOST_CHECK_EQUAL(values[0].value(), "A");
     BOOST_CHECK(!values[1].has_value());
 
-    runDelayed(
-        storage2::writeOne(storage, std::string{"b"}, std::string{"B"}), storage.resetGate());
+    auto writeOnePending = storage2::writeOne(storage, std::string{"b"}, std::string{"B"});
+    runDelayed(std::move(writeOnePending), storage.resetGate());
     BOOST_CHECK_EQUAL(storage.values["b"], "B");
 
-    runDelayed(storage2::writeSome(storage,
-                   std::vector<std::pair<std::string, std::string>>{{"c", "C"}, {"d", "D"}}),
-        storage.resetGate());
+    auto writeSomePending = storage2::writeSome(
+        storage, std::vector<std::pair<std::string, std::string>>{{"c", "C"}, {"d", "D"}});
+    runDelayed(std::move(writeSomePending), storage.resetGate());
     BOOST_CHECK_EQUAL(storage.values["c"], "C");
     BOOST_CHECK_EQUAL(storage.values["d"], "D");
 }
@@ -358,8 +367,31 @@ BOOST_AUTO_TEST_CASE(existsOneSupportsBothFallbackAwaitables)
 
     AsyncStorage async;
     async.values.emplace("a", "A");
-    BOOST_CHECK(runDelayed(storage2::existsOne(async, std::string{"a"}), async.resetGate()));
-    BOOST_CHECK(!runDelayed(storage2::existsOne(async, std::string{"missing"}), async.resetGate()));
+    auto existsPending = storage2::existsOne(async, std::string{"a"});
+    BOOST_CHECK(runDelayed(std::move(existsPending), async.resetGate()));
+    auto missingPending = storage2::existsOne(async, std::string{"missing"});
+    BOOST_CHECK(!runDelayed(std::move(missingPending), async.resetGate()));
+}
+
+BOOST_AUTO_TEST_CASE(multiLayerViewOwnsTemporaryArguments)
+{
+    using Backend = storage2::memory_storage::MemoryStorage<std::string, std::string>;
+    storage2::View<AsyncStorage, void, Backend> view(Backend{});
+    view.newMutable();
+    auto& mutableLayer = mutableStorage(view);
+
+    mutableLayer.values.emplace("d", "D");
+    auto removeGate = mutableLayer.resetGate();
+    auto removePending = storage2::removeOne(view, std::string{"d"}, TestTag{"physical"});
+    runDelayed(std::move(removePending), removeGate);
+    BOOST_CHECK(!mutableLayer.values.contains("d"));
+    BOOST_CHECK_EQUAL(mutableLayer.lastTag, "physical");
+
+    auto writeGate = mutableLayer.resetGate();
+    auto writePending =
+        storage2::writeSome(view, std::vector<std::pair<std::string, std::string>>{{"x", "X"}});
+    runDelayed(std::move(writePending), writeGate);
+    BOOST_CHECK_EQUAL(mutableLayer.values["x"], "X");
 }
 
 BOOST_AUTO_TEST_CASE(batchCpoForwardsSyncRangesAndOwnsAsyncRanges)
@@ -420,6 +452,46 @@ BOOST_AUTO_TEST_CASE(writeSomePreservesLvalueBatch)
             BOOST_CHECK_EQUAL(*stored, value);
         }
     }
+}
+
+BOOST_AUTO_TEST_CASE(writeSomePreservesTemporaryBorrowedBatch)
+{
+    using Storage = storage2::memory_storage::MemoryStorage<std::string, std::string>;
+    Storage first;
+    Storage second;
+    std::vector<std::pair<std::string, std::string>> rows{
+        {"key-alpha-with-a-long-value", "value-alpha-with-a-long-value"},
+        {"key-beta-with-a-long-value", "value-beta-with-a-long-value"}};
+    const auto expected = rows;
+
+    task::syncWait(storage2::writeSome(first, std::span{rows}));
+    BOOST_CHECK(rows == expected);
+
+    task::syncWait(storage2::writeSome(second, std::span{rows}));
+    BOOST_CHECK(rows == expected);
+
+    for (auto* storage : {&first, &second})
+    {
+        for (const auto& [key, value] : expected)
+        {
+            auto stored = task::syncWait(storage2::readOne(*storage, key));
+            BOOST_REQUIRE(stored.has_value());
+            BOOST_CHECK_EQUAL(*stored, value);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(writeSomeForwardsNamedTransformView)
+{
+    using Storage = storage2::memory_storage::MemoryStorage<int, std::unique_ptr<int>>;
+    Storage storage;
+
+    auto rows = std::views::iota(0, 2) |
+                std::views::transform([](int i) { return std::pair{i, std::make_unique<int>(i)}; });
+
+    // MemoryStorage::readOneRaw copies its variant, so this is a compile-time regression
+    // check: the named transform view must forward its move-only elements into storage.
+    BOOST_CHECK_NO_THROW(task::syncWait(storage2::writeSome(storage, rows)));
 }
 
 BOOST_AUTO_TEST_CASE(immediateWriteExecutesBeforeAwait)

@@ -451,11 +451,19 @@ public:
 
     task::Immediate<void> writeSome(std::ranges::input_range auto&& keyValues)
     {
+        using Range = decltype(keyValues);
+        using Element = std::ranges::range_reference_t<Range>;
+        constexpr bool mayBorrow = std::is_lvalue_reference_v<Range> ||
+                                   std::ranges::borrowed_range<Range> ||
+                                   std::ranges::view<std::remove_cvref_t<Range>>;
+
         for (auto&& [key, value] : keyValues)
         {
             auto& bucket = getBucket(key);
             Lock lock(bucket.mutex, true);
-            if constexpr (std::is_lvalue_reference_v<decltype(keyValues)>)
+            // Copy elements that may belong to the caller; only consume elements generated
+            // by a view or owned by an rvalue range.
+            if constexpr (mayBorrow && std::is_lvalue_reference_v<Element>)
             {
                 writeOne(bucket, key, value, false);
             }
