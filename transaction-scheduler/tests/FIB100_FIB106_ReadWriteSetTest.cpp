@@ -61,13 +61,13 @@ task::Task<void> tag_invoke(storage2::tag_t<storage2::writeOne> /*unused*/,
 }
 
 task::Task<std::optional<int>> tag_invoke(
-    storage2::tag_t<storage2::readOne> /*unused*/, DirectMockStorage& /*storage*/, auto&& /*key*/)
+    storage2::tag_t<storage2::readOne> /*unused*/, DirectMockStorage& /*storage*/, auto /*key*/)
 {
     co_return std::nullopt;
 }
 
 task::Task<std::optional<int>> tag_invoke(storage2::tag_t<storage2::readOne> /*unused*/,
-    DirectMockStorage& /*storage*/, const auto& key, storage2::BYPASS_READ_SET_TYPE /*unused*/)
+    DirectMockStorage& /*storage*/, auto key, storage2::BYPASS_READ_SET_TYPE /*unused*/)
 {
     co_return std::make_optional(key * 10);
 }
