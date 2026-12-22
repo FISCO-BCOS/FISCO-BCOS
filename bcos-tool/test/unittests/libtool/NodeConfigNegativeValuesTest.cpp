@@ -94,7 +94,9 @@ BOOST_AUTO_TEST_CASE(filterBudgetsRejectNonPositiveAndShipExpectedDefaults)
     for (auto const& c : {Case{"rpc", false, "filter_max_process_block"},
              Case{"rpc", false, "filter_max_block_range"},
              Case{"web3_rpc", true, "filter_max_process_block"},
-             Case{"web3_rpc", true, "filter_max_block_range"}})
+             Case{"web3_rpc", true, "filter_max_block_range"},
+             Case{"web3_rpc", true, "filter_max_count"},
+             Case{"web3_rpc", true, "filter_history_budget_bytes"}})
     {
         for (auto const& bad : {"0", "-1"})
         {
@@ -127,6 +129,14 @@ BOOST_AUTO_TEST_CASE(filterBudgetsRejectNonPositiveAndShipExpectedDefaults)
     web3Defaults.loadWeb3RpcConfig(fromIni("[web3_rpc]\nfilter_timeout=300\n"));
     BOOST_CHECK_EQUAL(web3Defaults.web3MaxProcessBlock(), 10U);
     BOOST_CHECK_EQUAL(web3Defaults.web3MaxBlockRange(), 1000U);
+    BOOST_CHECK_EQUAL(web3Defaults.web3FilterMaxCount(), 1024U);
+    BOOST_CHECK_EQUAL(web3Defaults.web3FilterHistoryBudgetBytes(), 64ULL * 1024 * 1024);
+
+    LoaderProbe web3Custom;
+    web3Custom.loadWeb3RpcConfig(
+        fromIni("[web3_rpc]\nfilter_max_count=2048\nfilter_history_budget_bytes=1048576\n"));
+    BOOST_CHECK_EQUAL(web3Custom.web3FilterMaxCount(), 2048U);
+    BOOST_CHECK_EQUAL(web3Custom.web3FilterHistoryBudgetBytes(), 1048576U);
 
     // The two keys are independent: overriding one leaves the other at its default.
     LoaderProbe split;

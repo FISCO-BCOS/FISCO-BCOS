@@ -74,6 +74,8 @@ public:
         virtual ~WindowReadView() = default;
         virtual task::Task<protocol::Block::Ptr> block(
             protocol::BlockNumber number, int32_t flags) = 0;
+        virtual task::Task<std::optional<crypto::HashType>> blockHash(
+            protocol::BlockNumber number) = 0;
         virtual task::Task<std::optional<protocol::BlockNumber>> blockNumber(
             crypto::HashType hash) = 0;
         /// Transfer ownership to a reader after the caller has read the block header.
