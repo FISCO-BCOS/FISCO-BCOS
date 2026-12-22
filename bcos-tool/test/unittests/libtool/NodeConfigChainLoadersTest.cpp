@@ -262,5 +262,45 @@ BOOST_AUTO_TEST_CASE(gettersAfterFullGenesisLoad)
     BOOST_CHECK_NO_THROW(cfg.genesisData());
 }
 
+BOOST_AUTO_TEST_CASE(v0Web3ReceiptPriceIsAnExplicitGenesisOptInFrom318)
+{
+    auto const node = std::string(128, '1');
+    auto genesis = fromIni(
+        "[version]\ncompatibility_version=3.17.0\n"
+        "[chain]\nsm_crypto=false\ngroup_id=group0\nchain_id=1\n"
+        "[consensus]\nconsensus_type=pbft\nblock_tx_count_limit=1000\nleader_period=1\n"
+        "node.0=" +
+        node +
+        ":1:1\n[executor]\nversion=0\n"
+        "is_auth_check=false\nauth_admin_account=0x0000000000000000000000000000000000000001\n");
+    auto keyFactory = std::make_shared<bcos::crypto::KeyFactoryImpl>();
+    NodeConfig oldDefault(keyFactory);
+    oldDefault.loadGenesisConfig(genesis);
+    BOOST_CHECK(oldDefault.genesisConfig().m_features.empty());
+
+    genesis.put("features.bugfix_v0_web3_receipt_gas_price", 1);
+    NodeConfig oldOptIn(keyFactory);
+    BOOST_CHECK_EXCEPTION(
+        oldOptIn.loadGenesisConfig(genesis), bcos::tool::InvalidConfig, [](auto const& error) {
+            auto const* explanation = boost::get_error_info<bcos::errinfo_comment>(error);
+            return explanation &&
+                   *explanation ==
+                       "bugfix_v0_web3_receipt_gas_price requires compatibility_version 3.18.0";
+        });
+
+    genesis.put("version.compatibility_version", "3.18.0");
+    NodeConfig supported(keyFactory);
+    supported.loadGenesisConfig(genesis);
+    auto const& features = supported.genesisConfig().m_features;
+    BOOST_REQUIRE_EQUAL(features.size(), 1);
+    BOOST_CHECK(features.front().flag == ledger::Features::Flag::bugfix_v0_web3_receipt_gas_price);
+    BOOST_CHECK_EQUAL(features.front().enable, 1);
+
+    genesis.erase("features");
+    NodeConfig supportedDefault(keyFactory);
+    supportedDefault.loadGenesisConfig(genesis);
+    BOOST_CHECK(supportedDefault.genesisConfig().m_features.empty());
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 }  // namespace bcos::test

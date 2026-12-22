@@ -331,6 +331,12 @@ int64_t SystemConfigPrecompiled::validate(
         BOOST_THROW_EXCEPTION(
             PrecompiledError{} << errinfo_comment("The value for " + key + " must be non-empty."));
     }
+    if (key == magic_enum::enum_name(Features::Flag::bugfix_v0_web3_receipt_gas_price) &&
+        versionCompareTo(blockVersion, Features::c_v0Web3ReceiptGasPriceMinVersion) < 0)
+    {
+        BOOST_THROW_EXCEPTION(
+            PrecompiledError{} << errinfo_comment(key + " requires compatibility_version 3.18.0"));
+    }
     try
     {
         if (setFeature && value != "1")

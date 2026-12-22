@@ -173,6 +173,9 @@ public:
     // -----------------------------------------------
     virtual std::string_view effectiveGasPrice() const = 0;
     virtual void setEffectiveGasPrice(std::string effectiveGasPrice) = 0;
+    /// The v0 executor successfully debited a nonzero gas fee at gasPrice().
+    virtual bool gasCharged() const = 0;
+    virtual void setGasCharged(bool charged) = 0;
 
     // -----------------------------------------------
     // tx nonce
