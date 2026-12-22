@@ -92,8 +92,9 @@ uint64_t blobBaseFeeUpdateFraction(std::optional<protocol::BlobScheduleConfig> c
     uint64_t timestampSeconds);
 
 /// eth_feeHistory for blocks [newest - blockCount + 1, newest] of a ledger whose head
-/// is @p head. blockCount 0 answers {"oldestBlock": "0x0"}; above c_maxFeeHistoryBlocks it is
-/// clamped; newest > head is InvalidParams. Deposits enter the rewards with tip 0.
+/// is @p head. Above c_maxFeeHistoryBlocks, the count is clamped. A newest block beyond head is
+/// InvalidParams. Deposits enter the rewards with tip 0. The OP lane includes a gasUsedRatio
+/// array at count zero and one empty reward row per block for an explicit empty percentile list.
 /// @p isOpStackLane selects the next-block base-fee projection: the OP extraData rule for the OP
 /// lane, the standard EIP-1559 rule for the Ethereum lane. It also selects the blob series: the
 /// OP lane carries no blobs at all (constant 1 / 0.0, matching MaxBlobGasPerBlock = 0), while
@@ -105,7 +106,7 @@ uint64_t blobBaseFeeUpdateFraction(std::optional<protocol::BlobScheduleConfig> c
 ///        eth_blobBaseFee passes, so the two producers resolve from an identical triple.
 task::Task<Json::Value> buildOpFeeHistory(FeeHistoryBlockSource const& blockSource,
     protocol::BlockNumber newest, protocol::BlockNumber head, std::uint64_t blockCount,
-    std::vector<double> const& percentiles, bool isOpStackLane,
+    std::optional<std::span<double const>> requestedPercentiles, bool isOpStackLane,
     protocol::BlobForkTimes const& blobForks,
     std::optional<protocol::BlobScheduleConfig> const& stampedSchedule = std::nullopt,
     std::optional<evmc_revision> rev = std::nullopt);
