@@ -43,11 +43,15 @@ Json::Value params(std::string const& _group, std::string const& _node)
 /// runs one RPC; on failure records the reason under every field it would have filled
 template <typename Fill>
 void tryCall(NodeStatus& _status, RpcCall const& _call, std::string_view _method,
-    Json::Value const& _params, std::initializer_list<char const*> _fields, Fill&& _fill)
+    Json::Value const& _params, std::initializer_list<char const*> _fields, Fill&& _fill,
+    Json::Value* _raw = nullptr)
 {
     try
     {
-        _fill(_call(_method, _params));
+        Json::Value local;
+        auto& result = _raw ? *_raw : local;
+        result = _call(_method, _params);
+        _fill(result);
     }
     catch (std::exception const& e)
     {
@@ -88,8 +92,13 @@ std::string discoverGroup(RpcCall const& _call)
 }
 
 NodeStatus collectFromRpc(RpcCall const& _call, std::string const& _group,
-    std::string const& _source, LocalFallbacks const& _fallbacks, std::string const& _mode)
+    std::string const& _source, LocalFallbacks const& _fallbacks, std::string const& _mode,
+    RpcStatusDetails* _details)
 {
+    if (_details)
+    {
+        *_details = {};
+    }
     NodeStatus status;
     status.source = _source;
     status.collectedAt = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -110,7 +119,8 @@ NodeStatus collectFromRpc(RpcCall const& _call, std::string const& _group,
     }
     else
     {
-        tryCall(status, _call, "getConsensusStatus", params(_group, node), consensusFields,
+        tryCall(
+            status, _call, "getConsensusStatus", params(_group, node), consensusFields,
             [&](Json::Value const& v) {
                 status.nodeId = v["nodeID"].asString();
                 status.isConsensusNode = v["isConsensusNode"].asBool();
@@ -125,7 +135,8 @@ NodeStatus collectFromRpc(RpcCall const& _call, std::string const& _group,
                 {
                     status.consensusTimeoutMs = asInt64(v["consensusTimeout"]);
                 }
-            });
+            },
+            _details ? &_details->consensus : nullptr);
     }
 
     try
@@ -174,8 +185,10 @@ NodeStatus collectFromRpc(RpcCall const& _call, std::string const& _group,
         status.missing("latestTimestamp", "getBlockNumber failed");
     }
 
-    tryCall(status, _call, "getSyncStatus", params(_group, node),
-        {"isSyncing", "knownHighestNumber", "lag", "peerCount"}, [&](Json::Value const& v) {
+    tryCall(
+        status, _call, "getSyncStatus", params(_group, node),
+        {"isSyncing", "knownHighestNumber", "lag", "peerCount"},
+        [&](Json::Value const& v) {
             status.isSyncing = v["isSyncing"].asBool();
             status.knownHighestNumber = asInt64(v["knownHighestNumber"]);
             auto local = status.blockNumber ? *status.blockNumber : asInt64(v["blockNumber"]);
@@ -183,7 +196,8 @@ NodeStatus collectFromRpc(RpcCall const& _call, std::string const& _group,
             status.lag =
                 std::max<int64_t>(*status.knownHighestNumber, 0) - std::max<int64_t>(local, 0);
             status.peerCount = static_cast<int64_t>(v["peers"].size());
-        });
+        },
+        _details ? &_details->sync : nullptr);
 
     tryCall(status, _call, "getPendingTxSize", params(_group, node), {"pendingTxSize"},
         [&](Json::Value const& v) { status.pendingTxSize = asInt64(v); });

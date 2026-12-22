@@ -21,12 +21,19 @@
 
 #include <bcos-codec/rlp/Result.h>
 #include <stdexcept>
+#include <utility>
 
 namespace bcos::devp2p::sync
 {
 using bcos::codec::rlp::unwrapOrThrow;
 std::vector<Block> BodySequence::requestBodies(
     rlpx::Session& _session, std::vector<HeaderWithHash> const& _headers)
+{
+    return requestBodiesForRange(_session, _headers);
+}
+
+std::vector<Block> BodySequence::requestBodiesForRange(
+    rlpx::Session& _session, std::span<const HeaderWithHash> _headers)
 {
     if (_headers.empty())
     {
@@ -129,9 +136,10 @@ std::vector<Block> BodySequence::requestBodies(
             block.header = _headers[i].header;
             block.hash = _headers[i].hash;
             block.headerRlp = _headers[i].rlp;
-            block.transactions = bodies.bodies[i].transactions;
-            block.uncles = bodies.bodies[i].uncles;
-            block.withdrawals = bodies.bodies[i].withdrawals;
+            auto& body = bodies.bodies[i];
+            block.transactions = std::move(body.transactions);
+            block.uncles = std::move(body.uncles);
+            block.withdrawals = std::move(body.withdrawals);
             out.push_back(std::move(block));
         }
         return out;

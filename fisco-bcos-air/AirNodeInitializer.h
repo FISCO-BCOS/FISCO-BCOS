@@ -77,6 +77,9 @@ protected:
     }
 
 private:
+    void initCore(std::string const& _configFilePath, std::string const& _genesisFile,
+        bcos::initializer::Params const* _params);
+
     BoostLogInitializer::Ptr m_logInitializer;
     bcos::initializer::Initializer::Ptr m_nodeInitializer;
 
@@ -90,7 +93,7 @@ private:
     // Ethereum L1 EL-mode self-sync driver (only set in EL mode: executor.version=2
     // under the Engine driver).
     std::shared_ptr<bcos::initializer::EthereumSyncInitializer> m_ethereumSync;
-    // The NodeService built in init(config, genesis), kept weak so the EL wiring in
+    // The NodeService built in initCore, kept weak so the EL wiring in
     // init(params) — which runs AFTER that — can still hang the tx-gossip announce hook
     // on it. The RPC (m_rpc) owns the strong reference.
     std::weak_ptr<bcos::rpc::NodeService> m_nodeService;

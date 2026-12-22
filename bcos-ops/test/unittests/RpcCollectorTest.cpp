@@ -78,7 +78,12 @@ BOOST_AUTO_TEST_CASE(failedRpcLeavesNullWithReason)
     FakeRpc rpc;
     rpc.remove("getSyncStatus");
     rpc.remove("getPendingTxSize");
-    auto status = collectFromRpc(rpc.call(), "group0", "rpc");
+    RpcStatusDetails details;
+    details.sync["knownHighestNumber"] = 99;
+    auto status = collectFromRpc(rpc.call(), "group0", "rpc", {}, "none", &details);
+    BOOST_CHECK(details.sync.isNull());
+    BOOST_REQUIRE(status.view);
+    BOOST_CHECK_EQUAL(details.consensus["view"].asInt64(), *status.view);
     BOOST_CHECK(!status.isSyncing);
     BOOST_CHECK(!status.lag);
     BOOST_CHECK(!status.pendingTxSize);

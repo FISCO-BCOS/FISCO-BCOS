@@ -34,6 +34,7 @@
 #include <bcos-utilities/LogStream.h>
 #include <boost/compute/detail/lru_cache.hpp>
 #include <atomic>
+#include <set>
 #include <utility>
 
 #include "bcos-framework/ledger/Ledger.h"  // LEDGER_LOG
@@ -53,7 +54,7 @@ class Ledger : public LedgerInterface
 {
 public:
     using CacheType =
-        boost::compute::detail::lru_cache<int64_t, std::shared_ptr<std::vector<h256>>>;
+        boost::compute::detail::lru_cache<int64_t, std::shared_ptr<const std::vector<h256>>>;
 
     static constexpr int c_defaultMerkleTreeCacheSize = 100;
 
@@ -165,7 +166,9 @@ private:
     task::Task<std::vector<protocol::Transaction::Ptr>> batchGetTransactions(
         std::shared_ptr<std::vector<std::string>> hashes);
 
-    task::Task<MerkleProofPtr> getTxProof(const crypto::HashType& txHash);
+    using TxProofMap = std::map<std::string, MerkleProofPtr>;
+    task::Task<TxProofMap> getBlockTxProofs(
+        protocol::BlockNumber blockNumber, std::set<crypto::HashType> requested);
 
     task::Task<BatchTransactionsResult> getBatchTxsWithProofs(
         crypto::HashListPtr txHashList, bool withProof);

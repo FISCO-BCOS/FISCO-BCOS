@@ -11,6 +11,7 @@
 #include "fixtures/FakeRpc.h"
 #include <bcos-ops/tui/Refresher.h>
 #include <boost/test/unit_test.hpp>
+#include <algorithm>
 
 namespace bcos::ops::test
 {
@@ -30,6 +31,12 @@ BOOST_AUTO_TEST_CASE(onePassFillsTheModel)
         100000);
     refresher.runOnce();
     BOOST_CHECK_EQUAL(updates, 1);
+    BOOST_CHECK_EQUAL(std::ranges::count(rpc.calls(), "getConsensusStatus",
+                          &std::pair<std::string, Json::Value>::first),
+        1);
+    BOOST_CHECK_EQUAL(std::ranges::count(rpc.calls(), "getSyncStatus",
+                          &std::pair<std::string, Json::Value>::first),
+        1);
     std::lock_guard<std::mutex> lock(model.mutex);
     BOOST_REQUIRE(model.status.blockNumber);
     BOOST_CHECK_EQUAL(*model.status.blockNumber, 128);
