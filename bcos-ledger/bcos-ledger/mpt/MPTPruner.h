@@ -83,13 +83,6 @@ inline constexpr bool
     kParallelSweepSafe<Backend, std::void_t<decltype(Backend::kConcurrentSweepSafe)>> =
         Backend::kConcurrentSweepSafe;
 
-/// Whether an awaitable type is a bcos::task::Immediate — the only awaitable that
-/// NEVER suspends by construction (await_ready is always true).
-template <class T>
-inline constexpr bool kIsImmediate = false;
-template <class V>
-inline constexpr bool kIsImmediate<bcos::task::Immediate<V>> = true;
-
 /// Compile-time enforcement of the sweep's parallel_for safety argument (see init Phase 3):
 /// when the sweep may run multi-shard, the BACKEND-level storage calls must be
 /// never-suspending Immediates, so tbb::syncWait always takes its ready path and never
@@ -107,10 +100,11 @@ struct SweepInlineCompletionCheck<Backend, true>
     using RangeAwaitable = decltype(std::declval<Backend&>().range(
         bcos::storage2::RANGE_SEEK, std::declval<bcos::executor_v1::StateKey&>()));
     using Iterator = bcos::task::AwaitableReturnType<RangeAwaitable>;
-    static constexpr bool value = kIsImmediate<RangeAwaitable> &&
-                                  kIsImmediate<decltype(std::declval<Iterator&>().next())> &&
-                                  kIsImmediate<decltype(std::declval<Backend&>().removeSome(
-                                      std::declval<std::vector<bcos::executor_v1::StateKey>>()))>;
+    static constexpr bool value =
+        bcos::task::IsImmediate<RangeAwaitable> &&
+        bcos::task::IsImmediate<decltype(std::declval<Iterator&>().next())> &&
+        bcos::task::IsImmediate<decltype(std::declval<Backend&>().removeSome(
+            std::declval<std::vector<bcos::executor_v1::StateKey>>()))>;
 };
 
 /// Reference-counting MPT pruning (spec §4.8), one instance per chain over the committed-state
