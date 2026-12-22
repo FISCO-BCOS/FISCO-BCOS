@@ -717,6 +717,26 @@ BOOST_AUTO_TEST_CASE(LegacyLaneIsMethodNotFound)
     }
 }
 
+BOOST_AUTO_TEST_CASE(disabledLaneTakesPrecedenceOverSchemaFailure)
+{
+    auto const invalid = params({false});
+    for (auto const* method : {"eth_feeHistory", "txpool_status", "txpool_content"})
+    {
+        setExecutorVersion(1);
+        auto const fisco = call(method, invalid);
+        BOOST_REQUIRE(fisco["error"].isObject());
+        BOOST_CHECK_EQUAL(fisco["error"]["code"].asInt(), MethodNotFound);
+
+        for (auto version : {ledger::ETHEREUM_EXECUTOR_VERSION, ledger::OPSTACK_EXECUTOR_VERSION})
+        {
+            setExecutorVersion(version);
+            auto const onLane = call(method, invalid);
+            BOOST_REQUIRE(onLane["error"].isObject());
+            BOOST_CHECK_EQUAL(onLane["error"]["code"].asInt(), InvalidParams);
+        }
+    }
+}
+
 // eth_blobBaseFee: null before Cancun, then geth's CalcBlobFee(excess, fraction) with the
 // fraction taken from the [fork_timestamps] ladder wired onto the node service — the only
 // schedule source the RPC path has (getLedgerConfig rebuilds from storage and a v2 genesis
