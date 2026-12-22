@@ -15,6 +15,7 @@
  */
 
 #include "bcos-task/Immediate.h"
+#include "bcos-task/TBBWait.h"
 #include "bcos-task/Task.h"
 #include "bcos-task/Trait.h"
 #include "bcos-task/Wait.h"
@@ -155,6 +156,79 @@ static_assert(std::same_as<decltype(syncWait(std::declval<OverloadedOperators&>(
 static_assert(!IsAwaitable<AmbiguousOperators&>);
 static_assert(!IsAwaitableReturnValue<AmbiguousOperators&, int>);
 
+struct TemplateMemberOperators
+{
+    template <class = void>
+    ReadyAwaiter<short> operator co_await() &
+    {
+        return {3};
+    }
+};
+ReadyAwaiter<int> operator co_await(TemplateMemberOperators&)
+{
+    return {4};
+}
+
+struct NonTemplateMemberOperators
+{
+    ReadyAwaiter<short> operator co_await() & { return {3}; }
+};
+template <class = void>
+ReadyAwaiter<int> operator co_await(NonTemplateMemberOperators&)
+{
+    return {4};
+}
+
+struct ConstAmbiguousOperators
+{
+    ReadyAwaiter<short> operator co_await() const& { return {3}; }
+};
+ReadyAwaiter<int> operator co_await(const ConstAmbiguousOperators&)
+{
+    return {4};
+}
+
+Task<int> templateMemberOperatorsResult(TemplateMemberOperators& value)
+{
+    co_return co_await value;
+}
+
+template <class T>
+concept CanSyncWait = requires(T&& t) { syncWait(std::forward<T>(t)); };
+template <class T>
+concept CanTbbSyncWait = requires(T&& t) { bcos::task::tbb::syncWait(std::forward<T>(t)); };
+
+static_assert(IsAwaitable<TemplateMemberOperators&>);
+static_assert(!IsAwaitable<TemplateMemberOperators>);
+static_assert(!IsAwaitable<const TemplateMemberOperators&>);
+static_assert(std::same_as<AwaitableReturnType<TemplateMemberOperators&>, int>);
+static_assert(IsAwaitableReturnValue<TemplateMemberOperators&, int>);
+static_assert(std::same_as<decltype(syncWait(std::declval<TemplateMemberOperators&>())), int>);
+static_assert(
+    std::same_as<decltype(bcos::task::tbb::syncWait(std::declval<TemplateMemberOperators&>())),
+        int>);
+
+Task<int> nonTemplateMemberOperatorsResult(NonTemplateMemberOperators& value)
+{
+    co_return co_await value;
+}
+
+static_assert(IsAwaitable<NonTemplateMemberOperators&>);
+static_assert(!IsAwaitable<NonTemplateMemberOperators>);
+static_assert(!IsAwaitable<const NonTemplateMemberOperators&>);
+static_assert(std::same_as<AwaitableReturnType<NonTemplateMemberOperators&>, short>);
+static_assert(IsAwaitableReturnValue<NonTemplateMemberOperators&, short>);
+static_assert(std::same_as<decltype(syncWait(std::declval<NonTemplateMemberOperators&>())), short>);
+static_assert(
+    std::same_as<decltype(bcos::task::tbb::syncWait(std::declval<NonTemplateMemberOperators&>())),
+        short>);
+
+static_assert(!IsAwaitable<ConstAmbiguousOperators&>);
+static_assert(!IsAwaitable<const ConstAmbiguousOperators&>);
+static_assert(!IsAwaitableReturnValue<ConstAmbiguousOperators&, int>);
+static_assert(!CanSyncWait<ConstAmbiguousOperators&>);
+static_assert(!CanTbbSyncWait<ConstAmbiguousOperators&>);
+
 struct LvalueAwaiter
 {
     LvalueAwaiter() = default;
@@ -260,6 +334,19 @@ BOOST_AUTO_TEST_CASE(OperatorSelectionFollowsValueCategory)
     BOOST_CHECK_EQUAL(syncWait(overloaded), 2);
     BOOST_CHECK_EQUAL(syncWait(OverloadedOperators{}), 1);
     BOOST_CHECK_EQUAL(syncWait(overloadedOperatorsResult(overloaded)), 2);
+}
+
+BOOST_AUTO_TEST_CASE(OperatorSelectionFollowsTemplateTieBreaking)
+{
+    TemplateMemberOperators tmplMember;
+    BOOST_CHECK_EQUAL(syncWait(tmplMember), 4);
+    BOOST_CHECK_EQUAL(syncWait(templateMemberOperatorsResult(tmplMember)), 4);
+    BOOST_CHECK_EQUAL(bcos::task::tbb::syncWait(tmplMember), 4);
+
+    NonTemplateMemberOperators ntMember;
+    BOOST_CHECK_EQUAL(syncWait(ntMember), 3);
+    BOOST_CHECK_EQUAL(syncWait(nonTemplateMemberOperatorsResult(ntMember)), 3);
+    BOOST_CHECK_EQUAL(bcos::task::tbb::syncWait(ntMember), 3);
 }
 
 BOOST_AUTO_TEST_CASE(LvalueAwaiterDoesNotRequireCopy)

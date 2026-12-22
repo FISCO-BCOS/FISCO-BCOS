@@ -67,6 +67,13 @@ constexpr decltype(auto) getAwaitable(Awaitable&& awaitable, Promise& promise)
     return promise.await_transform(std::forward<Awaitable>(awaitable));
 }
 
+template <class Task>
+concept HasMemberTplCoAwait =
+    requires(Task&& task) { std::forward<Task>(task).template operator co_await <>(); };
+template <class Task>
+concept HasADLTplCoAwait =
+    requires(Task&& task) { operator co_await <>(std::forward<Task>(task)); };
+
 template <class Type>
 using ConstLike = std::conditional_t<std::is_lvalue_reference_v<Type>,
     std::add_lvalue_reference_t<const std::remove_reference_t<Type>>,
@@ -77,18 +84,47 @@ constexpr decltype(auto) getAwaiter(Awaitable&& awaitable)
 {
     if constexpr (HasMemberCoAwait<Awaitable> && HasADLCoAwait<Awaitable>)
     {
-        using ConstAwaitable = ConstLike<Awaitable>;
-        if constexpr (HasMemberCoAwait<ConstAwaitable> == HasADLCoAwait<ConstAwaitable>)
+        // When a call has no viable "<>" template overload yet succeeds, its selected winner
+        // is non-template. Use template-only probes and cv/ref probes to spot common tie-break
+        // and cv/ref ranking cases; conservatively reject ambiguous or unclear combinations.
+        using Raw = std::remove_cvref_t<Awaitable>;
+        if constexpr (!HasMemberTplCoAwait<Awaitable> && !HasADLTplCoAwait<Awaitable>)
         {
-            return;
+            if constexpr (HasMemberCoAwait<ConstLike<Awaitable>> &&
+                          !HasADLCoAwait<ConstLike<Awaitable>>)
+            {
+                return operator co_await(std::forward<Awaitable>(awaitable));
+            }
+            else
+            {
+                return;
+            }
         }
-        else if constexpr (HasMemberCoAwait<ConstAwaitable>)
+        else if constexpr (HasMemberTplCoAwait<Awaitable> && !HasADLTplCoAwait<Awaitable>)
         {
-            return operator co_await(std::forward<Awaitable>(awaitable));
+            if constexpr (!HasADLCoAwait<ConstLike<Awaitable>> && !HasMemberCoAwait<Raw&&>)
+            {
+                return operator co_await(std::forward<Awaitable>(awaitable));
+            }
+            else
+            {
+                return;
+            }
+        }
+        else if constexpr (!HasMemberTplCoAwait<Awaitable> && HasADLTplCoAwait<Awaitable>)
+        {
+            if constexpr (!HasADLCoAwait<ConstLike<Awaitable>> && !HasMemberCoAwait<Raw&&>)
+            {
+                return std::forward<Awaitable>(awaitable).operator co_await();
+            }
+            else
+            {
+                return;
+            }
         }
         else
         {
-            return std::forward<Awaitable>(awaitable).operator co_await();
+            return;
         }
     }
     else if constexpr (HasMemberCoAwait<Awaitable>)
