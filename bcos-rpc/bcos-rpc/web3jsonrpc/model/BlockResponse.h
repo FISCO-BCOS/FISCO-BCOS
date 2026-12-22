@@ -28,6 +28,8 @@
 
 namespace bcos::rpc
 {
+void combineBlockHeaderResponse(Json::Value& result, const bcos::protocol::BlockHeader& header);
+
 void combineBlockResponse(
     Json::Value& result, const bcos::protocol::Block& block, bool fullTxs = false);
 }  // namespace bcos::rpc
