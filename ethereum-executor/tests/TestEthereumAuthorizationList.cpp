@@ -221,6 +221,66 @@ BOOST_AUTO_TEST_CASE(CreateEmptyRuntimeOmitsOutput)
     BOOST_REQUIRE_EQUAL(result.status_code, EVMC_SUCCESS);
     BOOST_CHECK(f.tracer->result()->output.empty());
 }
+BOOST_AUTO_TEST_CASE(NestedCreationTraceAtNonceLimit)
+{
+    constexpr auto maxNonce = std::numeric_limits<uint64_t>::max();
+    struct Case
+    {
+        uint64_t nonce;
+        uint64_t balance;
+        int depth;
+        std::string_view error;
+    };
+    for (uint8_t opcode : {0xf0, 0xf5})
+    {
+        for (auto const& c :
+            {Case{maxNonce - 1, 1, 0, ""}, Case{maxNonce, 1, 0, "nonce uint64 overflow"},
+                Case{maxNonce, 0, 0, "insufficient balance for transfer"},
+                Case{maxNonce, 0, 1024, "max call depth exceeded"}})
+        {
+            BOOST_TEST_CONTEXT("opcode=" << +opcode << " nonce=" << c.nonce << " depth=" << c.depth
+                                         << " balance=" << c.balance)
+            {
+                TraceFixture f;
+                // Create with one wei and one byte of zero-initialized memory (STOP).
+                // The bottom stack word supplies the CREATE2 salt. Return the opcode result.
+                f.code(TraceFixture::target,
+                    {0x5f, 0x60, 1, 0x5f, 0x60, 1, opcode, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3});
+                auto& creator = f.state.get_or_insert(TraceFixture::target);
+                creator.nonce = c.nonce;
+                creator.balance = c.balance;
+                auto result = f.call(1000000, false, {}, c.depth);
+                f.tracer->check();
+                BOOST_REQUIRE_EQUAL(result.status_code, EVMC_SUCCESS);
+                BOOST_REQUIRE_EQUAL(result.output_size, 32u);
+                BOOST_CHECK_EQUAL(f.state.get(TraceFixture::target).nonce, maxNonce);
+                auto root = f.tracer->result();
+                BOOST_REQUIRE(root);
+                BOOST_REQUIRE_EQUAL(root->calls.size(), 1u);
+                auto const& frame = *root->calls.front();
+                BOOST_CHECK_EQUAL(frame.type, opcode == 0xf0 ? "CREATE" : "CREATE2");
+                BOOST_CHECK_EQUAL(frame.error, c.error);
+                BOOST_CHECK_EQUAL(frame.value, "0x1");
+                BOOST_CHECK_EQUAL(frame.input, "0x00");
+                // Forwarded gas on the Cancun baseline, including CREATE2's initcode hash cost.
+                BOOST_CHECK_EQUAL(frame.gas, opcode == 0xf0 ? "0xe8a1d" : "0xe8a17");
+                if (c.error.empty())
+                {
+                    BOOST_CHECK(!frame.to.empty());
+                    BOOST_CHECK_EQUAL(
+                        frame.to, bcos::toHex(std::span(result.output_data + 12, 20), "0x"));
+                }
+                else
+                {
+                    BOOST_CHECK(frame.to.empty());
+                    BOOST_CHECK_EQUAL(frame.gasUsed, "0x0");
+                    BOOST_CHECK(std::all_of(result.output_data, result.output_data + 32,
+                        [](uint8_t byte) { return byte == 0; }));
+                }
+            }
+        }
+    }
+}
 BOOST_AUTO_TEST_CASE(InsufficientBalanceChildIsRecorded)
 {
     TraceFixture f;
@@ -284,7 +344,7 @@ BOOST_AUTO_TEST_CASE(CryptoValidatorsExposeNativeFailureReason)
         message.gas = 1000000;
         std::string_view error;
         auto result = eth::evm::call_precompile(EVMC_PRAGUE, message, &error);
-        BOOST_CHECK_NE(result.status_code, EVMC_SUCCESS);
+        BOOST_CHECK_EQUAL(result.status_code, EVMC_PRECOMPILE_FAILURE);
         return std::string(error);
     };
     BOOST_CHECK_EQUAL(invoke(10, bcos::bytes(192, 0)), "mismatched versioned hash");
@@ -298,6 +358,23 @@ BOOST_AUTO_TEST_CASE(CryptoValidatorsExposeNativeFailureReason)
     BOOST_CHECK_EQUAL(invoke(11, bls), "invalid point: not on curve");
     bls[0] = 1;
     BOOST_CHECK_EQUAL(invoke(11, bls), "invalid field element top bytes");
+
+    // The zero polynomial commits to infinity. A claimed value of one fails the opening check.
+    constexpr auto zeroPolynomialHash =
+        0x010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014_bytes32;
+    bcos::bytes opening(192);
+    std::ranges::copy(zeroPolynomialHash.bytes, opening.begin());
+    opening[95] = 1;
+    opening[96] = opening[144] = 0xc0;
+    BOOST_CHECK_EQUAL(invoke(10, opening), "error verifying kzg proof: can't verify opening proof");
+
+    // G1 in the first pair is validated before G2 or any coordinate in a later pair.
+    bcos::bytes pairs(2 * 192);
+    pairs[31] = pairs[63] = 1;      // (1,1) is off-curve.
+    pairs[64] = pairs[192] = 0xff;  // Out-of-field G2 and next G1 coordinates.
+    BOOST_CHECK_EQUAL(invoke(8, pairs), "point is not on curve");
+    pairs[31] = pairs[63] = 0;
+    BOOST_CHECK_EQUAL(invoke(8, pairs), "invalid fp.Element encoding");
 }
 BOOST_AUTO_TEST_CASE(ModexpLengthRejectionChecksNominalGasFirst)
 {
