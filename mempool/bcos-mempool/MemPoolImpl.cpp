@@ -182,11 +182,29 @@ bcos::protocol::TransactionStatus bcos::txpool::MemPoolImpl::insertLocked(
         }
         evictOverCapacityLocked();
         // Capacity enforcement can evict the candidate before it becomes visible in the pool.
-        if (onTakenNonce == OnTakenNonce::Refuse && !m_pendingAdmissions.empty() &&
+        auto const cutoff = onTakenNonce == OnTakenNonce::Refuse && m_pendingAdmissionCutoff ?
+                                m_pendingAdmissionCutoff->load(std::memory_order_acquire) :
+                                0;
+        if (onTakenNonce == OnTakenNonce::Refuse && (!m_pendingAdmissions.empty() || cutoff != 0) &&
             hashIndex.contains(hash))
         {
-            m_pendingAdmissions[m_nextPendingAdmission % PENDING_ADMISSION_HISTORY_CAPACITY] = hash;
-            ++m_nextPendingAdmission;
+            if (!m_pendingAdmissions.empty())
+            {
+                m_pendingAdmissions[m_nextPendingAdmission % PENDING_ADMISSION_HISTORY_CAPACITY] =
+                    hash;
+                ++m_nextPendingAdmission;
+            }
+            if (cutoff != 0)
+            {
+                try
+                {
+                    m_pendingAdmissionNotifier(hash, cutoff);
+                }
+                catch (...)
+                {
+                    // Failure to enqueue a notification cannot undo a retained admission.
+                }
+            }
         }
     }
     catch (InvalidNonce const& e)

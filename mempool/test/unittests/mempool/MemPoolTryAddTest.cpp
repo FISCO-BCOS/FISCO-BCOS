@@ -99,6 +99,50 @@ BOOST_AUTO_TEST_CASE(pendingAdmissionsKeepBoundedOrderedHistory)
     BOOST_CHECK(*changes == std::vector<HashType>{next->hash()});
 }
 
+BOOST_AUTO_TEST_CASE(pendingAdmissionObserverUsesTheJournalEventAndCutoff)
+{
+    MemPoolImpl pool;
+    auto cutoff = std::make_shared<std::atomic<uint64_t>>(0);
+    std::vector<HashType> observed;
+    pool.setPendingAdmissionNotifier(cutoff, [&](const HashType& hash, uint64_t position) {
+        observed.push_back(hash);
+        if (position == 8)
+        {
+            throw std::runtime_error("test enqueue failure");
+        }
+        BOOST_CHECK_EQUAL(position, 7);
+    });
+
+    auto const cursor = pool.pendingAdmissionCursor();
+    auto const before = makeTryAddTx(c_sender, "0");
+    BOOST_REQUIRE(pool.tryAdd(before) == TransactionStatus::None);
+    BOOST_CHECK(observed.empty());
+
+    cutoff->store(7);
+    auto const first = makeTryAddTx(c_sender, "1");
+    BOOST_REQUIRE(pool.tryAdd(first) == TransactionStatus::None);
+    BOOST_CHECK(pool.tryAdd(first) == TransactionStatus::AlreadyInTxPool);
+    BOOST_CHECK(pool.tryAdd(makeTryAddTx(c_sender, "1", "conflicting slot")) ==
+                TransactionStatus::NonceCheckFail);
+    cutoff->store(8);
+    auto const second = makeTryAddTx(c_sender, "3");
+    BOOST_REQUIRE(pool.tryAdd(second) == TransactionStatus::None);
+    BOOST_CHECK(pool.tryAdd(second) == TransactionStatus::AlreadyInTxPool);
+
+    cutoff->store(0);
+    auto const after = makeTryAddTx(c_sender, "4");
+    BOOST_REQUIRE(pool.tryAdd(after) == TransactionStatus::None);
+    auto const journal = pool.pendingAdmissions(cursor);
+    BOOST_REQUIRE(journal);
+    BOOST_REQUIRE_EQUAL(journal->size(), 4U);
+    std::vector<HashType> expected{first->hash(), second->hash()};
+    BOOST_CHECK(observed == expected);
+    BOOST_CHECK_EQUAL_COLLECTIONS(
+        journal->begin() + 1, journal->end() - 1, observed.begin(), observed.end());
+    BOOST_CHECK_EQUAL(journal->front(), before->hash());
+    BOOST_CHECK_EQUAL(journal->back(), after->hash());
+}
+
 BOOST_AUTO_TEST_CASE(hexAndDecimalNoncesAreTheSameNonce)
 {
     // Web3 transactions carry "0x"-prefixed nonces and BCOS ones decimal; TransactionData parses

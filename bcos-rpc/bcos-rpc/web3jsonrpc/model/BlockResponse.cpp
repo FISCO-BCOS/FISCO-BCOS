@@ -10,16 +10,19 @@
 
 #include <range/v3/view/enumerate.hpp>
 
-void bcos::rpc::combineBlockResponse(
-    Json::Value& result, const bcos::protocol::Block& block, bool fullTxs)
+namespace bcos::rpc
 {
-    auto blockHeader = block.blockHeader();
-    auto blockNumber = blockHeader->number();
-    auto const ethVersion = blockHeader->ethBlockVersion();
+namespace
+{
+bcos::crypto::HashType formatHeader(
+    Json::Value& result, const bcos::protocol::BlockHeader& header, bcos::bytesConstRef logsBloom)
+{
+    auto blockNumber = header.number();
+    auto const ethVersion = header.ethBlockVersion();
     auto const isEth = ethVersion != bcos::protocol::EthBlockVersion::NON_ETH;
-    auto const isOp = bcos::protocol::isOpEthereumBlock(*blockHeader);
+    auto const isOp = bcos::protocol::isOpEthereumBlock(header);
     auto const isEthLike = isEth || isOp;
-    auto blockHash = bcos::protocol::canonicalBlockHash(*blockHeader);
+    auto blockHash = bcos::protocol::canonicalBlockHash(header);
 
     result["number"] = toQuantity(blockNumber);
     result["hash"] = blockHash.hexPrefixed();
@@ -28,18 +31,17 @@ void bcos::rpc::combineBlockResponse(
     // forced-zero behavior. This relies on every genesis build path leaving parentInfo
     // unset (Ledger.cpp documents this invariant); a future artifact that carries a
     // non-zero parent would surface here as a changed RPC value.
-    result["parentHash"] = blockHeader->parentInfo().blockHash.hexPrefixed();
+    result["parentHash"] = header.parentInfo().blockHash.hexPrefixed();
 
     if (isEthLike)
     {
-        // Ethereum / OP-Stack header: header-carried fields are taken from the header. The
-        // block-body fields (withdrawals list, totalDifficulty) remain placeholders below.
-        result["nonce"] = blockHeader->nonce().hexPrefixed();
-        result["sha3Uncles"] = blockHeader->uncleHash().hexPrefixed();
+        // Ethereum and OP carry these fields in the header.
+        result["nonce"] = header.nonce().hexPrefixed();
+        result["sha3Uncles"] = header.uncleHash().hexPrefixed();
         // EIP-55 checksummed address, matching geth's eth_getBlock* output.
-        result["miner"] = "0x" + checksummedHexAddress(blockHeader->coinbase().hex());
-        result["difficulty"] = toQuantity(blockHeader->difficulty());
-        result["mixHash"] = blockHeader->prevRandao().hexPrefixed();
+        result["miner"] = "0x" + checksummedHexAddress(header.coinbase().hex());
+        result["difficulty"] = toQuantity(header.difficulty());
+        result["mixHash"] = header.prevRandao().hexPrefixed();
     }
     else
     {
@@ -54,33 +56,27 @@ void bcos::rpc::combineBlockResponse(
         {
             result["miner"] = "0x0000000000000000000000000000000000000000";
         }
-        else if (std::cmp_greater(blockHeader->sealerList().size(), blockHeader->sealer()))
+        else if (std::cmp_greater(header.sealerList().size(), header.sealer()))
         {
-            auto pk = blockHeader->sealerList()[blockHeader->sealer()];
+            auto pk = header.sealerList()[header.sealer()];
             auto hash = crypto::keccak256Hash(bcos::ref(pk));
             Address address = right160(hash);
             result["miner"] = "0x" + checksummedHexAddress(address.hex());
         }
     }
 
-    // logsBloom: the Eth branch reads the header's bloom (part of the RLP hash), the
-    // NON_ETH branch the block's own bloom. A per-log copy was previously built here and
-    // never read; removed.
-    result["logsBloom"] = toPaddingHexStringWithPrefix(
-        BloomBytesSize, isEthLike ? blockHeader->logsBloom() : block.logsBloom());
-    result["transactionsRoot"] = blockHeader->txsRoot().hexPrefixed();
-    result["stateRoot"] = blockHeader->stateRoot().hexPrefixed();
-    result["receiptsRoot"] = blockHeader->receiptsRoot().hexPrefixed();
-    result["totalDifficulty"] = "0x0";
-    result["extraData"] = toHexStringWithPrefix(blockHeader->extraData());
-    result["size"] = toQuantity(block.size());
+    result["logsBloom"] = toPaddingHexStringWithPrefix(BloomBytesSize, logsBloom);
+    result["transactionsRoot"] = header.txsRoot().hexPrefixed();
+    result["stateRoot"] = header.stateRoot().hexPrefixed();
+    result["receiptsRoot"] = header.receiptsRoot().hexPrefixed();
+    result["extraData"] = toHexStringWithPrefix(header.extraData());
     // Native FISCO-BCOS blocks never call setGasLimit, so the header field reads back as 0;
     // keep the historical fixed value for NON_ETH blocks (the Ethereum-compatible gas limit),
     // and the real header value for Eth blocks (where buildPayload always sets it).
-    result["gasLimit"] = toQuantity(isEthLike ? blockHeader->gasLimit() : bcos::u256(30000000));
-    result["gasUsed"] = toQuantity(static_cast<uint64_t>(blockHeader->gasUsed()));
+    result["gasLimit"] = toQuantity(isEthLike ? header.gasLimit() : bcos::u256(30000000));
+    result["gasUsed"] = toQuantity(static_cast<uint64_t>(header.gasUsed()));
     // BlockHeader stores the timestamp in milliseconds; the eth_* RPC emits seconds.
-    result["timestamp"] = toQuantity(blockHeader->timestamp() / 1000);
+    result["timestamp"] = toQuantity(header.timestamp() / 1000);
 
     // Fork-gated Ethereum fields: only defined for the fork that introduced them. Eth blocks
     // read the values from the header; native NON_ETH blocks keep the historical fixed mock
@@ -90,40 +86,35 @@ void bcos::rpc::combineBlockResponse(
     };
     if (isEth && versionAtLeast(bcos::protocol::EthBlockVersion::LONDON))
     {
-        result["baseFeePerGas"] = toQuantity(blockHeader->baseFee().value_or(bcos::u256(0)));
+        result["baseFeePerGas"] = toQuantity(header.baseFee().value_or(bcos::u256(0)));
     }
     if (isEth && versionAtLeast(bcos::protocol::EthBlockVersion::SHANGHAI))
     {
-        // The withdrawals operation list is a block-body field and is not persisted in the
-        // header (only its trie root is); emit the always-empty list so Shanghai-shaped
-        // clients keep working, and the root verbatim from the header.
-        result["withdrawals"] = Json::Value(Json::arrayValue);
         // geth emits withdrawalsRoot unconditionally for Shanghai+ blocks. The engine
         // build path always sets it (finalizeEthBlockHeader uses the empty-trie root), so
         // the absent case only arises for non-engine producers — emit the canonical
         // empty-trie root to keep the response shape unconditional for the fork.
-        result["withdrawalsRoot"] = blockHeader->withdrawalsRoot()
-                                        .value_or(bcos::ledger::mpt::emptyRootHash())
-                                        .hexPrefixed();
+        result["withdrawalsRoot"] =
+            header.withdrawalsRoot().value_or(bcos::ledger::mpt::emptyRootHash()).hexPrefixed();
     }
     if (isEth && versionAtLeast(bcos::protocol::EthBlockVersion::CANCUN))
     {
-        if (auto blobGasUsed = blockHeader->blobGasUsed())
+        if (auto blobGasUsed = header.blobGasUsed())
         {
             result["blobGasUsed"] = toQuantity(*blobGasUsed);
         }
-        if (auto excessBlobGas = blockHeader->excessBlobGas())
+        if (auto excessBlobGas = header.excessBlobGas())
         {
             result["excessBlobGas"] = toQuantity(*excessBlobGas);
         }
-        if (auto beaconRoot = blockHeader->parentBeaconBlockRoot())
+        if (auto beaconRoot = header.parentBeaconBlockRoot())
         {
             result["parentBeaconBlockRoot"] = beaconRoot->hexPrefixed();
         }
     }
     if (isEth && versionAtLeast(bcos::protocol::EthBlockVersion::PRAGUE))
     {
-        if (auto requestsHash = blockHeader->requestsHash())
+        if (auto requestsHash = header.requestsHash())
         {
             result["requestsHash"] = requestsHash->hexPrefixed();
         }
@@ -132,24 +123,22 @@ void bcos::rpc::combineBlockResponse(
     {
         // OP blocks are always post-Shanghai/Prague-shaped; emit fork fields from the header
         // (op-node PayloadByHash / derivation read these via eth_getBlockByHash).
-        result["baseFeePerGas"] = toQuantity(blockHeader->baseFee().value_or(bcos::u256(0)));
-        result["withdrawals"] = Json::Value(Json::arrayValue);
-        result["withdrawalsRoot"] = blockHeader->withdrawalsRoot()
-                                        .value_or(bcos::ledger::mpt::emptyRootHash())
-                                        .hexPrefixed();
-        if (auto blobGasUsed = blockHeader->blobGasUsed())
+        result["baseFeePerGas"] = toQuantity(header.baseFee().value_or(bcos::u256(0)));
+        result["withdrawalsRoot"] =
+            header.withdrawalsRoot().value_or(bcos::ledger::mpt::emptyRootHash()).hexPrefixed();
+        if (auto blobGasUsed = header.blobGasUsed())
         {
             result["blobGasUsed"] = toQuantity(*blobGasUsed);
         }
-        if (auto excessBlobGas = blockHeader->excessBlobGas())
+        if (auto excessBlobGas = header.excessBlobGas())
         {
             result["excessBlobGas"] = toQuantity(*excessBlobGas);
         }
-        if (auto beaconRoot = blockHeader->parentBeaconBlockRoot())
+        if (auto beaconRoot = header.parentBeaconBlockRoot())
         {
             result["parentBeaconBlockRoot"] = beaconRoot->hexPrefixed();
         }
-        if (auto requestsHash = blockHeader->requestsHash())
+        if (auto requestsHash = header.requestsHash())
         {
             result["requestsHash"] = requestsHash->hexPrefixed();
         }
@@ -158,16 +147,41 @@ void bcos::rpc::combineBlockResponse(
     {
         // Native FISCO-BCOS blocks keep their pre-existing Ethereum-compatible mock shape.
         result["baseFeePerGas"] = "0x0";
-        result["withdrawals"] = Json::Value(Json::arrayValue);
         // empty withdrawals trie root hash
         result["withdrawalsRoot"] = crypto::HashType().hexPrefixed();
         result["blobGasUsed"] = "0x0";
         result["excessBlobGas"] = "0x0";
         result["parentBeaconBlockRoot"] = crypto::HashType().hexPrefixed();
     }
+    return blockHash;
+}
+}  // namespace
+
+void combineBlockHeaderResponse(Json::Value& result, const bcos::protocol::BlockHeader& header)
+{
+    formatHeader(result, header, header.logsBloom());
+}
+
+void combineBlockResponse(Json::Value& result, const bcos::protocol::Block& block, bool fullTxs)
+{
+    auto header = block.blockHeader();
+    auto const ethVersion = header->ethBlockVersion();
+    auto const isFisco = ethVersion == bcos::protocol::EthBlockVersion::NON_ETH &&
+                         !bcos::protocol::isOpEthereumBlock(*header);
+    // Native FISCO blocks store the bloom on the block rather than the header.
+    auto const blockHash =
+        formatHeader(result, *header, isFisco ? block.logsBloom() : header->logsBloom());
+    result["totalDifficulty"] = "0x0";
+    result["size"] = toQuantity(block.size());
+    if (result.isMember("withdrawalsRoot"))
+    {
+        // The header carries only the withdrawals trie root.
+        result["withdrawals"] = Json::Value(Json::arrayValue);
+    }
 
     if (fullTxs)
     {
+        auto const blockNumber = header->number();
         Json::Value txList = Json::arrayValue;
         for (auto [index, tx] : ::ranges::views::enumerate(block.transactions()))
         {
@@ -188,3 +202,4 @@ void bcos::rpc::combineBlockResponse(
     }
     result["uncles"] = Json::Value(Json::arrayValue);
 }
+}  // namespace bcos::rpc
