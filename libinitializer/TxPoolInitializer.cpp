@@ -53,7 +53,6 @@ TxPoolInitializer::TxPoolInitializer(bcos::tool::NodeConfig::Ptr _nodeConfig,
     auto ioThreadCount = m_nodeConfig->ioThreadCount();
     m_txpool = m_txpoolFactory->createTxPool(_ioContext, m_ioServicePool, ioThreadCount,
         ioThreadCount, m_nodeConfig->txsExpirationTime());
-    m_txpool->setCheckBlockLimit(m_nodeConfig->checkBlockLimit());
     m_txpool->setPreStoreBackpressureEnabled(m_nodeConfig->preStoreBackpressureEnabled());
     m_txpool->setPreStoreMaxInflight(m_nodeConfig->preStoreMaxInflight());
     if (m_nodeConfig->enableSendTxByTree())

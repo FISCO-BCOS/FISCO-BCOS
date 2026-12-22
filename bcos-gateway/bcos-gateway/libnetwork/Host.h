@@ -141,8 +141,6 @@ public:
     // threads that carry consensus-message delivery.
     void postTeardown(std::function<void()> f);
 
-    void setEnableSslVerify(bool _enableSSLVerify);
-
     // FIB-184: caps on concurrent inbound sessions to bound memory under TLS connect/close
     // churn. With no cap, an authenticated peer can open sessions faster than they tear down
     // and exhaust the heap (each session allocates a recv buffer). GatewayFactory now plumbs the
@@ -336,8 +334,6 @@ protected:
 
     std::string m_listenHost;
     uint16_t m_listenPort = 0;
-    // enable ssl verify or not
-    bool m_enableSSLVerify = true;
 
     std::function<void(NetworkException, P2PInfo const&, std::shared_ptr<SessionFace>)>
         m_connectionHandler;

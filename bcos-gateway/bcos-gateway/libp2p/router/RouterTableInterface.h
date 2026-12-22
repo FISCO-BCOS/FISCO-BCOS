@@ -76,6 +76,7 @@ public:
     virtual std::string const& nodeID() const = 0;
     virtual void setUnreachableDistance(int _unreachableDistance) = 0;
     virtual std::string getNextHop(std::string const& _nodeID) = 0;
+    virtual bool isReachable(std::string const& _nodeID) const = 0;
     virtual std::set<std::string> getAllReachableNode() = 0;
 
     virtual void encode(bcos::bytes& _encodedData) = 0;
