@@ -33,6 +33,7 @@ using bcos::codec::rlp::RlpResult;
 using bcos::devp2p::detail::genericError;
 using bcos::devp2p::detail::take;
 using bcos::devp2p::detail::takeListPayload;
+using bcos::devp2p::detail::takeRawItem;
 
 namespace
 {
@@ -74,33 +75,14 @@ bcos::bytes rlpList(std::vector<bcos::bytes> const& _items)
     return out;
 }
 
-// --- decode helpers (non-throwing; the shared take* item extractors and
-// genericError live in bcos-devp2p/RlpTake.h — these are the eth-specific ones) ---
-// Extracts one COMPLETE RLP element (prefix + payload) as opaque bytes. Unlike
-// take<bcos::bytes> (which only accepts RLP strings), this handles list elements too —
-// required for BlockHeaders entries (headers are RLP lists), BlockBodies
-// transactions (legacy txs are RLP lists) and withdrawals (RLP lists).
-RlpResult<bcos::bytes> takeRlpItem(bcos::bytesRef& _view)
-{
-    size_t const originalSize = _view.size();
-    RLP_TRY(auto header, bcos::codec::rlp::tryDecodeHeader(_view));
-    // tryDecodeHeader consumed the item prefix; rebuild prefix + payload.
-    size_t const prefixLen = originalSize - _view.size();
-    size_t const payloadLen = header.payloadLength;
-    bcos::byte const* begin = _view.data() - static_cast<std::ptrdiff_t>(prefixLen);
-    bcos::bytes out(begin, begin + prefixLen + payloadLen);
-    _view = bcos::bytesRef(_view.data() + payloadLen, _view.size() - payloadLen);
-    return out;
-}
-
 // Extracts one complete EIP-2718 transaction as opaque bytes. In an eth
 // BlockBodies transactions list each transaction is one RLP element:
-//   - legacy tx: an RLP list (0xc0..), taken whole via takeRlpItem
+//   - legacy tx: an RLP list (0xc0..), taken whole via takeRawItem
 //   - typed tx:  an RLP string (0x80..0xbf) whose CONTENT is 0xNN || rlp(payload)
 //     (the RLP serializer wraps the opaque typed bytes in a string); decode the
 //     string so only 0xNN||payload is returned
 //   - a bare 0xNN (< 0x80, only outside an RLP list) followed by rlp(payload)
-// A plain takeRlpItem on a typed tx would keep the string prefix (and treat
+// A plain takeRawItem on a typed tx would keep the string prefix (and treat
 // 0xNN as a one-byte integer) and misalign the payload.
 RlpResult<bcos::bytes> takeTx(bcos::bytesRef& _view)
 {
@@ -117,7 +99,7 @@ RlpResult<bcos::bytes> takeTx(bcos::bytesRef& _view)
     if (_view[0] >= 0xc0)
     {
         // Legacy transaction: a standalone RLP list (0xc0..).
-        return takeRlpItem(_view);
+        return takeRawItem(_view);
     }
     // Typed transaction: 0xNN || rlp(payload). Type byte 0x01..0x7f.
     if (_view[0] == 0)
@@ -126,10 +108,11 @@ RlpResult<bcos::bytes> takeTx(bcos::bytesRef& _view)
     }
     bcos::byte const type = _view[0];
     _view = bcos::bytesRef(_view.data() + 1, _view.size() - 1);
-    RLP_TRY(auto payload, takeRlpItem(_view));
+    RLP_TRY(auto payload, takeRawItem(_view));
     payload.insert(payload.begin(), type);
     return payload;
 }
+}  // namespace
 
 // forkid = [forkHash(4 bytes), next]
 RlpResult<ForkId> takeForkId(bcos::bytesRef& _view)
@@ -148,22 +131,24 @@ RlpResult<ForkId> takeForkId(bcos::bytesRef& _view)
     RLP_TRY(forkId.next, take<uint64_t>(items));
     return forkId;
 }
-}  // namespace
+
+bcos::bytes encodeForkId(ForkId const& _forkId)
+{
+    bcos::bytes forkHash(4, 0);
+    forkHash[0] = static_cast<bcos::byte>((_forkId.hash >> 24) & 0xff);
+    forkHash[1] = static_cast<bcos::byte>((_forkId.hash >> 16) & 0xff);
+    forkHash[2] = static_cast<bcos::byte>((_forkId.hash >> 8) & 0xff);
+    forkHash[3] = static_cast<bcos::byte>(_forkId.hash & 0xff);
+
+    return rlpList({rlpItem(bcos::ref(forkHash)), rlpItem(_forkId.next)});
+}
 
 // ---------------------------------------------------------------------------
 // Status
 // ---------------------------------------------------------------------------
 bcos::bytes encodeStatus(StatusMessage const& _msg)
 {
-    bcos::bytes forkHash(4, 0);
-    forkHash[0] = static_cast<bcos::byte>((_msg.forkId.hash >> 24) & 0xff);
-    forkHash[1] = static_cast<bcos::byte>((_msg.forkId.hash >> 16) & 0xff);
-    forkHash[2] = static_cast<bcos::byte>((_msg.forkId.hash >> 8) & 0xff);
-    forkHash[3] = static_cast<bcos::byte>(_msg.forkId.hash & 0xff);
-
-    auto forkIdItem = rlpList(
-        {rlpItem(bytesConstRef(forkHash.data(), forkHash.size())), rlpItem(_msg.forkId.next)});
-
+    auto forkIdItem = encodeForkId(_msg.forkId);
     if (_msg.eip7642)
     {
         // eth/69+ (EIP-7642): [version, networkId, genesis, forkid, earliest, latest, latestHash]
@@ -296,7 +281,7 @@ RlpResult<BlockHeadersMessage> decodeBlockHeaders(bytesConstRef _data)
     RLP_TRY(auto headers, takeListPayload(items, "eth: expected an RLP list"));
     while (!headers.empty())
     {
-        RLP_TRY(auto header, takeRlpItem(headers));
+        RLP_TRY(auto header, takeRawItem(headers));
         msg.headers.push_back(std::move(header));
     }
     return msg;
@@ -405,7 +390,7 @@ RlpResult<BlockBodiesMessage> decodeBlockBodies(bytesConstRef _data)
         RLP_TRY(auto uncles, takeListPayload(bodyItems, "eth: expected an RLP list"));
         while (!uncles.empty())
         {
-            RLP_TRY(auto uncle, takeRlpItem(uncles));
+            RLP_TRY(auto uncle, takeRawItem(uncles));
             body.uncles.push_back(std::move(uncle));
         }
         // Shanghai+ bodies carry a third list of withdrawals.
@@ -415,7 +400,7 @@ RlpResult<BlockBodiesMessage> decodeBlockBodies(bytesConstRef _data)
             body.withdrawals = std::vector<bcos::bytes>{};
             while (!withdrawals.empty())
             {
-                RLP_TRY(auto withdrawal, takeRlpItem(withdrawals));
+                RLP_TRY(auto withdrawal, takeRawItem(withdrawals));
                 body.withdrawals->push_back(std::move(withdrawal));
             }
         }
