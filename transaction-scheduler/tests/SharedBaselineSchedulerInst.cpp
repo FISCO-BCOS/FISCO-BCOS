@@ -1,8 +1,8 @@
 // Explicit instantiations of the test-suite BaselineScheduler specializations — the
 // single TU in this binary that pays for instantiating the scheduler implementation:
-//   1. the shared-mock specialization (SharedBaselineSchedulerMock.h), used by
-//      testBaselineScheduler / FIB101 / TestExecuteStateRootRegression /
-//      TestEthCallHistory / TestMPTSchedulerWiring;
+//   1. the shared-mock specializations (FIFO and versioned storage,
+//      SharedBaselineSchedulerMock.h), used by testBaselineScheduler / FIB101 /
+//      TestExecuteStateRootRegression / TestEthCallHistory / TestMPTSchedulerWiring;
 //   2. the FullChainFixture specialization (extern template declared in
 //      FullChainFixture.h), used by the MPT genesis / L1-upgrade / smoke tests.
 // Keep in sync with the extern template declarations in those two headers.
@@ -19,6 +19,9 @@
 namespace bcos::scheduler_v1
 {
 template class BaselineScheduler<test::sharedmock::SharedMultiLayerStorage,
+    test::sharedmock::SharedMockExecutor, test::sharedmock::SharedMockScheduler,
+    ledger::LedgerInterface>;
+template class BaselineScheduler<test::sharedmock::SharedVersionedMultiLayerStorage,
     test::sharedmock::SharedMockExecutor, test::sharedmock::SharedMockScheduler,
     ledger::LedgerInterface>;
 template class BaselineScheduler<test::fullchain::FCMultiLayerStorage, test::fullchain::FCExecutor,

@@ -60,7 +60,8 @@ public:
     /// has landed on disk and BEFORE lastCommittedBlockNumber advances, so the delta the
     /// observer sees is exactly the persisted state. Runs on the commit path — implementations
     /// must not throw and must not block on slow work.
-    virtual void onCommit(bcos::protocol::BlockNumber blockNumber, MPTDeltaLayer const& delta) = 0;
+    virtual void onCommit(
+        bcos::protocol::BlockNumber blockNumber, MPTDeltaLayer const& delta) noexcept = 0;
 
     /// Pre-commit counterpart of onCommit: called inside the commit coroutine BEFORE the block's
     /// storage layers merge, and returns the deletions of expired node rows, landing in the
@@ -111,8 +112,8 @@ protected:
 class NoopCommitObserver : public CommitObserver
 {
 public:
-    void onCommit(
-        bcos::protocol::BlockNumber /*blockNumber*/, MPTDeltaLayer const& /*delta*/) override
+    void onCommit(bcos::protocol::BlockNumber /*blockNumber*/,
+        MPTDeltaLayer const& /*delta*/) noexcept override
     {}
 };
 

@@ -28,7 +28,7 @@
 #include "bcos-framework/protocol/Transaction.h"
 #include "bcos-framework/storage/Entry.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
-#include "bcos-framework/storage2/MultiLayerStorage.h"
+#include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-framework/txpool/TxPoolInterface.h"
 #include "bcos-ledger/LedgerMethods.h"
 #include "bcos-tars-protocol/protocol/BlockFactoryImpl.h"
@@ -56,8 +56,8 @@
 // Everything lives in an anonymous namespace (unity-build friendly). The storage stack,
 // mock executor / scheduler and the getLedgerConfig stub are the SHARED test mocks
 // (SharedBaselineSchedulerMock.h): the old WritingMockScheduler's per-block row writes
-// became SharedMockScheduler::m_everyBlockRows, and the whole-suite BaselineScheduler
-// instantiation happens once in SharedBaselineSchedulerInst.cpp.
+// became SharedMockScheduler::m_everyBlockRows, and the FIFO/versioned BaselineScheduler
+// instantiations happen once in SharedBaselineSchedulerInst.cpp.
 namespace
 {
 using namespace bcos;
@@ -67,7 +67,6 @@ using namespace bcos::scheduler_v1;
 
 using bcos::test::sharedmock::SharedBackendStorage;
 using bcos::test::sharedmock::SharedCheckpointBackend;
-using bcos::test::sharedmock::SharedMultiLayerStorage;
 
 struct StateRow
 {
@@ -95,6 +94,7 @@ task::Task<ledger::Features> emptyFeaturesTask()
     co_return ledger::Features{};
 }
 
+template <class Storage>
 class StateRootRegressionFixture
 {
 public:
@@ -240,46 +240,47 @@ public:
     bcos::test::sharedmock::SharedMockScheduler mockScheduler;
     fakeit::Mock<ledger::LedgerInterface> mockLedger;
     fakeit::Mock<txpool::TxPoolInterface> mockTxPool;
-    SharedMultiLayerStorage multiLayerStorage;
+    Storage multiLayerStorage;
     bcos::test::sharedmock::SharedMockExecutor mockExecutor;
     // Resets the shared g_stubFeatures at fixture teardown (SharedBaselineSchedulerMock.h).
     bcos::test::sharedmock::ScopedStubFeatures m_featuresGuard;
-    bcos::test::sharedmock::SharedBaselineScheduler baselineScheduler;
+    bcos::test::sharedmock::SharedBaselineSchedulerFor<Storage> baselineScheduler;
 };
 
-BOOST_FIXTURE_TEST_SUITE(TestExecuteStateRootRegression, StateRootRegressionFixture)
+BOOST_AUTO_TEST_SUITE(TestExecuteStateRootRegression)
 
 // The regression pin: a block whose execution writes state must produce a
 // non-zero header stateRoot, equal to the independently computed XOR oracle.
 // With the #5215 reroute in place this fails with stateRoot == 0x0.
-BOOST_AUTO_TEST_CASE(executedStateRootMatchesXorOracle)
+BOOST_FIXTURE_TEST_CASE_TEMPLATE(executedStateRootMatchesXorOracle, Storage,
+    bcos::test::sharedmock::SharedStorageTypes, StateRootRegressionFixture<Storage>)
 {
-    auto executedHeader = executeOneBlock(500);
+    auto executedHeader = this->executeOneBlock(500);
 
     BOOST_CHECK_NE(executedHeader->stateRoot(), h256{});
-    BOOST_CHECK_EQUAL(executedHeader->stateRoot(), expectedStateRoot());
+    BOOST_CHECK_EQUAL(executedHeader->stateRoot(), this->expectedStateRoot());
 }
 
 // The layering pin: execute writes stay in the view's mutable layer until
 // commit merges them into the backend. With the #5215 reroute, the rows are
 // visible in the backend right after execute — i.e. a discarded proposal
 // would already have dirtied the backend.
-BOOST_AUTO_TEST_CASE(executeWritesStayInViewUntilCommit)
+BOOST_FIXTURE_TEST_CASE_TEMPLATE(executeWritesStayInViewUntilCommit, Storage,
+    bcos::test::sharedmock::SharedStorageTypes, StateRootRegressionFixture<Storage>)
 {
-    auto executedHeader = executeOneBlock(600);
+    auto executedHeader = this->executeOneBlock(600);
 
     // Before commit: rows are NOT in the backend...
     for (const auto& row : stateRows)
     {
         auto backendValue =
-            task::syncWait(storage2::readOne(backendStorage, StateKey{row.table, row.key}));
+            task::syncWait(storage2::readOne(this->backendStorage, StateKey{row.table, row.key}));
         BOOST_CHECK_MESSAGE(!backendValue,
             std::string("row leaked into backend before commit: ").append(row.table));
     }
-    // ...but ARE readable through a fork of the multi-layer storage (they live
-    // in the pushed execution layer).
+    // ...but ARE readable through the scheduler-owned pending execution view.
     task::syncWait([&]() -> task::Task<void> {
-        auto view = multiLayerStorage.fork();
+        auto view = this->baselineScheduler.pendingView();
         for (const auto& row : stateRows)
         {
             auto viewValue = co_await storage2::readOne(view, StateKey{row.table, row.key});
@@ -291,7 +292,7 @@ BOOST_AUTO_TEST_CASE(executeWritesStayInViewUntilCommit)
 
     Error::Ptr commitError;
     ledger::LedgerConfig::Ptr ledgerConfig;
-    baselineScheduler.commitBlock(
+    this->baselineScheduler.commitBlock(
         executedHeader, [&](Error::Ptr error, ledger::LedgerConfig::Ptr config) {
             commitError = std::move(error);
             ledgerConfig = std::move(config);
@@ -303,7 +304,7 @@ BOOST_AUTO_TEST_CASE(executeWritesStayInViewUntilCommit)
     for (const auto& row : stateRows)
     {
         auto backendValue =
-            task::syncWait(storage2::readOne(backendStorage, StateKey{row.table, row.key}));
+            task::syncWait(storage2::readOne(this->backendStorage, StateKey{row.table, row.key}));
         BOOST_REQUIRE_MESSAGE(
             backendValue, std::string("row missing from backend after commit: ").append(row.table));
         BOOST_CHECK_EQUAL(std::string(backendValue->get()), std::string(row.value));

@@ -25,6 +25,7 @@
  */
 
 #include "SharedBaselineSchedulerMock.h"
+#include "StorageTreeTestUtils.h"
 #include "TrivialCheckpointStorage.h"
 #include "bcos-crypto/hash/Keccak256.h"
 #include "bcos-framework/ledger/Features.h"
@@ -32,7 +33,7 @@
 #include "bcos-framework/ledger/LedgerTypeDef.h"
 #include "bcos-framework/storage/Entry.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
-#include "bcos-framework/storage2/MultiLayerStorage.h"
+#include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-framework/txpool/TxPoolInterface.h"
 #include "bcos-ledger/LedgerMethods.h"
 #include "bcos-ledger/mpt/CommitObserver.h"
@@ -59,10 +60,9 @@
 
 // Everything in an anonymous namespace (unity-build friendly). The storage stack and the
 // mock executor / scheduler / getLedgerConfig stub are the SHARED test mocks
-// (SharedBaselineSchedulerMock.h): one BaselineScheduler specialization serves all the
-// scheduler tests, so the whole-suite instantiation happens once in
-// SharedBaselineSchedulerInst.cpp instead of once per TU. The MW aliases below just keep
-// this file's existing names pointing at the shared types.
+// (SharedBaselineSchedulerMock.h): the FIFO and versioned BaselineScheduler specializations
+// are instantiated once in SharedBaselineSchedulerInst.cpp instead of once per TU. The MW
+// aliases below just keep this file's existing names pointing at the shared types.
 namespace
 {
 using namespace bcos;
@@ -75,7 +75,7 @@ using MWMutableStorage = bcos::test::sharedmock::SharedMutableStorage;
 // "/mpt/" StateKey rows there is nothing MPT-specific left for a backend to implement.
 using MWBackendStorage = bcos::test::sharedmock::SharedBackendStorage;
 using MWCheckpointBackend = bcos::test::sharedmock::SharedCheckpointBackend;
-using MWMultiLayerStorage = bcos::test::sharedmock::SharedMultiLayerStorage;
+using MWVersionedMultiLayerStorage = bcos::test::sharedmock::SharedVersionedMultiLayerStorage;
 
 /// Read one trie-node row from the backend under its ordinary StateKey.
 std::optional<bcos::bytes> backendNode(MWBackendStorage& backend, h256 const& hash)
@@ -147,8 +147,8 @@ struct MWProbeObserver : public bcos::ledger::mpt::CommitObserver
     MWBackendStorage* m_backend{};
     std::vector<Record> m_records;
 
-    void onCommit(
-        protocol::BlockNumber blockNumber, bcos::ledger::mpt::MPTDeltaLayer const& delta) override
+    void onCommit(protocol::BlockNumber blockNumber,
+        bcos::ledger::mpt::MPTDeltaLayer const& delta) noexcept override
     {
         bool allVisible = true;
         for (auto const& [hash, rlp] : delta.newNodes)
@@ -168,6 +168,7 @@ struct MWProbeObserver : public bcos::ledger::mpt::CommitObserver
     }
 };
 
+template <class Storage>
 class MPTWiringFixture
 {
 public:
@@ -256,6 +257,10 @@ public:
         auto blockHeader = block->blockHeader();
         blockHeader->setNumber(number);
         blockHeader->setVersion(blockVersion);
+        if (lastExecutedHeader)
+        {
+            blockHeader->setParentInfo({lastExecutedHeader->number(), lastExecutedHeader->hash()});
+        }
         blockHeader->calculateHash(*hashImpl);
         // Ethereum-lane blocks must carry an EIP-2718 transaction: finishExecute commits the
         // txsRoot over the wire bytes (calculateEthereumTransactionRoot), which throws on a
@@ -279,6 +284,10 @@ public:
                 execError = std::move(error);
                 executedHeader = std::move(header);
             });
+        if (!execError && executedHeader)
+        {
+            lastExecutedHeader = executedHeader;
+        }
         return {std::move(execError), std::move(executedHeader)};
     }
 
@@ -308,7 +317,7 @@ public:
     /// i.e. including the pending (executed, not yet committed) layers.
     std::optional<storage::Entry> headerRowInView(protocol::BlockNumber number)
     {
-        auto view = multiLayerStorage.fork();
+        auto view = baselineScheduler.pendingView();
         view.newMutable();
         return task::syncWait(storage2::readOne(
             view, StateKey{ledger::SYS_NUMBER_2_BLOCK_HEADER, std::to_string(number)}));
@@ -408,77 +417,82 @@ public:
     crypto::Hash::Ptr hashImpl = std::make_shared<crypto::Keccak256>();
 
     std::map<protocol::BlockNumber, std::vector<MWRowOp>> plan;
+    protocol::BlockHeader::Ptr lastExecutedHeader;
     bcos::test::sharedmock::SharedMockScheduler mockScheduler;
     fakeit::Mock<ledger::LedgerInterface> mockLedger;
     fakeit::Mock<txpool::TxPoolInterface> mockTxPool;
-    MWMultiLayerStorage multiLayerStorage;
+    Storage multiLayerStorage;
     bcos::test::sharedmock::SharedMockExecutor mockExecutor;
     std::shared_ptr<MWProbeObserver> observer;
     // Resets the shared g_stubFeatures / g_stubExecutorVersion at fixture teardown
     // (SharedBaselineSchedulerMock.h).
     bcos::test::sharedmock::ScopedStubFeatures m_featuresGuard;
-    bcos::test::sharedmock::SharedBaselineScheduler baselineScheduler;
+    bcos::test::sharedmock::SharedBaselineSchedulerFor<Storage> baselineScheduler;
 };
 
-BOOST_FIXTURE_TEST_SUITE(TestMPTSchedulerWiring, MPTWiringFixture)
+using VersionedMPTWiringFixture =
+    MPTWiringFixture<bcos::test::sharedmock::SharedVersionedMultiLayerStorage>;
+
+BOOST_FIXTURE_TEST_SUITE(TestMPTSchedulerWiring, VersionedMPTWiringFixture)
 
 // (a) Scenario-A transition: with feature_mpt_state_root activated at block 500, block 500
 // itself still commits the legacy XOR root (strictly-greater boundary), block 501 commits an
 // MPT root pinned against the commitTrie oracle, and block 502 — whose parent root resolves
 // via block 501's committed header in the backend (the restart path) — extends the trie
 // incrementally, including a storage-slot write that exercises the two-level trie build.
-BOOST_AUTO_TEST_CASE(scenarioATransition)
+BOOST_FIXTURE_TEST_CASE_TEMPLATE(scenarioATransition, Storage,
+    bcos::test::sharedmock::SharedStorageTypes, MPTWiringFixture<Storage>)
 {
     namespace mpt = bcos::ledger::mpt;
-    useScenarioA(500);
+    this->useScenarioA(500);
 
-    auto const addressA = makeAddress(0xAA);
-    auto const addressB = makeAddress(0xBB);
+    auto const addressA = this->makeAddress(0xAA);
+    auto const addressB = this->makeAddress(0xBB);
     auto const tableA = bcos::ledger::account::hexAccountTableName(addressA);
     auto const tableB = bcos::ledger::account::hexAccountTableName(addressB);
 
     // Block 500 (activation block, XOR): A gets balance + nonce.
-    plan[500] = {{tableA, "balance", "1000000"}, {tableA, "nonce", "1"}};
+    this->plan[500] = {{tableA, "balance", "1000000"}, {tableA, "nonce", "1"}};
     // Block 501 (first MPT block): B first-touch, balance + nonce.
-    plan[501] = {{tableB, "balance", "7"}, {tableB, "nonce", "3"}};
+    this->plan[501] = {{tableB, "balance", "7"}, {tableB, "nonce", "3"}};
     // Block 502: A first-touch in the MPT — balance overwritten, nonce inherited from the
     // FLAT state (written back in the XOR era), plus one storage slot.
     h256 slot{};
     slot.data()[31] = 0x01;
     std::string slotValueRaw(32, '\0');
     slotValueRaw[31] = 0x2A;
-    plan[502] = {{tableA, "balance", "42"},
+    this->plan[502] = {{tableA, "balance", "42"},
         {tableA, std::string(reinterpret_cast<char const*>(slot.data()), h256::SIZE),
             slotValueRaw}};
 
     // --- block 500: XOR root, no MPT delta, observer silent.
-    auto header500 = executeOneBlock(500);
+    auto header500 = this->executeOneBlock(500);
     BOOST_CHECK_NE(header500->stateRoot(), h256{});
-    BOOST_CHECK_EQUAL(header500->stateRoot(), xorOracle(plan[500]));
-    commitOneBlock(header500);
-    BOOST_CHECK_EQUAL(backendNodeCount(backendStorage), 0);
-    BOOST_CHECK(observer->m_records.empty());
+    BOOST_CHECK_EQUAL(header500->stateRoot(), this->xorOracle(this->plan[500]));
+    this->commitOneBlock(header500);
+    BOOST_CHECK_EQUAL(backendNodeCount(this->backendStorage), 0);
+    BOOST_CHECK(this->observer->m_records.empty());
 
     // --- block 501: MPT root over {B}.
-    auto header501 = executeOneBlock(501);
+    auto header501 = this->executeOneBlock(501);
     mpt::Account accountB;
     accountB.balance = 7;
     accountB.nonce = 3;
-    BOOST_CHECK_EQUAL(header501->stateRoot(), mptOracle({{addressB, accountB}}));
-    commitOneBlock(header501);
-    BOOST_CHECK_GT(backendNodeCount(backendStorage), 0);
+    BOOST_CHECK_EQUAL(header501->stateRoot(), this->mptOracle({{addressB, accountB}}));
+    this->commitOneBlock(header501);
+    BOOST_CHECK_GT(backendNodeCount(this->backendStorage), 0);
 
     // --- block 502: parent root read from block 501's committed header in the backend
     // (no pending layer can serve it after the commit), trie extended to {A, B}.
-    auto header502 = executeOneBlock(502);
+    auto header502 = this->executeOneBlock(502);
     mpt::Account accountA;
     accountA.balance = 42;
     accountA.nonce = 1;  // from the flat rows block 500 wrote — first-touch metadata read
     accountA.storageRoot =
-        storageTrieOracle({{slot, bcos::bytes(slotValueRaw.begin(), slotValueRaw.end())}});
+        this->storageTrieOracle({{slot, bcos::bytes(slotValueRaw.begin(), slotValueRaw.end())}});
     BOOST_CHECK_EQUAL(
-        header502->stateRoot(), mptOracle({{addressA, accountA}, {addressB, accountB}}));
-    commitOneBlock(header502);
+        header502->stateRoot(), this->mptOracle({{addressA, accountA}, {addressB, accountB}}));
+    this->commitOneBlock(header502);
 }
 
 // (c) Pipeline visibility: two MPT blocks execute back-to-back with NO commit in between.
@@ -486,68 +500,69 @@ BOOST_AUTO_TEST_CASE(scenarioATransition)
 // its parent root (501's executed header, written by finishExecute) through its forked
 // view's immutable layer chain (fork() carries 501's mutable layer, node and header rows
 // included) — the backend holds zero node rows throughout.
-BOOST_AUTO_TEST_CASE(pipelineVisibility)
+BOOST_FIXTURE_TEST_CASE_TEMPLATE(pipelineVisibility, Storage,
+    bcos::test::sharedmock::SharedStorageTypes, MPTWiringFixture<Storage>)
 {
     namespace mpt = bcos::ledger::mpt;
-    useScenarioA(500);
+    this->useScenarioA(500);
 
-    auto const addressA = makeAddress(0xA1);
-    auto const addressB = makeAddress(0xB2);
-    plan[500] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "5"}};
-    plan[501] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "11"}};
-    plan[502] = {{bcos::ledger::account::hexAccountTableName(addressB), "balance", "13"}};
+    auto const addressA = this->makeAddress(0xA1);
+    auto const addressB = this->makeAddress(0xB2);
+    this->plan[500] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "5"}};
+    this->plan[501] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "11"}};
+    this->plan[502] = {{bcos::ledger::account::hexAccountTableName(addressB), "balance", "13"}};
 
-    auto header500 = executeOneBlock(500);  // XOR
-    commitOneBlock(header500);
+    auto header500 = this->executeOneBlock(500);  // XOR
+    this->commitOneBlock(header500);
 
-    auto header501 = executeOneBlock(501);  // MPT, stays pending
-    auto header502 = executeOneBlock(502);  // MPT, must read 501's pending nodes
+    auto header501 = this->executeOneBlock(501);  // MPT, stays pending
+    auto header502 = this->executeOneBlock(502);  // MPT, must read 501's pending nodes
 
     // Nothing committed: 502's reads came from 501's layer in the view chain.
-    BOOST_CHECK_EQUAL(backendNodeCount(backendStorage), 0);
+    BOOST_CHECK_EQUAL(backendNodeCount(this->backendStorage), 0);
 
     mpt::Account accountA;
     accountA.balance = 11;
     mpt::Account accountB;
     accountB.balance = 13;
-    BOOST_CHECK_EQUAL(header501->stateRoot(), mptOracle({{addressA, accountA}}));
+    BOOST_CHECK_EQUAL(header501->stateRoot(), this->mptOracle({{addressA, accountA}}));
     BOOST_CHECK_EQUAL(
-        header502->stateRoot(), mptOracle({{addressA, accountA}, {addressB, accountB}}));
+        header502->stateRoot(), this->mptOracle({{addressA, accountA}, {addressB, accountB}}));
 
     // Both commit cleanly afterwards.
-    commitOneBlock(header501);
-    commitOneBlock(header502);
-    BOOST_CHECK_GT(backendNodeCount(backendStorage), 0);
+    this->commitOneBlock(header501);
+    this->commitOneBlock(header502);
+    BOOST_CHECK_GT(backendNodeCount(this->backendStorage), 0);
 }
 
 // (c) negative control: the SAME build succeeds through a view forked AFTER block 501's
-// pushView (its immutable chain carries 501's node rows) and fails loudly with the
+// attach (its immutable chain carries 501's node rows) and fails loudly with the
 // missing-node invariant through a view forked BEFORE it (no immutable chain to resolve the
 // parent trie from) — proving the pipeline visibility above really comes from the view's
 // layer chain, not from some other channel.
-BOOST_AUTO_TEST_CASE(pipelineVisibilityNegativeControl)
+BOOST_FIXTURE_TEST_CASE_TEMPLATE(pipelineVisibilityNegativeControl, Storage,
+    bcos::test::sharedmock::SharedStorageTypes, MPTWiringFixture<Storage>)
 {
     namespace mpt = bcos::ledger::mpt;
-    useScenarioA(500);
+    this->useScenarioA(500);
 
-    auto const addressA = makeAddress(0xA7);
-    auto const addressB = makeAddress(0xB8);
-    plan[500] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "5"}};
-    plan[501] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "11"}};
+    auto const addressA = this->makeAddress(0xA7);
+    auto const addressB = this->makeAddress(0xB8);
+    this->plan[500] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "5"}};
+    this->plan[501] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "11"}};
 
-    auto header500 = executeOneBlock(500);  // XOR
-    commitOneBlock(header500);
+    auto header500 = this->executeOneBlock(500);  // XOR
+    this->commitOneBlock(header500);
 
-    // Forked BEFORE block 501 executes: fork() snapshots the layer list at call time, so
-    // this view will never see 501's mutable layer.
-    auto staleView = multiLayerStorage.fork();
+    // Captured BEFORE block 501 executes: this pending-view snapshot will never see its layer.
+    auto staleView = this->baselineScheduler.pendingView();
     staleView.newMutable();
 
-    auto header501 = executeOneBlock(501);  // MPT, stays pending — nodes only in its layer
-    BOOST_CHECK_EQUAL(backendNodeCount(backendStorage), 0);
+    auto header501 = this->executeOneBlock(501);  // MPT, stays pending — nodes only in its layer
+    BOOST_CHECK_EQUAL(backendNodeCount(this->backendStorage), 0);
 
-    // Forked AFTER pushView: carries 501's layer.
-    auto freshView = multiLayerStorage.fork();
+    // A fresh pending view carries 501's layer.
+    auto freshView = this->baselineScheduler.pendingView();
     freshView.newMutable();
 
     // The candidate next-block delta, written identically into both views' mutable layers.
@@ -565,20 +580,21 @@ BOOST_AUTO_TEST_CASE(pipelineVisibilityNegativeControl)
 
     // GREEN: the view whose immutable chain carries 501's node rows resolves the parent trie.
     {
-        ViewNodeStorage<MWMultiLayerStorage::ViewType> nodeStorage(freshView);
+        ViewNodeStorage<typename Storage::ViewType> nodeStorage(freshView);
         auto delta = task::syncWait(mpt::buildAndCollect(
             nodeStorage, parentRoot, freshView, false, ledger::account::AddressTableMode::Hex));
         mpt::Account accountA;
         accountA.balance = 11;
         mpt::Account accountB;
         accountB.balance = 13;
-        BOOST_CHECK_EQUAL(delta.stateRoot, mptOracle({{addressA, accountA}, {addressB, accountB}}));
+        BOOST_CHECK_EQUAL(
+            delta.stateRoot, this->mptOracle({{addressA, accountA}, {addressB, accountB}}));
     }
 
     // RED: the same build over the stale view — 501's nodes are unreachable, so the trie
     // walk must fail with the missing-node invariant, never silently rebuild from empty.
     {
-        ViewNodeStorage<MWMultiLayerStorage::ViewType> nodeStorage(staleView);
+        ViewNodeStorage<typename Storage::ViewType> nodeStorage(staleView);
         BOOST_CHECK_THROW(task::syncWait(mpt::buildAndCollect(nodeStorage, parentRoot, staleView,
                               false, ledger::account::AddressTableMode::Hex)),
             mpt::MPTInvariantViolation);
@@ -589,32 +605,33 @@ BOOST_AUTO_TEST_CASE(pipelineVisibilityNegativeControl)
 // from the backend under its ordinary "/mpt/" StateKey byte-for-byte (asserted twice: inside
 // the observer AT callback time — the timing contract — and post-hoc); before commit, nothing
 // reaches the backend. XOR blocks never fire the observer.
-BOOST_AUTO_TEST_CASE(commitAtomicityAndObserverTiming)
+BOOST_FIXTURE_TEST_CASE_TEMPLATE(commitAtomicityAndObserverTiming, Storage,
+    bcos::test::sharedmock::SharedStorageTypes, MPTWiringFixture<Storage>)
 {
     namespace mpt = bcos::ledger::mpt;
-    useScenarioA(500);
+    this->useScenarioA(500);
 
-    auto const addressA = makeAddress(0xC3);
-    plan[500] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "9"}};
-    plan[501] = {{bcos::ledger::account::hexAccountTableName(addressA), "nonce", "2"}};
+    auto const addressA = this->makeAddress(0xC3);
+    this->plan[500] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "9"}};
+    this->plan[501] = {{bcos::ledger::account::hexAccountTableName(addressA), "nonce", "2"}};
 
-    auto header500 = executeOneBlock(500);  // XOR
-    commitOneBlock(header500);
-    BOOST_CHECK(observer->m_records.empty());  // XOR block: observer NOT fired
+    auto header500 = this->executeOneBlock(500);  // XOR
+    this->commitOneBlock(header500);
+    BOOST_CHECK(this->observer->m_records.empty());  // XOR block: observer NOT fired
 
-    auto header501 = executeOneBlock(501);  // MPT
+    auto header501 = this->executeOneBlock(501);  // MPT
     // (amended d) Executed but uncommitted: the node rows live only in the block's pending
     // mutable layer; zero "/mpt/" rows have reached the backend. NOTE: BaselineScheduler
     // exposes no proposal-drop / view-change clearing of m_results today (reset() is a no-op,
     // m_results only shrinks via commit-side pop_back), so "rollback" coverage here is
     // exactly this: nothing reaches disk before commit.
-    BOOST_CHECK_EQUAL(backendNodeCount(backendStorage), 0);
-    BOOST_CHECK(observer->m_records.empty());
+    BOOST_CHECK_EQUAL(backendNodeCount(this->backendStorage), 0);
+    BOOST_CHECK(this->observer->m_records.empty());
 
-    commitOneBlock(header501);
+    this->commitOneBlock(header501);
 
-    BOOST_REQUIRE_EQUAL(observer->m_records.size(), 1);
-    auto const& record = observer->m_records.front();
+    BOOST_REQUIRE_EQUAL(this->observer->m_records.size(), 1);
+    auto const& record = this->observer->m_records.front();
     BOOST_CHECK_EQUAL(record.blockNumber, 501);
     BOOST_CHECK_EQUAL(record.stateRoot, header501->stateRoot());
     BOOST_CHECK_GT(record.newNodeCount, 0);
@@ -623,7 +640,7 @@ BOOST_AUTO_TEST_CASE(commitAtomicityAndObserverTiming)
     // Post-hoc: every delta node readable from the backend under its digest, bytes equal.
     for (auto const& [hash, rlp] : record.delta.newNodes)
     {
-        auto stored = backendNode(backendStorage, hash);
+        auto stored = backendNode(this->backendStorage, hash);
         BOOST_REQUIRE_MESSAGE(stored.has_value(), "node missing from backend: " + hash.hex());
         BOOST_CHECK(*stored == rlp);
     }
@@ -635,36 +652,38 @@ BOOST_AUTO_TEST_CASE(commitAtomicityAndObserverTiming)
 // cleanly. Part 2 (separate case below): a parent header carrying a root whose nodes do not
 // exist must fail the execute loudly — proving the header value is actually consumed, not
 // silently defaulted.
-BOOST_AUTO_TEST_CASE(scenarioBParentFromLedgerHeader)
+BOOST_FIXTURE_TEST_CASE_TEMPLATE(scenarioBParentFromLedgerHeader, Storage,
+    bcos::test::sharedmock::SharedStorageTypes, MPTWiringFixture<Storage>)
 {
     namespace mpt = bcos::ledger::mpt;
-    useScenarioB();
+    this->useScenarioB();
 
-    writeHeaderToBackend(makeExecutedShapeHeader(499, mpt::emptyRootHash()));
+    this->writeHeaderToBackend(this->makeExecutedShapeHeader(499, mpt::emptyRootHash()));
 
-    auto const addressA = makeAddress(0xD4);
-    plan[500] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "21"}};
+    auto const addressA = this->makeAddress(0xD4);
+    this->plan[500] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "21"}};
 
-    auto header500 = executeOneBlock(500);
+    auto header500 = this->executeOneBlock(500);
     mpt::Account accountA;
     accountA.balance = 21;
-    BOOST_CHECK_EQUAL(header500->stateRoot(), mptOracle({{addressA, accountA}}));
+    BOOST_CHECK_EQUAL(header500->stateRoot(), this->mptOracle({{addressA, accountA}}));
 }
 
-BOOST_AUTO_TEST_CASE(scenarioBBogusParentRootFailsLoud)
+BOOST_FIXTURE_TEST_CASE_TEMPLATE(scenarioBBogusParentRootFailsLoud, Storage,
+    bcos::test::sharedmock::SharedStorageTypes, MPTWiringFixture<Storage>)
 {
     namespace mpt = bcos::ledger::mpt;
-    useScenarioB();
+    this->useScenarioB();
 
     h256 bogusRoot;
     bogusRoot.data()[0] = 0xDE;
     bogusRoot.data()[1] = 0xAD;
-    writeHeaderToBackend(makeExecutedShapeHeader(499, bogusRoot));
+    this->writeHeaderToBackend(this->makeExecutedShapeHeader(499, bogusRoot));
 
-    auto const addressA = makeAddress(0xE5);
-    plan[500] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "1"}};
+    auto const addressA = this->makeAddress(0xE5);
+    this->plan[500] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "1"}};
 
-    auto [error, header] = executeBlockRaw(500);
+    auto [error, header] = this->executeBlockRaw(500);
     BOOST_REQUIRE(error);
     BOOST_CHECK(!header);
 }
@@ -672,15 +691,16 @@ BOOST_AUTO_TEST_CASE(scenarioBBogusParentRootFailsLoud)
 // Fail-loud negative: an MPT parent whose header is nowhere (no pending layer, no backend
 // row) must surface getBlockData's NotFoundBlockHeader as an execute error — never a silent
 // rebuild from the empty trie.
-BOOST_AUTO_TEST_CASE(mptParentHeaderMissingFailsLoud)
+BOOST_FIXTURE_TEST_CASE_TEMPLATE(mptParentHeaderMissingFailsLoud, Storage,
+    bcos::test::sharedmock::SharedStorageTypes, MPTWiringFixture<Storage>)
 {
     namespace mpt = bcos::ledger::mpt;
-    useScenarioB();
+    this->useScenarioB();
 
-    auto const addressA = makeAddress(0xE8);
-    plan[500] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "2"}};
+    auto const addressA = this->makeAddress(0xE8);
+    this->plan[500] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "2"}};
 
-    auto [error, header] = executeBlockRaw(500);
+    auto [error, header] = this->executeBlockRaw(500);
     BOOST_REQUIRE(error);
     BOOST_CHECK(!header);
     BOOST_CHECK(error->errorMessage().find("NotFoundBlockHeader") != std::string::npos);
@@ -688,25 +708,26 @@ BOOST_AUTO_TEST_CASE(mptParentHeaderMissingFailsLoud)
 
 // The execute-time header row (unsigned encoding, written by finishExecute into the block's
 // layer) and commit's prewrite row (signed encoding) share the same key. The backend must end
-// with the prewrite version: mergeBackStorage merges the block's layer BEFORE the extra
-// storages, so within the one WriteBatch the prewrite write wins. This ordering is what lets
-// finishExecute publish headers early without ever leaking an unsigned header to disk.
+// with the prewrite version: finalization merges the block's layers in attach order,
+// so within the one WriteBatch the prewrite write wins. This ordering is what lets finishExecute
+// publish headers early without ever leaking an unsigned header to disk.
 BOOST_AUTO_TEST_CASE(commitPrewriteOverwritesExecuteTimeHeaderRow)
 {
-    auto view = multiLayerStorage.fork();
+    auto view = multiLayerStorage.finalizedView();
     view.newMutable();
     StateKey const key{ledger::SYS_NUMBER_2_BLOCK_HEADER, "7"};
     storage::Entry executedVersion;
     executedVersion.set("executed-unsigned");
     task::syncWait(storage2::writeOne(mutableStorage(view), key, std::move(executedVersion)));
-    multiLayerStorage.pushView(std::move(view));
+    auto const nodeId = bcos::test::attachTreeLayer(multiLayerStorage, view);
 
     MWMutableStorage prewrite;
     storage::Entry signedVersion;
     signedVersion.set("committed-signed");
     task::syncWait(storage2::writeOne(prewrite, key, std::move(signedVersion)));
 
-    task::syncWait(multiLayerStorage.mergeBackStorage(prewrite));
+    multiLayerStorage.appendLayer(nodeId, std::make_shared<MWMutableStorage>(std::move(prewrite)));
+    task::syncWait(multiLayerStorage.finalizeUpTo(nodeId));
 
     auto entry = task::syncWait(storage2::readOne(backendStorage, key));
     BOOST_REQUIRE(entry);
@@ -719,9 +740,9 @@ BOOST_AUTO_TEST_CASE(commitPrewriteOverwritesExecuteTimeHeaderRow)
 // one at a time), so pin both here rather than let the batch read ship unexercised.
 BOOST_AUTO_TEST_CASE(viewNodeStorageBatchReadWrite)
 {
-    auto view = multiLayerStorage.fork();
+    auto view = multiLayerStorage.finalizedView();
     view.newMutable();
-    ViewNodeStorage<MWMultiLayerStorage::ViewType> nodeStorage(view);
+    ViewNodeStorage<MWVersionedMultiLayerStorage::ViewType> nodeStorage(view);
 
     h256 hashA;
     hashA[0] = 0xA1;
@@ -760,27 +781,28 @@ BOOST_AUTO_TEST_CASE(viewNodeStorageBatchReadWrite)
 // XOR block's header is never read that way (buildMPTStateRoot takes the empty-trie arm when
 // the parent did not build an MPT), and publishing it would put an extra row in every legacy
 // chain's execute path.
-BOOST_AUTO_TEST_CASE(executeTimeHeaderRowOnlyForMPTBlocks)
+BOOST_FIXTURE_TEST_CASE_TEMPLATE(executeTimeHeaderRowOnlyForMPTBlocks, Storage,
+    bcos::test::sharedmock::SharedStorageTypes, MPTWiringFixture<Storage>)
 {
     namespace mpt = bcos::ledger::mpt;
-    useScenarioA(500);
+    this->useScenarioA(500);
 
-    auto const address = makeAddress(0xD4);
-    plan[500] = {{bcos::ledger::account::hexAccountTableName(address), "balance", "3"}};
-    plan[501] = {{bcos::ledger::account::hexAccountTableName(address), "balance", "4"}};
+    auto const address = this->makeAddress(0xD4);
+    this->plan[500] = {{bcos::ledger::account::hexAccountTableName(address), "balance", "3"}};
+    this->plan[501] = {{bcos::ledger::account::hexAccountTableName(address), "balance", "4"}};
 
     // Block 500 is the activation block itself: XOR root, so no header row.
-    auto header500 = executeOneBlock(500);
-    BOOST_CHECK(!headerRowInView(500));
-    commitOneBlock(header500);
+    auto header500 = this->executeOneBlock(500);
+    BOOST_CHECK(!this->headerRowInView(500));
+    this->commitOneBlock(header500);
 
     // Block 501 builds an MPT: its header must be readable from the pending layer, and it must
     // be the EXECUTED header (the stateRoot block 502's build will start from).
-    auto header501 = executeOneBlock(501);
-    auto row = headerRowInView(501);
+    auto header501 = this->executeOneBlock(501);
+    auto row = this->headerRowInView(501);
     BOOST_REQUIRE(row);
     auto field = row->get();
-    auto decoded = blockHeaderFactory->createBlockHeader(
+    auto decoded = this->blockHeaderFactory->createBlockHeader(
         bcos::bytesConstRef(reinterpret_cast<bcos::byte const*>(field.data()), field.size()));
     BOOST_CHECK_EQUAL(decoded->number(), 501);
     BOOST_CHECK_EQUAL(decoded->stateRoot(), header501->stateRoot());
@@ -792,75 +814,79 @@ BOOST_AUTO_TEST_CASE(executeTimeHeaderRowOnlyForMPTBlocks)
 // deploy header (its own gasUsed, hash, empty sealer/parentInfo) would REPLACE the chain's
 // genesis header on disk. Scenario B is the case that matters: block 0 does take the MPT arm
 // there, so only the explicit number()!=0 guard keeps the row out.
-BOOST_AUTO_TEST_CASE(genesisBlockPublishesNoExecuteTimeHeader)
+BOOST_FIXTURE_TEST_CASE_TEMPLATE(genesisBlockPublishesNoExecuteTimeHeader, Storage,
+    bcos::test::sharedmock::SharedStorageTypes, MPTWiringFixture<Storage>)
 {
     namespace mpt = bcos::ledger::mpt;
-    useScenarioB();
+    this->useScenarioB();
 
-    auto const address = makeAddress(0xE2);
-    plan[0] = {{bcos::ledger::account::hexAccountTableName(address), "balance", "1"}};
+    auto const address = this->makeAddress(0xE2);
+    this->plan[0] = {{bcos::ledger::account::hexAccountTableName(address), "balance", "1"}};
 
-    auto header0 = executeOneBlock(0);
+    auto header0 = this->executeOneBlock(0);
     // The block really went down the MPT arm (an XOR root here would make the test vacuous).
-    BOOST_CHECK_EQUAL(header0->stateRoot(), mptOracle({{address, [] {
-                                                            mpt::Account account;
-                                                            account.balance = 1;
-                                                            return account;
-                                                        }()}}));
-    BOOST_CHECK(!headerRowInView(0));
+    BOOST_CHECK_EQUAL(header0->stateRoot(), this->mptOracle({{address, [] {
+                                                                  mpt::Account account;
+                                                                  account.balance = 1;
+                                                                  return account;
+                                                              }()}}));
+    BOOST_CHECK(!this->headerRowInView(0));
 }
 
 // Guard: a stray row under the reserved "/mpt/" table in the block's TOP delta layer must be
 // skipped by the build's account scan — parseAccountTable only accepts the account-table
 // shapes ("/apps/<40-hex>", "/s/<20 raw bytes>") — never classified as an account, and must
 // not perturb the state root.
-BOOST_AUTO_TEST_CASE(strayMptRowIsNotAnAccount)
+BOOST_FIXTURE_TEST_CASE_TEMPLATE(strayMptRowIsNotAnAccount, Storage,
+    bcos::test::sharedmock::SharedStorageTypes, MPTWiringFixture<Storage>)
 {
     namespace mpt = bcos::ledger::mpt;
     BOOST_CHECK(!mpt::parseAccountTable(storage2::kMPTTable).has_value());
 
-    useScenarioA(500);
-    auto const addressA = makeAddress(0xC9);
-    plan[500] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "9"}};
+    this->useScenarioA(500);
+    auto const addressA = this->makeAddress(0xC9);
+    this->plan[500] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "9"}};
 
     h256 strayHash;
     strayHash.data()[0] = 0x5A;
     std::string const strayKey(reinterpret_cast<char const*>(strayHash.data()), h256::SIZE);
-    plan[501] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "10"},
+    this->plan[501] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "10"},
         {std::string(storage2::kMPTTable), strayKey, "not-a-real-node"}};
 
-    auto header500 = executeOneBlock(500);  // XOR
-    commitOneBlock(header500);
+    auto header500 = this->executeOneBlock(500);  // XOR
+    this->commitOneBlock(header500);
 
     // Must not throw UnknownAccountRowField, and the root reflects ONLY the account row.
-    auto header501 = executeOneBlock(501);
+    auto header501 = this->executeOneBlock(501);
     mpt::Account accountA;
     accountA.balance = 10;
-    BOOST_CHECK_EQUAL(header501->stateRoot(), mptOracle({{addressA, accountA}}));
-    commitOneBlock(header501);
+    BOOST_CHECK_EQUAL(header501->stateRoot(), this->mptOracle({{addressA, accountA}}));
+    this->commitOneBlock(header501);
 }
 
 // (f) No-fallback policy: a delta shape buildAndCollect rejects (a core-field row logically
 // deleted outside a tombstone) surfaces as an execute ERROR — never as a block that silently
 // fell back to the XOR root.
-BOOST_AUTO_TEST_CASE(buildFailureNoXorFallback)
+BOOST_FIXTURE_TEST_CASE_TEMPLATE(buildFailureNoXorFallback, Storage,
+    bcos::test::sharedmock::SharedStorageTypes, MPTWiringFixture<Storage>)
 {
     namespace mpt = bcos::ledger::mpt;
-    useScenarioA(500);
+    this->useScenarioA(500);
 
-    auto const addressA = makeAddress(0xF6);
-    plan[500] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "8"}};
+    auto const addressA = this->makeAddress(0xF6);
+    this->plan[500] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", "8"}};
     // Lone deletion of a core-field row: not a tombstone (nonce/codeHash not deleted).
-    plan[501] = {{bcos::ledger::account::hexAccountTableName(addressA), "balance", std::nullopt}};
+    this->plan[501] = {
+        {bcos::ledger::account::hexAccountTableName(addressA), "balance", std::nullopt}};
 
-    auto header500 = executeOneBlock(500);  // XOR
-    commitOneBlock(header500);
+    auto header500 = this->executeOneBlock(500);  // XOR
+    this->commitOneBlock(header500);
 
-    auto [error, header] = executeBlockRaw(501);
+    auto [error, header] = this->executeBlockRaw(501);
     BOOST_REQUIRE(error);
     BOOST_CHECK(!header);  // no header => no XOR-rooted block escaped
     BOOST_CHECK(error->errorMessage().find("tombstone") != std::string::npos);
-    BOOST_CHECK_EQUAL(backendNodeCount(backendStorage), 0);
+    BOOST_CHECK_EQUAL(backendNodeCount(this->backendStorage), 0);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

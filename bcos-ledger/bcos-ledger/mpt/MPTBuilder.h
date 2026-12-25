@@ -431,12 +431,11 @@ bcos::task::Task<void> finalizeAccount(BuildContext<Storage>& context, bcos::Add
 ///
 ///                        Wiring note for the caller (PR-14b/PR-18): do NOT expect to obtain this
 ///                        by forking at commit time. coExecuteBlock builds exactly such a view
-///                        (BaselineScheduler.h:355-356) but hands its mutable layer to the
-///                        storage stack via pushView before commit runs, and coCommitBlock forks
-///                        nothing. A bare fork() there has no mutable layer at all
-///                        (NotExistsMutableStorageError); fork() + newMutable() yields an EMPTY
-///                        one, which is worse — the scan finds nothing, accountChanges stays
-///                        empty, commitTrie short-circuits to priorRoot and the MPT silently
+///                        (BaselineScheduler.h:355-356) and retains that layer in its pending
+///                        execution results for finalization. A bare fork() there has no mutable
+///                        layer at all (NotExistsMutableStorageError); fork() + newMutable() yields
+///                        an EMPTY one, which is worse — the scan finds nothing, accountChanges
+///                        stays empty, commitTrie short-circuits to priorRoot and the MPT silently
 ///                        stops advancing.
 /// @param l2Mode          scenario B (Ethereum-compatible chain): a KNOWN BCOS extension row in
 ///                        the delta throws UnexpectedBCOSFieldInL2; scenario A skips it.
