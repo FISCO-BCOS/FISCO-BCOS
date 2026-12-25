@@ -136,21 +136,32 @@ private:
         protocol::ConstTransactionsPtr m_transactions;
         std::vector<protocol::TransactionReceipt::Ptr> m_receipts;
         protocol::BlockHeader::Ptr m_executedBlockHeader;
+        bcos::crypto::HashType m_blockHash{};
+        bcos::crypto::HashType m_parentHash{};
         protocol::Block::Ptr m_block;
         bool m_sysBlock{};
         /// Engaged when the block was executed with an MPT state root (shouldBuildMPT).
         /// CommitObserver payload ONLY: coCommitBlock hands the whole delta to the observer
         /// after the merge lands. Nothing else reads it — node PERSISTENCE goes through the
-        /// block's mutable layer into mergeBackStorage as ordinary state rows
+        /// block's mutable layer into the finalized backend as ordinary state rows
         /// (MPTNodeStorage.h), and the NEXT block reads its parent root from the published
         /// header row, not from here (buildMPTStateRoot), so this field is not a channel any
         /// consensus-path data flows through.
         std::optional<ledger::mpt::MPTDeltaLayer> m_mptDelta;
+        std::shared_ptr<typename MultiLayerStorage::MutableStorage> m_state;
         /// elapsed ms of this block's execution; the commit-time BlockStat prints it
         int64_t m_executeMs{-1};
     };
     std::deque<std::shared_ptr<ExecuteResult>> m_results;
     std::mutex m_resultsMutex;
+
+
+    // Test-only failpoint; empty in production. Regression tests install a throwing hook
+    // to force the result-enqueue step to fail before any tree node is attached.
+    std::function<void()> m_testBeforeResultEnqueueHook;
+    // Test-only failpoint; empty in production. Regression tests use it to finalize a
+    // competing branch between execution and the versioned root/attach decision.
+    std::function<void()> m_testBeforeRootInitializeHook;
 
     /// Post-commit hook over each MPT block's node delta — the pathdb pruning seam
     /// (CommitObserver.h). Defaults to the no-op observer; replaced via setMPTCommitObserver.
@@ -247,7 +258,35 @@ private:
     task::Task<std::tuple<Error::Ptr, ledger::LedgerConfig::Ptr>> coCommitBlock(
         protocol::BlockHeader::Ptr header);
 
+
+    struct PendingExecutionView
+    {
+        std::optional<bcos::h256> parent;
+        typename MultiLayerStorage::ViewType view;
+        std::optional<uint64_t> generation;
+        std::optional<bcos::h256> root;
+        bool rootInitialized{false};
+    };
+    PendingExecutionView pendingViewWithParent(bool makeMutable = false);
+
 public:
+    /// Read the scheduler-owned pending execution chain.
+    typename MultiLayerStorage::ViewType pendingView(bool makeMutable = false);
+
+    /// Test-only failpoint invoked just before a pending execution result is enqueued.
+    void setTestBeforeResultEnqueueHook(std::function<void()> hook)
+    {
+        m_testBeforeResultEnqueueHook = std::move(hook);
+    }
+
+    /// Test-only failpoint invoked after execution and before the versioned root/attach
+    /// decision. Another writer can use it to finalize a competing branch while the execution
+    /// result is still in flight.
+    void setTestBeforeRootInitializeHook(std::function<void()> hook)
+    {
+        m_testBeforeRootInitializeHook = std::move(hook);
+    }
+
     BaselineScheduler(MultiLayerStorage& multiLayerStorage, SchedulerImpl& schedulerImpl,
         Executor& executor, protocol::BlockFactory& blockFactory, Ledger& ledger,
         txpool::TxPoolInterface& txPool,

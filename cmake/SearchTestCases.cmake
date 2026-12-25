@@ -28,7 +28,7 @@ function(config_test_cases TEST_ARGS SOURCES TEST_BINARY_PATH EXCLUDE_SUITES WOR
             set(_WORKING_DIRECTORY "${WORKING_DIRECTORY}")
         endif()
         foreach(test_raw ${test_list_raw})
-            string(REGEX REPLACE ".*TEST_(SUITE|CASE)\\(([^ ,\\)]*).*" "\\1 \\2" test ${test_raw})
+            string(REGEX REPLACE ".*TEST_(SUITE|CASE_TEMPLATE|CASE)\\(([^ ,\\)]*).*" "\\1 \\2" test ${test_raw})
 
             #skip disabled
             if (";${EXCLUDE_SUITES};" MATCHES ";${TestSuite};")
@@ -57,6 +57,23 @@ function(config_test_cases TEST_ARGS SOURCES TEST_BINARY_PATH EXCLUDE_SUITES WOR
                         add_test(NAME ${TestName} WORKING_DIRECTORY ${_WORKING_DIRECTORY} COMMAND ${TEST_BINARY_PATH} ${TestArgs})
                         set_tests_properties(${TestName} PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
                     endif()
+                endif()
+            elseif(test MATCHES "^CASE_TEMPLATE .*")
+                if(NOT FASTCTEST)
+                    # Boost template cases register as name<T>, so the CTest filter keeps
+                    # the wildcard to run every instantiation under one CTest entry.
+                    string(SUBSTRING ${test} 14 -1 TestCase)
+                    if(NOT TestSuitePath STREQUAL "")
+                        string(SUBSTRING ${TestSuitePath} 1 -1 TestSuitePathFixed)
+                    else()
+                        set(TestSuitePathFixed "")
+                    endif()
+                    set(_TestArgs ${TEST_ARGS})
+                    separate_arguments(_TestArgs)
+                    set(TestName "${TestSuitePathFixed}/${TestCase}")
+                    set(TestArgs -t "${TestSuitePathFixed}/${TestCase}*" -- ${_TestArgs})
+                    add_test(NAME ${TestName} WORKING_DIRECTORY ${_WORKING_DIRECTORY} COMMAND ${TEST_BINARY_PATH} ${TestArgs})
+                    set_tests_properties(${TestName} PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
                 endif()
             elseif(test MATCHES "^CASE .*")
                 if(NOT FASTCTEST)

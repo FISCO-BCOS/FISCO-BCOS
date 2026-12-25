@@ -19,10 +19,9 @@
  * BaselineScheduler::coCommitBlock funnels EVERYTHING a block commit persists
  * through exactly one backend merge: prewriteBlockToBuffer collects the ledger
  * rows (header, hash mappings, nonces, tx metadata) into prewriteStorage, and
- * mergeBackStorage(prewriteStorage) (BaselineScheduler.h) folds the block's
- * mutable layer PLUS that buffer into the backend via a single
- * storage2::merge(m_latestBackend, backStorage, extraStorages...)
- * (MultiLayerStorage.h, non-cache arm). MPT trie-node rows need no extra path:
+ * finalizeUpTo(blockHash) (BaselineScheduler.h) folds the block's
+ * mutable layer PLUS that buffer into a finalized delta, then performs one
+ * storage2::merge(m_latestBackend, finalizedDelta). MPT trie-node rows need no extra path:
  * they were written into the same mutable layer at execute time as ordinary
  * "/mpt/" state rows (MPTNodeStorage.h).
  *
@@ -39,7 +38,7 @@
  *
  * The counting backend intercepts the merge by shadowing MemoryStorage's
  * variadic `merge` member — storage2::merge is a member-function-first CPO
- * (Storage.h `Merge`), so the derived overload is what mergeBackStorage hits.
+ * (Storage.h `Merge`), so the derived overload is what mergeFinalized hits.
  *
  * Everything lives in an anonymous namespace with SB-prefixed storage types so
  * this TU's getLedgerConfig tag_invoke stub cannot collide with the other
@@ -55,6 +54,7 @@
 #include "bcos-framework/storage/Entry.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
 #include "bcos-framework/storage2/MultiLayerStorage.h"
+#include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-framework/txpool/TxPoolInterface.h"
 #include "bcos-ledger/LedgerMethods.h"
 #include "bcos-ledger/mpt/Classify.h"
@@ -68,13 +68,16 @@
 #include "bcos-task/Immediate.h"
 #include "bcos-transaction-scheduler/BaselineScheduler-tpp.h"
 #include <boost/lexical_cast.hpp>
+#include <boost/mpl/list.hpp>
 #include <boost/test/unit_test.hpp>
 #include <algorithm>
 #include <fakeit.hpp>
 #include <map>
 #include <optional>
 #include <ranges>
+#include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "bcos-protocol/TransactionSubmitResultFactoryImpl.h"
@@ -90,10 +93,10 @@ using SBMutableStorage = memory_storage::MemoryStorage<StateKey, StateValue,
     memory_storage::Attribute(memory_storage::ORDERED | memory_storage::LOGICAL_DELETION)>;
 
 /// Backend that counts merge calls and records, per call, every key the merge
-/// lands — the block's mutable layer and all extra storages (prewriteStorage).
+/// lands — the finalized delta contains the block's state and ledger prewrite rows.
 /// storage2::merge dispatches to the member function (Storage.h `Merge` CPO), so
 /// shadowing MemoryStorage's variadic merge intercepts exactly the call
-/// MultiLayerStorage::mergeBackStorage makes on m_latestBackend; all other
+/// VersionedMultiLayerStorage::mergeFinalized makes on m_latestBackend; all other
 /// storage2 CPOs keep hitting the inherited MemoryStorage members. A distinct
 /// type (not an alias) also anchors this TU's getLedgerConfig tag_invoke stub
 /// for ADL through the ViewType — same reasoning as TestMPTSchedulerWiring.
@@ -107,11 +110,17 @@ struct SBCountingBackend
         std::hash<StateKey>>;
 
     size_t m_mergeCalls = 0;
+    size_t failNextMerge = 0;
     std::vector<std::vector<StateKey>> m_mergedKeySets;  // one key list per merge call
 
     template <class... FromStorages>
     task::Immediate<void> merge(FromStorages&... fromStorages)
     {
+        if (failNextMerge > 0)
+        {
+            --failNextMerge;
+            throw std::runtime_error("injected merge failure");
+        }
         std::vector<StateKey> keys;
         (collectKeys(fromStorages, keys), ...);
         ++m_mergeCalls;
@@ -134,7 +143,12 @@ private:
 };
 
 using SBCheckpointBackend = TrivialCheckpointStorage<StateKey, StateValue, SBCountingBackend>;
-using SBMultiLayerStorage = MultiLayerStorage<SBMutableStorage, void, SBCheckpointBackend>;
+using SBFifoMultiLayerStorage = MultiLayerStorage<SBMutableStorage, void, SBCheckpointBackend>;
+using SBVersionedMultiLayerStorage =
+    VersionedMultiLayerStorage<SBMutableStorage, void, SBCheckpointBackend>;
+using SBStorageTypes = boost::mpl::list<SBFifoMultiLayerStorage, SBVersionedMultiLayerStorage>;
+static_assert(
+    std::is_same_v<SBFifoMultiLayerStorage::ViewType, SBVersionedMultiLayerStorage::ViewType>);
 
 bool keySetContains(std::vector<StateKey> const& keys, std::string_view table, std::string_view key)
 {
@@ -224,7 +238,7 @@ ledger::Features g_sbFeatures{};
 
 [[maybe_unused]] task::Immediate<void> tag_invoke(
     ledger::tag_t<bcos::ledger::getLedgerConfig> /*unused*/,
-    SBMultiLayerStorage::ViewType& /*storage*/, bcos::ledger::LedgerConfig& ledgerConfig,
+    SBFifoMultiLayerStorage::ViewType& /*storage*/, bcos::ledger::LedgerConfig& ledgerConfig,
     protocol::BlockNumber /*blockNumber*/, protocol::BlockFactory& /*blockFactory*/)
 {
     ledgerConfig.setFeatures(g_sbFeatures);
@@ -244,6 +258,7 @@ task::Task<ledger::Features> emptyFeaturesTaskSB()
     co_return ledger::Features{};
 }
 
+template <class Storage>
 class CommitSingleBatchFixture
 {
 public:
@@ -351,6 +366,10 @@ public:
         auto blockHeader = block->blockHeader();
         blockHeader->setNumber(number);
         blockHeader->setVersion(blockVersion);
+        if (lastExecutedHeader)
+        {
+            blockHeader->setParentInfo({lastExecutedHeader->number(), lastExecutedHeader->hash()});
+        }
         blockHeader->calculateHash(*hashImpl);
         bytes input;
         block->appendTransaction(transactionFactory->createTransaction(
@@ -366,6 +385,7 @@ public:
         BOOST_REQUIRE_MESSAGE(
             !execError, "executeBlock failed: " + (execError ? execError->errorMessage() : ""));
         BOOST_REQUIRE(executedHeader);
+        lastExecutedHeader = executedHeader;
         return executedHeader;
     }
 
@@ -419,19 +439,19 @@ public:
     std::shared_ptr<protocol::TransactionSubmitResultFactoryImpl> transactionSubmitResultFactory;
 
     crypto::Hash::Ptr hashImpl = std::make_shared<crypto::Keccak256>();
+    protocol::BlockHeader::Ptr lastExecutedHeader;
 
     std::map<protocol::BlockNumber, std::vector<SBRow>> plan;
     SBWritingScheduler mockScheduler;
     fakeit::Mock<ledger::LedgerInterface> mockLedger;
     fakeit::Mock<txpool::TxPoolInterface> mockTxPool;
-    SBMultiLayerStorage multiLayerStorage;
+    Storage multiLayerStorage;
     SBExecutor mockExecutor;
-    BaselineScheduler<decltype(multiLayerStorage), SBExecutor, SBWritingScheduler,
-        ledger::LedgerInterface>
+    BaselineScheduler<Storage, SBExecutor, SBWritingScheduler, ledger::LedgerInterface>
         baselineScheduler;
 };
 
-BOOST_FIXTURE_TEST_SUITE(TestCommitSingleBatch, CommitSingleBatchFixture)
+BOOST_AUTO_TEST_SUITE(TestCommitSingleBatch)
 
 // (a)+(b)+(d) Flat (XOR-era) block: commit lands the header row, both hash index
 // rows, and every transaction-touched state row through EXACTLY ONE backend
@@ -440,43 +460,44 @@ BOOST_FIXTURE_TEST_SUITE(TestCommitSingleBatch, CommitSingleBatchFixture)
 // counter is live (the exactly-once assertion is not vacuously green) and that
 // the invariant is per-commit. Negative controls: a never-written row is absent
 // from the recorded key set, and a flat commit carries no "/mpt/" keys.
-BOOST_AUTO_TEST_CASE(flatCommitIsExactlyOneMergeWithFullKeySet)
+BOOST_FIXTURE_TEST_CASE_TEMPLATE(flatCommitIsExactlyOneMergeWithFullKeySet, Storage, SBStorageTypes,
+    CommitSingleBatchFixture<Storage>)
 {
-    plan[100] = {{"/apps/aabbccdd00112233", "balance", "1000000"},
+    this->plan[100] = {{"/apps/aabbccdd00112233", "balance", "1000000"},
         {"/apps/eeff445566778899", "code", "0x60806040526004361061"}};
-    plan[101] = {{"/apps/aabbccdd00112233", "balance", "999999"}};
+    this->plan[101] = {{"/apps/aabbccdd00112233", "balance", "999999"}};
 
-    auto header100 = executeOneBlock(100);
+    auto header100 = this->executeOneBlock(100);
 
     // (d) Executed but not committed: zero merges, zero rows in the backend.
-    BOOST_CHECK_EQUAL(backendStorage.m_mergeCalls, 0);
-    BOOST_CHECK(!backendRow("/apps/aabbccdd00112233", "balance"));
-    BOOST_CHECK(!backendRow(ledger::SYS_NUMBER_2_BLOCK_HEADER, "100"));
+    BOOST_CHECK_EQUAL(this->backendStorage.m_mergeCalls, 0);
+    BOOST_CHECK(!this->backendRow("/apps/aabbccdd00112233", "balance"));
+    BOOST_CHECK(!this->backendRow(ledger::SYS_NUMBER_2_BLOCK_HEADER, "100"));
 
-    commitOneBlock(header100);
+    this->commitOneBlock(header100);
 
     // (a) Exactly one backend merge for the whole commit.
-    BOOST_REQUIRE_EQUAL(backendStorage.m_mergeCalls, 1);
+    BOOST_REQUIRE_EQUAL(this->backendStorage.m_mergeCalls, 1);
     // (b) ...and that one merge carried the complete key set.
-    checkCommitKeySet(0, header100);
+    this->checkCommitKeySet(0, header100);
     // Negative control for (b): the recorded key set is discriminating.
     BOOST_CHECK(!keySetContains(
-        backendStorage.m_mergedKeySets[0], "/apps/aabbccdd00112233", "never_written"));
+        this->backendStorage.m_mergedKeySets[0], "/apps/aabbccdd00112233", "never_written"));
     // Negative control for the MPT case below: no trie-node rows in a flat commit.
-    BOOST_CHECK_EQUAL(mptKeyCount(backendStorage.m_mergedKeySets[0]), 0);
+    BOOST_CHECK_EQUAL(mptKeyCount(this->backendStorage.m_mergedKeySets[0]), 0);
 
     // The merged rows are really in the backend now (the wrapper forwarded).
-    auto balance = backendRow("/apps/aabbccdd00112233", "balance");
+    auto balance = this->backendRow("/apps/aabbccdd00112233", "balance");
     BOOST_REQUIRE(balance);
     BOOST_CHECK_EQUAL(std::string(balance->get()), "1000000");
-    BOOST_CHECK(backendRow(ledger::SYS_NUMBER_2_BLOCK_HEADER, "100"));
+    BOOST_CHECK(this->backendRow(ledger::SYS_NUMBER_2_BLOCK_HEADER, "100"));
 
     // Counter sensitivity: the next commit is again exactly one merge.
-    auto header101 = executeOneBlock(101);
-    BOOST_CHECK_EQUAL(backendStorage.m_mergeCalls, 1);
-    commitOneBlock(header101);
-    BOOST_REQUIRE_EQUAL(backendStorage.m_mergeCalls, 2);
-    checkCommitKeySet(1, header101);
+    auto header101 = this->executeOneBlock(101);
+    BOOST_CHECK_EQUAL(this->backendStorage.m_mergeCalls, 1);
+    this->commitOneBlock(header101);
+    BOOST_REQUIRE_EQUAL(this->backendStorage.m_mergeCalls, 2);
+    this->checkCommitKeySet(1, header101);
 }
 
 // (c) MPT block (feature_mpt_state_root active): the execute-time trie build
@@ -485,46 +506,47 @@ BOOST_AUTO_TEST_CASE(flatCommitIsExactlyOneMergeWithFullKeySet)
 // alongside the flat state rows and the ledger index rows. Before the commit no
 // "/mpt/" row exists in the backend; the activation-block (XOR) commit right
 // before is the in-test negative control (merge #0 carries none).
-BOOST_AUTO_TEST_CASE(mptCommitSingleMergeIncludesTrieNodeRows)
+BOOST_FIXTURE_TEST_CASE_TEMPLATE(mptCommitSingleMergeIncludesTrieNodeRows, Storage, SBStorageTypes,
+    CommitSingleBatchFixture<Storage>)
 {
     namespace mpt = bcos::ledger::mpt;
-    useScenarioA(500);
+    this->useScenarioA(500);
 
     auto address = Address{};
     address.data()[0] = 0xAB;
     auto const table = bcos::ledger::account::hexAccountTableName(address);
-    plan[500] = {{table, "balance", "1000000"}};  // activation block: still XOR
-    plan[501] = {{table, "balance", "42"}};       // first MPT block
+    this->plan[500] = {{table, "balance", "1000000"}};  // activation block: still XOR
+    this->plan[501] = {{table, "balance", "42"}};       // first MPT block
 
-    auto header500 = executeOneBlock(500);
-    commitOneBlock(header500);
-    BOOST_REQUIRE_EQUAL(backendStorage.m_mergeCalls, 1);
-    checkCommitKeySet(0, header500);
-    BOOST_CHECK_EQUAL(mptKeyCount(backendStorage.m_mergedKeySets[0]), 0);  // XOR: no nodes
+    auto header500 = this->executeOneBlock(500);
+    this->commitOneBlock(header500);
+    BOOST_REQUIRE_EQUAL(this->backendStorage.m_mergeCalls, 1);
+    this->checkCommitKeySet(0, header500);
+    BOOST_CHECK_EQUAL(mptKeyCount(this->backendStorage.m_mergedKeySets[0]), 0);  // XOR: no nodes
 
-    auto header501 = executeOneBlock(501);
+    auto header501 = this->executeOneBlock(501);
     // (d) MPT nodes built at execute time stay in the pending layer: still only
     // the one merge from block 500, and no "/mpt/" row reached the backend.
-    BOOST_CHECK_EQUAL(backendStorage.m_mergeCalls, 1);
+    BOOST_CHECK_EQUAL(this->backendStorage.m_mergeCalls, 1);
 
-    commitOneBlock(header501);
+    this->commitOneBlock(header501);
 
     // (a) The MPT block's commit is still exactly one backend merge...
-    BOOST_REQUIRE_EQUAL(backendStorage.m_mergeCalls, 2);
+    BOOST_REQUIRE_EQUAL(this->backendStorage.m_mergeCalls, 2);
     // (b) ...with the full flat/ledger key set...
-    checkCommitKeySet(1, header501);
+    this->checkCommitKeySet(1, header501);
     // (c) ...AND the trie-node rows riding in the same merge.
-    auto const mptRows = mptKeyCount(backendStorage.m_mergedKeySets[1]);
+    auto const mptRows = mptKeyCount(this->backendStorage.m_mergedKeySets[1]);
     BOOST_CHECK_GT(mptRows, 0);
 
     // The node rows really landed (spot-check one recorded "/mpt/" key).
-    auto const& keys = backendStorage.m_mergedKeySets[1];
+    auto const& keys = this->backendStorage.m_mergedKeySets[1];
     auto nodeKey = std::ranges::find_if(keys, [](StateKey const& stateKey) {
         return StateKeyView{stateKey}.m_table == storage2::kMPTTable;
     });
     BOOST_REQUIRE(nodeKey != keys.end());
     auto nodeView = StateKeyView{*nodeKey};
-    BOOST_CHECK(backendRow(nodeView.m_table, nodeView.m_key));
+    BOOST_CHECK(this->backendRow(nodeView.m_table, nodeView.m_key));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

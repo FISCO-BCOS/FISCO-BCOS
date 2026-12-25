@@ -33,7 +33,7 @@
  *    to r needs journals r+1..head, so the deepest supported target is head - reorgWindow.
  *  - Rollback: a read-only preflight (depth within the window, every journal present —
  *    refusing LOUDLY otherwise, never a partial rewind) then ONE MutableStorage batch
- *    merged straight into the backends via mergeToBackends: restore the oldest journaled
+ *    merged straight into the finalized backend via mergeFinalized: restore the oldest journaled
  *    value of every touched row (lowest block first wins), restore the counters, set
  *    current_number = r, and delete the rolled-back blocks' number-keyed ledger rows
  *    (number->hash, hash->number, header, txs metadata, nonces, withdrawals, journal).
@@ -54,6 +54,7 @@
  */
 #pragma once
 
+#include "StorageChainViews.h"
 #include "bcos-codec/rlp/RLPDecode.h"
 #include "bcos-codec/rlp/RLPEncode.h"
 #include "bcos-framework/ledger/LedgerTypeDef.h"
@@ -64,6 +65,7 @@
 #include "bcos-storage/KeyPrefixes.h"
 #include "bcos-task/Task.h"
 #include <boost/throw_exception.hpp>
+#include <functional>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -126,9 +128,8 @@ inline RollbackJournal decodeRollbackJournal(bcos::bytesConstRef encoded)
 /// @p view: every dirty row of the view's top mutable layer OUTSIDE the content-addressed
 /// "/mpt/" node table, plus the two ledger counters the commit's prewrite bumps outside
 /// the view. Pre-block values are batch-read from @p committed — a COMMITTED-plane view
-/// (MultiLayerStorage::forkCommitted), so in-flight layers of other blocks can never leak
-/// into the journal. The caller runs on the commit path under the commit mutex, so the
-/// committed plane is exactly the parent block's state.
+/// Read the pre-block values from the selected parent's view, which may itself include
+/// unfinalized ancestors. The caller supplies that view without the block's mutable layer.
 template <class ViewType, class CommittedStorage>
 task::Task<RollbackJournal> captureRollbackJournal(ViewType& view, CommittedStorage& committed)
 {
@@ -211,17 +212,51 @@ struct RollbackResult
 /// rolled-back range [targetNumber+1, head]).
 ///
 /// Preflight is fully read-only and refuses LOUDLY (RollbackRefused) before any write;
-/// the apply is ONE MutableStorage batch merged via mergeToBackends (no interaction with
-/// the pending-layer deque — the caller guarantees it is empty, which the serialized
-/// commit path under the verifier's commit mutex provides).
+/// the apply is ONE MutableStorage batch. FIFO merges via mergeToBackends() as before;
+/// versioned storage merges via rollbackFinalized() and publishes the new finalized root.
 ///
 /// @tparam GlobalStateStorage MultiLayerStorage-like: forkCommitted()/mergeToBackends()/
-///         MutableStorage
+///         MutableStorage (or versioned equivalents finalizedViewSnapshot/rollbackFinalized)
 template <class GlobalStateStorage>
 task::Task<RollbackResult> rollbackCommittedChain(
     GlobalStateStorage& globalStateStorage, protocol::BlockNumber targetNumber, int64_t reorgWindow)
 {
-    auto committed = globalStateStorage.forkCommitted();
+    std::optional<typename GlobalStateStorage::ViewType> committedOwned;
+    std::optional<bcos::crypto::HashType> preflightFinalized;
+    std::optional<uint64_t> preflightGeneration;
+    std::optional<bcos::crypto::HashType> targetHash;
+    if constexpr (VersionedStorage<GlobalStateStorage>)
+    {
+        if (!globalStateStorage.empty())
+        {
+            BOOST_THROW_EXCEPTION(RollbackRefused{
+                "physical rollback is unavailable while candidate nodes are present; "
+                "discard or finalize the candidates before rollback"});
+        }
+        auto snapshot = globalStateStorage.finalizedViewSnapshot();
+        if (!snapshot)
+        {
+            BOOST_THROW_EXCEPTION(
+                RollbackRefused{"finalized view is unavailable for rollback preflight"});
+        }
+        targetHash =
+            co_await ledger::getBlockHash(snapshot->view, targetNumber, ledger::fromStorage);
+        if (!targetHash)
+        {
+            BOOST_THROW_EXCEPTION(
+                RollbackRefused{"rollback target " + std::to_string(targetNumber) +
+                                " has no canonical block hash"});
+        }
+        preflightFinalized = snapshot->root;
+        preflightGeneration = snapshot->generation;
+        committedOwned.emplace(std::move(snapshot->view));
+    }
+    else
+    {
+        committedOwned.emplace(globalStateStorage.forkCommitted());
+    }
+    auto& committed = *committedOwned;
+
     auto const head = co_await ledger::getCurrentBlockNumber(committed, ledger::fromStorage);
     if (targetNumber < 0 || targetNumber >= head)
     {
@@ -283,10 +318,8 @@ task::Task<RollbackResult> rollbackCommittedChain(
         }
     }
 
-    // Delete the rolled-back blocks' number-keyed ledger rows. The hash->number row goes
-    // too (read the hash first): the Engine API's newPayload idempotence check resolves a
-    // known payload through it and would otherwise report VALID for a block the canonical
-    // chain no longer contains.
+    // Delete the rolled-back blocks' number-keyed ledger rows, including hash->number so
+    // duplicate payload lookups do not resolve rolled-back blocks.
     for (auto block = targetNumber + 1; block <= head; ++block)
     {
         auto const numberStr = std::to_string(block);
@@ -308,23 +341,27 @@ task::Task<RollbackResult> rollbackCommittedChain(
             batch, executor_v1::StateKey{ledger::SYS_BLOCK_NUMBER_2_NONCES, numberStr});
         co_await storage2::removeOne(
             batch, executor_v1::StateKey{ledger::SYS_NUMBER_2_WITHDRAWALS, numberStr});
-        // Locally built blob blocks carry a sidecar row (EthEngineService's commit);
-        // leaving it behind would let engine_getBlobsV* serve the orphaned block's
-        // blobs for this height after the reorg.
         co_await storage2::removeOne(
             batch, executor_v1::StateKey{ledger::SYS_NUMBER_2_BLOBS, numberStr});
         co_await storage2::removeOne(
             batch, executor_v1::StateKey{ledger::SYS_ROLLBACK_JOURNAL, numberStr});
     }
 
-    // The head itself.
     storage::Entry numberEntry;
     numberEntry.set(std::to_string(targetNumber));
     co_await storage2::writeOne(batch,
         executor_v1::StateKey{ledger::SYS_CURRENT_STATE, ledger::SYS_KEY_CURRENT_NUMBER},
         std::move(numberEntry));
 
-    co_await globalStateStorage.mergeToBackends(batch);
+    if constexpr (VersionedStorage<GlobalStateStorage>)
+    {
+        co_await globalStateStorage.rollbackFinalized(
+            batch, *targetHash, *preflightFinalized, *preflightGeneration);
+    }
+    else
+    {
+        co_await globalStateStorage.mergeToBackends(batch);
+    }
     co_return RollbackResult{.oldHead = head, .newHead = targetNumber};
 }
 

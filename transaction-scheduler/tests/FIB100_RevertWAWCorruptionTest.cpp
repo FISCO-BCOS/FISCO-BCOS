@@ -30,11 +30,12 @@
  * from the backend because chunk 0's write is not yet merged) from overwriting
  * chunk 0's K=1 at the Stage 7 storage merge?
  */
+#include "StorageTreeTestUtils.h"
 #include "TrivialCheckpointStorage.h"
 #include "bcos-framework/ledger/LedgerConfig.h"
 #include "bcos-framework/storage/Entry.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
-#include "bcos-framework/storage2/MultiLayerStorage.h"
+#include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-tars-protocol/protocol/BlockHeaderImpl.h"
 #include "bcos-tars-protocol/protocol/TransactionImpl.h"
@@ -120,20 +121,21 @@ BOOST_AUTO_TEST_CASE(revertedLaterChunkMustNotOverwriteEarlierWrite)
     task::syncWait([]() -> task::Task<void> {
         BackendStorage backendStorage;
         CheckpointBackend checkpointBackend(backendStorage);
-        MultiLayerStorage<MutableStorage, void, CheckpointBackend> multiLayerStorage(
+        VersionedMultiLayerStorage<MutableStorage, void, CheckpointBackend> multiLayerStorage(
             checkpointBackend);
 
         StateKey key{"t_test"sv, "K"};
 
         // Pre-existing K = 0 in a committed layer.
+        auto const initialNodeId = bcos::test::nextTreeNodeId();
         {
-            auto view1 = multiLayerStorage.fork();
+            auto view1 = multiLayerStorage.finalizedView();
             view1.newMutable();
             auto& front = mutableStorage(view1);
             storage::Entry zero;
             zero.set("0");
             co_await storage2::writeOne(front, key, std::move(zero));
-            multiLayerStorage.pushView(std::move(view1));
+            bcos::test::attachTreeLayer(multiLayerStorage, view1, initialNodeId);
         }
 
         MockRevertExecutor executor;
@@ -154,14 +156,14 @@ BOOST_AUTO_TEST_CASE(revertedLaterChunkMustNotOverwriteEarlierWrite)
         auto transactionRefs =
             transactions | std::ranges::views::transform([](auto& ptr) -> auto& { return *ptr; });
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.viewAt(initialNodeId).value();
         view.newMutable();
         ledger::LedgerConfig ledgerConfig;
         co_await scheduler.executeBlock(view, executor, blockHeader, transactionRefs, ledgerConfig);
-        multiLayerStorage.pushView(std::move(view));
+        auto const executedNodeId =
+            bcos::test::attachTreeLayer(multiLayerStorage, view, {}, initialNodeId);
 
-        // Read K through a fresh fork so all layers fall through.
-        auto readView = multiLayerStorage.fork();
+        auto readView = multiLayerStorage.viewAt(executedNodeId).value();
         auto entry = co_await storage2::readOne(readView, key);
 
         BOOST_REQUIRE_MESSAGE(entry.has_value(), "K disappeared entirely after execution");

@@ -12,8 +12,8 @@ namespace bcos::test
 {
 inline bcos::crypto::HashType nextTreeNodeId()
 {
-    static std::atomic<std::uint64_t> nextId{1};
-    return bcos::crypto::HashType(nextId.fetch_add(1));
+    static std::atomic<std::uint64_t> nextId{0x100000000ULL};
+    return bcos::crypto::HashType(bcos::crypto::HashType::ArithType(nextId.fetch_add(1)));
 }
 
 template <typename Storage, typename View>

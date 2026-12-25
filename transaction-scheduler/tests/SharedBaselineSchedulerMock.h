@@ -34,9 +34,9 @@
 // (the default 0 is the legacy lane), because tests in this binary share the one
 // global.
 //
-// The single BaselineScheduler specialization is explicitly instantiated in
-// SharedBaselineSchedulerInst.cpp; the extern template declaration at the bottom keeps
-// every consumer TU from instantiating it again.
+// Both BaselineScheduler specializations (FIFO and versioned storage) are explicitly
+// instantiated in SharedBaselineSchedulerInst.cpp; the extern template declarations at
+// the bottom keep every consumer TU from instantiating them again.
 
 #include "TrivialCheckpointStorage.h"
 #include "bcos-framework/ledger/EVMAccount.h"
@@ -47,6 +47,7 @@
 #include "bcos-framework/storage/Entry.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
 #include "bcos-framework/storage2/MultiLayerStorage.h"
+#include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-tars-protocol/protocol/TransactionImpl.h"
 #include "bcos-tars-protocol/protocol/TransactionReceiptImpl.h"
@@ -55,6 +56,7 @@
 #include "bcos-transaction-scheduler/BaselineScheduler.h"
 #include <bcos-codec/rlp/Common.h>
 #include <bcos-codec/rlp/RLPEncode.h>
+#include <boost/mpl/list.hpp>
 #include <boost/test/unit_test.hpp>
 #include <cstdint>
 #include <iterator>
@@ -63,6 +65,7 @@
 #include <optional>
 #include <ranges>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -73,7 +76,7 @@ using SharedMutableStorage =
         storage2::memory_storage::Attribute(
             storage2::memory_storage::ORDERED | storage2::memory_storage::LOGICAL_DELETION)>;
 // Behaviourally a stock flat MemoryStorage, but a DISTINCT subclass on purpose: it anchors
-// this namespace as an associated namespace of the MultiLayerStorage ViewType, which is
+// this namespace as an associated namespace of the storage ViewType, which is
 // what lets ADL find the getLedgerConfig tag_invoke stub below (an alias to MemoryStorage
 // would leave every ViewType component in bcos::storage2 and the stub would be invisible
 // to ADL — the generic LedgerMethods.h implementation would win instead).
@@ -88,6 +91,8 @@ using SharedCheckpointBackend = storage2::TrivialCheckpointStorage<executor_v1::
     executor_v1::StateValue, SharedBackendStorage>;
 using SharedMultiLayerStorage =
     storage2::MultiLayerStorage<SharedMutableStorage, void, SharedCheckpointBackend>;
+using SharedVersionedMultiLayerStorage =
+    storage2::VersionedMultiLayerStorage<SharedMutableStorage, void, SharedCheckpointBackend>;
 
 /// Superset of the per-test mock executors. Mode::Trivial reproduces the stock mock
 /// (empty receipt); the two probe modes reproduce TestEthCallHistory's HCProbeExecutor:
@@ -271,7 +276,7 @@ struct ScopedStubFeatures
 /// g_stubFeatures reproduces that: a fresh LedgerConfig already holds a default
 /// Features).
 inline task::Immediate<void> tag_invoke(ledger::tag_t<ledger::getLedgerConfig> /*unused*/,
-    SharedMultiLayerStorage::ViewType& /*storage*/, ledger::LedgerConfig& ledgerConfig,
+    SharedVersionedMultiLayerStorage::ViewType& /*storage*/, ledger::LedgerConfig& ledgerConfig,
     protocol::BlockNumber /*blockNumber*/, protocol::BlockFactory& /*blockFactory*/)
 {
     ledgerConfig.setFeatures(g_stubFeatures);
@@ -279,8 +284,21 @@ inline task::Immediate<void> tag_invoke(ledger::tag_t<ledger::getLedgerConfig> /
     return {};
 }
 
-using SharedBaselineScheduler = scheduler_v1::BaselineScheduler<SharedMultiLayerStorage,
+using SharedFifoBaselineScheduler = scheduler_v1::BaselineScheduler<SharedMultiLayerStorage,
     SharedMockExecutor, SharedMockScheduler, ledger::LedgerInterface>;
+using SharedVersionedBaselineScheduler =
+    scheduler_v1::BaselineScheduler<SharedVersionedMultiLayerStorage, SharedMockExecutor,
+        SharedMockScheduler, ledger::LedgerInterface>;
+
+template <class Storage>
+using SharedBaselineSchedulerFor =
+    std::conditional_t<std::is_same_v<Storage, SharedMultiLayerStorage>,
+        SharedFifoBaselineScheduler, SharedVersionedBaselineScheduler>;
+
+/// Storage list for tests whose assertions apply to both the production FIFO stack and the
+/// versioned candidate tree. Boost's template test case runs each case once per type.
+using SharedStorageTypes =
+    boost::mpl::list<SharedMultiLayerStorage, SharedVersionedMultiLayerStorage>;
 
 /// A minimal Web3-shaped (EIP-1559, type 0x02) filler transaction for Ethereum-lane
 /// (executor_version >= 2) blocks: finishExecute commits the txsRoot over each transaction's
@@ -347,3 +365,7 @@ inline std::shared_ptr<bcostars::protocol::TransactionImpl> makeWeb3FillerTx(
 extern template class bcos::scheduler_v1::BaselineScheduler<
     bcos::test::sharedmock::SharedMultiLayerStorage, bcos::test::sharedmock::SharedMockExecutor,
     bcos::test::sharedmock::SharedMockScheduler, bcos::ledger::LedgerInterface>;
+extern template class bcos::scheduler_v1::BaselineScheduler<
+    bcos::test::sharedmock::SharedVersionedMultiLayerStorage,
+    bcos::test::sharedmock::SharedMockExecutor, bcos::test::sharedmock::SharedMockScheduler,
+    bcos::ledger::LedgerInterface>;

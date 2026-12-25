@@ -20,8 +20,8 @@
 #include "TrivialCheckpointStorage.h"
 #include "bcos-framework/ledger/LedgerConfig.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
-#include "bcos-framework/storage2/MultiLayerStorage.h"
 #include "bcos-framework/storage2/Storage.h"
+#include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-tars-protocol/protocol/BlockHeaderImpl.h"
 #include "bcos-tars-protocol/protocol/TransactionReceiptFactoryImpl.h"
@@ -97,7 +97,7 @@ public:
     bcostars::protocol::TransactionReceiptFactoryImpl receiptFactory;
     BackendStorage backendStorage;
     CheckpointBackend checkpointBackend;
-    MultiLayerStorage<MutableStorage, void, CheckpointBackend> multiLayerStorage;
+    VersionedMultiLayerStorage<MutableStorage, void, CheckpointBackend> multiLayerStorage;
 };
 
 BOOST_FIXTURE_TEST_SUITE(FIB98_EarlyAbortTest, FIB98Fixture)
@@ -111,7 +111,7 @@ BOOST_AUTO_TEST_CASE(createContextsAbortsWhenHasRAWIsSet)
     task::syncWait([&, this]() -> task::Task<void> {
         CountingExecutor executor;
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
 
         constexpr int TX_COUNT = 50;

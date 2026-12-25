@@ -25,6 +25,7 @@
 #include "BaselineSchedulerMPTHelpers.h"
 #include "EthereumBlockVerifier.h"
 #include "HistoricalCallStorage.h"
+#include "StorageChainViews.h"
 #include "bcos-crypto/interfaces/crypto/Hash.h"
 #include "bcos-crypto/merkle/Merkle.h"
 #include "bcos-executor/src/Common.h"
@@ -54,6 +55,7 @@
 #include "bcos-task/Wait.h"
 #include "bcos-utilities/Bloom.h"
 #include "bcos-utilities/ITTAPI.h"
+#include <bcos-framework/storage2/StorageTreeErrors.h>
 #include <fmt/format.h>
 #include <oneapi/tbb/blocked_range.h>
 #include <oneapi/tbb/parallel_invoke.h>
@@ -210,7 +212,7 @@ task::Task<void> finishExecute(auto& storage, std::ranges::range auto receipts,
     // execute time for the same reason as the two hash mappings above: the NEXT block's
     // execution reads its parent's header (stateRoot for the MPT parent root) through the
     // view while the parent is still pending. Commit overwrites this row with the
-    // consensus-SIGNED encoding in the same WriteBatch — mergeBackStorage merges the
+    // consensus-SIGNED encoding in the same WriteBatch — the commit merge lands the
     // block's layer before prewriteStorage, so the signed version wins in the backend.
     //
     // Both conditions are load-bearing:
@@ -248,6 +250,79 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::buildMPTS
     co_return co_await scheduler_v1::buildMPTStateRootForView(view, blockHeader, ledgerConfig,
         m_blockFactory.get(), m_trackRefCounts.load(std::memory_order_relaxed));
 }
+template <class MultiLayerStorage, class Executor, class SchedulerImpl, class Ledger>
+    requires BaselineSchedulerParams<MultiLayerStorage, Executor, SchedulerImpl, Ledger>
+typename MultiLayerStorage::ViewType
+BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::pendingView(bool makeMutable)
+{
+    return pendingViewWithParent(makeMutable).view;
+}
+
+template <class MultiLayerStorage, class Executor, class SchedulerImpl, class Ledger>
+    requires BaselineSchedulerParams<MultiLayerStorage, Executor, SchedulerImpl, Ledger>
+typename BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::PendingExecutionView
+BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::pendingViewWithParent(
+    bool makeMutable)
+{
+    if constexpr (VersionedStorage<MultiLayerStorage>)
+    {
+        std::unique_lock resultsLock(m_resultsMutex);
+        if (!m_results.empty())
+        {
+            if (makeMutable)
+            {
+                auto parent = m_results.front()->m_executedBlockHeader->hash();
+                auto snapshot = m_multiLayerStorage.get().activeViewSnapshot(parent);
+                if (!snapshot)
+                {
+                    BOOST_THROW_EXCEPTION(storage2::UnknownStorageNodeError{});
+                }
+                snapshot->view.newMutable();
+                return PendingExecutionView{parent, std::move(snapshot->view), snapshot->generation,
+                    snapshot->root, snapshot->rootInitialized};
+            }
+
+            // Read-only lookups are availability-sensitive and cannot repair the queue.
+            // Choose the newest pending result that is still active, or fall back to the
+            // finalized snapshot when the whole pending suffix has retired.
+            for (auto const& result : m_results)
+            {
+                auto const parent = result->m_executedBlockHeader->hash();
+                auto snapshot = m_multiLayerStorage.get().activeViewSnapshot(parent);
+                if (!snapshot)
+                {
+                    continue;
+                }
+                return PendingExecutionView{parent, std::move(snapshot->view), snapshot->generation,
+                    snapshot->root, snapshot->rootInitialized};
+            }
+        }
+        resultsLock.unlock();
+
+        auto snapshot = m_multiLayerStorage.get().finalizedViewSnapshot();
+        if (!snapshot)
+        {
+            BOOST_THROW_EXCEPTION(storage2::UnknownStorageNodeError{});
+        }
+        if (makeMutable)
+        {
+            snapshot->view.newMutable();
+        }
+        return PendingExecutionView{std::nullopt, std::move(snapshot->view), snapshot->generation,
+            snapshot->root, snapshot->rootInitialized};
+    }
+    else
+    {
+        auto view = m_multiLayerStorage.get().fork();
+        if (makeMutable)
+        {
+            view.newMutable();
+        }
+        return PendingExecutionView{
+            std::nullopt, std::move(view), std::nullopt, std::nullopt, false};
+    }
+}
+
 template <class MultiLayerStorage, class Executor, class SchedulerImpl, class Ledger>
     requires BaselineSchedulerParams<MultiLayerStorage, Executor, SchedulerImpl, Ledger>
 task::Task<std::tuple<bcos::Error::Ptr, bcos::protocol::BlockHeader::Ptr, bool>>
@@ -328,8 +403,55 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coExecute
         }
 
         auto now = current();
-        auto view = m_multiLayerStorage.get().fork();
-        view.newMutable();
+        auto pending = pendingViewWithParent(true);
+        auto view = std::move(pending.view);
+        std::optional<bcos::h256> resolvedParentHash;
+        if constexpr (VersionedStorage<MultiLayerStorage>)
+        {
+            auto const declaredParent = blockHeader->parentInfo().blockHash;
+            if (pending.parent)
+            {
+                if (declaredParent != *pending.parent)
+                {
+                    BOOST_THROW_EXCEPTION(std::runtime_error{fmt::format(
+                        "Block {} declares parent {} but the pending execution parent is {}",
+                        blockHeader->number(), declaredParent.hex(), pending.parent->hex())});
+                }
+                resolvedParentHash = *pending.parent;
+            }
+            else
+            {
+                // No pending block: the first execution after startup/commit must extend
+                // the backend's canonical head. When the backend has no head yet (fresh
+                // chain/test storage), fall back to the declared parent as before. The
+                // system-contract deploy block 0 is the bootstrap exception: it has no
+                // parent and intentionally reuses the initial ledger height.
+                if (!isSysContractDeploy(blockHeader->number()))
+                {
+                    auto const currentNumber =
+                        co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
+                    if (currentNumber >= 0)
+                    {
+                        if (blockHeader->number() != currentNumber + 1)
+                        {
+                            BOOST_THROW_EXCEPTION(std::runtime_error{
+                                fmt::format("Block {} is not the canonical head {} + 1",
+                                    blockHeader->number(), currentNumber)});
+                        }
+                        auto const canonicalHash =
+                            co_await ledger::getBlockHash(view, currentNumber, ledger::fromStorage);
+                        if (!canonicalHash || *canonicalHash != declaredParent)
+                        {
+                            BOOST_THROW_EXCEPTION(std::runtime_error{fmt::format(
+                                "Block {} declares parent {} but the canonical head at {} is {}",
+                                blockHeader->number(), declaredParent.hex(), currentNumber,
+                                canonicalHash ? canonicalHash->hex() : std::string{"<missing>"})});
+                        }
+                    }
+                }
+                resolvedParentHash = declaredParent;
+            }
+        }
         auto transactions = co_await getTransactions(m_txpool.get(), *block);
         if (std::ranges::any_of(transactions, [](auto const& tx) { return tx == nullptr; }))
         {
@@ -349,7 +471,7 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coExecute
         // MPT state root (spec §5.6): built at EXECUTE time, not commit time — the block
         // header's stateRoot is set and hashed in finishExecute below and that hash is what
         // PBFT signs, so a commit-time build could never reach the header. The trie-node
-        // rows land in this view's mutable layer (persisted by commit's mergeBackStorage
+        // rows land in this view's mutable layer (persisted by commit's merge
         // like any state row); the delta rides in ExecuteResult for the CommitObserver and
         // the next block's parent root.
         std::optional<ledger::mpt::MPTDeltaLayer> mptDelta;
@@ -426,26 +548,79 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coExecute
                               std::move(transactions)),
                 .m_receipts = std::move(receipts),
                 .m_executedBlockHeader = executedBlockHeader,
+                .m_blockHash = executedBlockHeader->hash(),
+                .m_parentHash = executedBlockHeader->parentInfo().blockHash,
                 .m_block = std::move(block),
                 .m_sysBlock = sysBlock,
                 .m_mptDelta = std::move(mptDelta),
+                .m_state = view.m_mutableStorage,
                 .m_executeMs = static_cast<int64_t>(current() - now)});
 
-        // FIB-103 / FIB-104: Commit the execution result in a strict order:
-        // push the view first (so we have a rollback target), then push the
-        // result; if push_front throws pop the view back. The view stack and
-        // m_results both belong to m_resultsMutex's invariant, so they share
-        // this critical section. The earlier backpressure check under
-        // m_resultsMutex is sufficient — m_executeMutex prevents any other
-        // execute from pushing in between, and commit can only shrink the
-        // queue, so the size cannot exceed MAX_PENDING_RESULTS here.
+        if constexpr (VersionedStorage<MultiLayerStorage>)
+        {
+            assert(resolvedParentHash.has_value());
+            if (m_testBeforeRootInitializeHook)
+            {
+                m_testBeforeRootInitializeHook();
+            }
+
+            std::optional<uint64_t> expectedParentGeneration = pending.generation;
+            if (!pending.parent)
+            {
+                if (pending.rootInitialized)
+                {
+                    // The root selected with the execution view must still be the canonical
+                    // parent. If another writer published a different root, reject the stale
+                    // result instead of resurrecting the old tree.
+                    if (!pending.root.has_value() || *pending.root != *resolvedParentHash)
+                    {
+                        BOOST_THROW_EXCEPTION(storage2::StaleStorageParentError{});
+                    }
+                }
+                else
+                {
+                    auto const initialized =
+                        m_multiLayerStorage.get().tryInitializeFinalized(*resolvedParentHash);
+                    if (!initialized)
+                    {
+                        BOOST_THROW_EXCEPTION(storage2::StaleStorageParentError{});
+                    }
+                    expectedParentGeneration = initialized;
+                }
+            }
+
+            std::unique_lock resultsLock(m_resultsMutex);
+            assert(m_results.size() < MAX_PENDING_RESULTS);
+            // Enqueue first, then attach while holding m_resultsMutex so no reader observes
+            // an attached-but-unqueued node. If the attach throws, undo only the queue
+            // insertion; attach itself is strong.
+            if (m_testBeforeResultEnqueueHook)
+            {
+                m_testBeforeResultEnqueueHook();
+            }
+            m_results.push_front(executeResult);
+            try
+            {
+                m_multiLayerStorage.get().attach(executeResult->m_executedBlockHeader->hash(),
+                    *resolvedParentHash, {executeResult->m_state}, expectedParentGeneration);
+            }
+            catch (...)
+            {
+                m_results.pop_front();
+                throw;
+            }
+        }
+        else
         {
             std::unique_lock resultsLock(m_resultsMutex);
             assert(m_results.size() < MAX_PENDING_RESULTS);
-
             m_multiLayerStorage.get().pushView(std::move(view));
             try
             {
+                if (m_testBeforeResultEnqueueHook)
+                {
+                    m_testBeforeResultEnqueueHook();
+                }
                 m_results.push_front(std::move(executeResult));
             }
             catch (...)
@@ -555,7 +730,8 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
                     nullptr};
             }
 
-            auto resultBlockNumber = m_results.back()->m_executedBlockHeader->number();
+            auto const& pending = *m_results.back();
+            auto resultBlockNumber = pending.m_executedBlockHeader->number();
             if (resultBlockNumber != header->number())
             {
                 auto message = fmt::format(
@@ -567,6 +743,18 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
                     BCOS_ERROR_UNIQUE_PTR(scheduler::SchedulerError::InvalidBlockNumber, message),
                     nullptr};
             }
+            if (pending.m_blockHash != header->hash() ||
+                pending.m_parentHash != header->parentInfo().blockHash)
+            {
+                auto message = fmt::format(
+                    "Commit block identity does not match pending execution result: input: {}/{} "
+                    "pending: {}/{}",
+                    header->number(), header->hash().hex(), pending.m_executedBlockHeader->number(),
+                    pending.m_blockHash.hex());
+                BASELINE_SCHEDULER_LOG(INFO) << message;
+                co_return {BCOS_ERROR_UNIQUE_PTR(scheduler::SchedulerError::InvalidBlocks, message),
+                    nullptr};
+            }
         }
 
         auto now = current();
@@ -574,6 +762,19 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
         {
             std::unique_lock resultsLock(m_resultsMutex);
             result = m_results.back();
+        }
+        if constexpr (VersionedStorage<MultiLayerStorage>)
+        {
+            if (!isSysContractDeploy(header->number()) &&
+                (!m_multiLayerStorage.get().contains(result->m_parentHash) ||
+                    !m_multiLayerStorage.get().contains(result->m_blockHash)))
+            {
+                auto message = std::string{
+                    "Pending execution result is no longer attached to the active storage tree"};
+                BASELINE_SCHEDULER_LOG(INFO) << message;
+                co_return {BCOS_ERROR_UNIQUE_PTR(scheduler::SchedulerError::InvalidStatus, message),
+                    nullptr};
+            }
         }
 
         Bloom logsBloom;
@@ -586,35 +787,42 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
 
         // FIB-104: Single unified prewrite — header, hash mappings, nonces,
         // current block number, tx metadata, transactions, and receipts all
-        // flow into prewriteStorage. The subsequent mergeBackStorage commit is
+        // flow into prewriteStorage. The subsequent finalizeUpTo commit is
         // therefore atomic at the storage layer: either every piece of data
         // is visible after the merge, or none is. Replaces the previous
         // prewriteBlock + storeTransactionsAndReceipts pair (FIB-104.1).
-        typename MultiLayerStorage::MutableStorage prewriteStorage;
+        auto prewriteStorage = std::make_shared<typename MultiLayerStorage::MutableStorage>();
+        auto const parentHash = result->m_parentHash;
         if (result->m_block->blockHeader()->number() != 0)
         {
             ittapi::Report report(ittapi::ITT_DOMAINS::instance().BASE_SCHEDULER,
                 ittapi::ITT_DOMAINS::instance().SET_BLOCK);
-            co_await ledger::prewriteBlockToBuffer(
-                m_ledger.get(), result->m_transactions, result->m_block, prewriteStorage);
+            if constexpr (VersionedStorage<MultiLayerStorage>)
+            {
+                auto parentView = m_multiLayerStorage.get().viewAt(parentHash);
+                if (!parentView)
+                {
+                    BOOST_THROW_EXCEPTION(storage2::UnknownStorageNodeError{});
+                }
+                auto const parentTotals =
+                    co_await ledger::getTransactionCount(*parentView, ledger::fromStorage);
+                co_await ledger::prewriteBlockToBuffer(m_ledger.get(), result->m_transactions,
+                    result->m_block, *prewriteStorage, std::nullopt, true,
+                    std::pair{parentTotals.total, parentTotals.failed},
+                    /*writeAllTransactions=*/true);
+            }
+            else
+            {
+                co_await ledger::prewriteBlockToBuffer(
+                    m_ledger.get(), result->m_transactions, result->m_block, *prewriteStorage);
+            }
         }
 
-        // FIB-104: mergeBackStorage is a heavy IO step (RocksDB / cache
-        // write). Holding m_resultsMutex across it would needlessly serialize
-        // coExecuteBlock against commit IO. The pop_back must follow a
-        // successful merge so that on failure the pending entry is retained
-        // for retry, but it does not have to share the same critical section.
-        //
-        // During the brief gap between mergeBackStorage's internal
-        // m_storages.pop_back and our m_results.pop_back, coExecuteBlock may
-        // see m_results.size() one larger than m_storages.size(); this is
-        // harmless because (a) fork() snapshots m_storages directly under its
-        // own mutex, (b) backpressure is only over-conservative by one, and
-        // (c) m_results.back() cannot change here — m_commitMutex guarantees
-        // a single committer.
+        // The result remains available if finalization fails. m_resultsMutex is not held
+        // across backend I/O; the successful result is removed only after its node lands.
         // MPT node persistence needs no code here: the block's trie-node rows were written
         // into its mutable layer at execute time as ordinary "/mpt/" state rows
-        // (MPTNodeStorage.h), so the single mergeBackStorage below lands flat state and
+        // (MPTNodeStorage.h), so the single backend commit below lands flat state and
         // trie nodes in one backend merge — one WriteBatch, one Write
         // (RocksDBStorage2::merge).
         //
@@ -640,12 +848,24 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
             // engine services' commit paths: deletion keys of expired node rows land in
             // prewriteStorage, i.e. in the SAME WriteBatch as the block data.
             co_await prepareMPTPruneRows(
-                *commitObserver, header->number(), *result->m_mptDelta, prewriteStorage);
+                *commitObserver, header->number(), *result->m_mptDelta, *prewriteStorage);
         }
         {
             ittapi::Report mergeReport(ittapi::ITT_DOMAINS::instance().BASE_SCHEDULER,
                 ittapi::ITT_DOMAINS::instance().MERGE_STATE);
-            co_await m_multiLayerStorage.get().mergeBackStorage(prewriteStorage);
+            if constexpr (VersionedStorage<MultiLayerStorage>)
+            {
+                // The prewrite (and the prune deletions it carries) stays out of the tree and
+                // is merged only by this call. A failed finalization therefore leaves no
+                // attached prewrite/prune layer that a retry would have to mutate or dedup.
+                std::vector<typename MultiLayerStorage::LayerPtr> extraLayers{prewriteStorage};
+                co_await m_multiLayerStorage.get().finalizeUpToWithExtraLayers(
+                    result->m_blockHash, std::move(extraLayers));
+            }
+            else
+            {
+                co_await m_multiLayerStorage.get().mergeBackStorage(*prewriteStorage);
+            }
         }
 
         // CommitObserver timing contract (CommitObserver.h): AFTER the block's WriteBatch
@@ -660,14 +880,14 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCommitB
 
         {
             std::unique_lock resultsLock(m_resultsMutex);
-            if (m_results.empty() ||
-                m_results.back()->m_executedBlockHeader->number() != header->number())
+            if (m_results.empty() || m_results.back()->m_blockHash != header->hash())
             {
                 BOOST_THROW_EXCEPTION(
                     std::runtime_error("Pending execution result changed during commit!"));
             }
             m_results.pop_back();
         }
+        result->m_state.reset();
 
         auto ledgerConfig = co_await ledger::getLedgerConfig(m_ledger.get());
         ledgerConfig->setHash(header->hash());
@@ -811,7 +1031,7 @@ task::Task<protocol::TransactionReceipt::Ptr>
 BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::coCallLatest(
     protocol::Transaction::Ptr transaction)
 {
-    auto view = m_multiLayerStorage.get().fork();
+    auto view = pendingView();
     view.newMutable();
     auto blockNumber = co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage);
     auto ledgerConfig = co_await ledger::getLedgerConfig(view, blockNumber, m_blockFactory.get());
@@ -832,7 +1052,7 @@ void BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::call
                    decltype(callback) callback) -> task::Task<void> {
         try
         {
-            auto latestView = self->m_multiLayerStorage.get().fork();
+            auto latestView = self->pendingView();
             auto latestNumber =
                 co_await ledger::getCurrentBlockNumber(latestView, ledger::fromStorage);
             if (blockNumber > latestNumber)
@@ -985,7 +1205,7 @@ void BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::trac
                 // traced dispatch performs cancellation before every opcode.
                 static_cast<evmone::VM*>(vm.get_raw_pointer())->add_tracer(std::move(collector));
 
-                auto view = self->m_multiLayerStorage.get().forkCommitted();
+                auto view = committedView(self->m_multiLayerStorage.get());
                 auto receipt = co_await ledger::getReceipt(view, hash, self->m_blockFactory.get());
                 if (!receipt)
                 {
@@ -1015,7 +1235,8 @@ void BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::trac
                 if (calculateEthereumTransactionRoot(*block) != ethHeader.txsRoot)
                     throw std::runtime_error(
                         "transaction body does not match target block commitment; retry");
-                auto canonical = co_await ledger::getBlockHash(view, number, ledger::fromStorage);
+                auto canonical = co_await ledger::getBlockHash(
+                    self->m_multiLayerStorage.get().latestBackend(), number, ledger::fromStorage);
                 if (!canonical || *canonical != targetBlockHash)
                     throw std::runtime_error(
                         "canonical chain changed during transaction tracing; retry");
@@ -1098,9 +1319,8 @@ void BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::trac
                 }
                 if (!found || !tracer->result())
                     throw std::runtime_error("transaction body unavailable in canonical block");
-                auto finalView = self->m_multiLayerStorage.get().forkCommitted();
-                auto finalCanonical =
-                    co_await ledger::getBlockHash(finalView, number, ledger::fromStorage);
+                auto finalCanonical = co_await ledger::getBlockHash(
+                    self->m_multiLayerStorage.get().latestBackend(), number, ledger::fromStorage);
                 if (!finalCanonical || *finalCanonical != targetBlockHash)
                     throw std::runtime_error(
                         "canonical chain changed during transaction tracing; retry");
@@ -1153,7 +1373,7 @@ void BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::getC
 {
     task::wait([](decltype(this) self, std::string_view contract,
                    decltype(callback) callback) -> task::Task<void> {
-        auto view = self->m_multiLayerStorage.get().fork();
+        auto view = self->pendingView();
         auto contractAddress = unhexAddress(contract);
 
         ledger::account::EVMAccount account(
@@ -1176,7 +1396,7 @@ void BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::getA
 {
     task::wait([](decltype(this) self, std::string_view contract,
                    decltype(callback) callback) -> task::Task<void> {
-        auto view = self->m_multiLayerStorage.get().fork();
+        auto view = self->pendingView();
         auto contractAddress = unhexAddress(contract);
 
         ledger::account::EVMAccount account(
@@ -1200,7 +1420,7 @@ BaselineScheduler<MultiLayerStorage, Executor, SchedulerImpl, Ledger>::getPendin
     std::string_view address, std::string_view key,
     [[maybe_unused]] bcos::protocol::BlockNumber number)
 {
-    auto view = m_multiLayerStorage.get().fork();
+    auto view = pendingView();
 
     ledger::account::EVMAccount account(view, address, ledger::account::nodeAddressTableMode());
     co_return co_await account.storageEntry(key);

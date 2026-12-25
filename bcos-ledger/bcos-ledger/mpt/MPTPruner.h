@@ -719,6 +719,16 @@ public:
                                                                std::to_string(*nextDeadline) :
                                                                std::string{"-"});
         }
+        // Reserve every bucket that onCommit may grow. The completion hook only assigns existing
+        // entries or moves node handles, so allocation failure remains on this pre-merge path.
+        m_counts.reserve(m_counts.size() + m_stagedCounts.size());
+        for (auto const& [deadline, hashes] : m_stagedDeadlineInserts)
+        {
+            if (auto const bucket = m_pending.find(deadline); bucket != m_pending.end())
+            {
+                bucket->second.reserve(bucket->second.size() + hashes.size());
+            }
+        }
         co_return out;
     }
 
@@ -753,7 +763,8 @@ public:
     /// commit retry reproduces the identical batch. Deletions already landed with the batch —
     /// there is nothing to hand off. The CommitObserver contract forbids throwing and blocking
     /// here.
-    void onCommit(bcos::protocol::BlockNumber blockNumber, MPTDeltaLayer const& /*delta*/) override
+    void onCommit(
+        bcos::protocol::BlockNumber blockNumber, MPTDeltaLayer const& /*delta*/) noexcept override
     {
         for (auto const& [deadline, hashes] : m_stagedDeadlineErases)
         {
@@ -769,21 +780,40 @@ public:
                 }
             }
         }
-        for (auto const& [deadline, hashes] : m_stagedDeadlineInserts)
+        for (auto inserts = m_stagedDeadlineInserts.begin();
+            inserts != m_stagedDeadlineInserts.end();)
         {
-            auto& bucket = m_pending[deadline];
-            bucket.insert(hashes.begin(), hashes.end());
+            auto bucket = m_pending.find(inserts->first);
+            if (bucket == m_pending.end())
+            {
+                auto node = m_stagedDeadlineInserts.extract(inserts++);
+                m_pending.insert(std::move(node));
+                continue;
+            }
+            auto& stagedHashes = inserts->second;
+            for (auto hash = stagedHashes.begin(); hash != stagedHashes.end();)
+            {
+                auto node = stagedHashes.extract(hash++);
+                bucket->second.insert(std::move(node));
+            }
+            inserts = m_stagedDeadlineInserts.erase(inserts);
         }
-        for (auto const& [hash, staged] : m_stagedCounts)
+        for (auto staged = m_stagedCounts.begin(); staged != m_stagedCounts.end();)
         {
-            if (staged.count == 0 && !staged.deadline)
+            if (staged->second.count == 0 && !staged->second.deadline)
             {
-                m_counts.erase(hash);  // confirmed-deleted, or never tracked
+                m_counts.erase(staged->first);
+                ++staged;
+                continue;
             }
-            else
+            if (auto count = m_counts.find(staged->first); count != m_counts.end())
             {
-                m_counts[hash] = staged;
+                count->second = staged->second;
+                ++staged;
+                continue;
             }
+            auto node = m_stagedCounts.extract(staged++);
+            m_counts.insert(std::move(node));
         }
         m_stagedCounts.clear();
         m_stagedDeadlineErases.clear();

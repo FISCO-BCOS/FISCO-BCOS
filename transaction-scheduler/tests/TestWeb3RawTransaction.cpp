@@ -30,7 +30,7 @@
 #include "bcos-framework/ledger/LedgerTypeDef.h"
 #include "bcos-framework/storage/Entry.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
-#include "bcos-framework/storage2/MultiLayerStorage.h"
+#include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-framework/testutils/faker/FakeBlock.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-framework/transaction-executor/TransactionExecutor.h"
@@ -64,7 +64,8 @@ using TWBackendStorage = memory_storage::MemoryStorage<StateKey, StateValue,
     memory_storage::Attribute(memory_storage::ORDERED | memory_storage::CONCURRENT),
     std::hash<StateKey>>;
 using TWCheckpointBackend = TrivialCheckpointStorage<StateKey, StateValue, TWBackendStorage>;
-using TWMultiLayerStorage = MultiLayerStorage<TWMutableStorage, void, TWCheckpointBackend>;
+using TWVersionedMultiLayerStorage =
+    VersionedMultiLayerStorage<TWMutableStorage, void, TWCheckpointBackend>;
 
 class TRWTestTransactionImpl : public bcostars::protocol::TransactionImpl
 {
@@ -178,7 +179,7 @@ public:
     bcostars::protocol::TransactionReceiptFactoryImpl receiptFactory{cryptoSuite};
     TWBackendStorage backendStorage;
     TWCheckpointBackend checkpointBackend{backendStorage};
-    TWMultiLayerStorage multiLayerStorage{checkpointBackend};
+    TWVersionedMultiLayerStorage multiLayerStorage{checkpointBackend};
     eth::BlockHashLookup blockHashLookup;
     std::shared_ptr<EthereumExecutor> executor;
     bcos::protocol::BlockFactory::Ptr blockFactory;
@@ -255,7 +256,7 @@ BOOST_FIXTURE_TEST_CASE(decodeSignedRawTransactionRoundTrip, TRWFixture)
         ledgerConfig.setGasPrice({"0x3b9aca00", 1});  // 1e9
         ledgerConfig.setDifficulty(0);
 
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         std::vector<protocol::Transaction::Ptr> txs{decoded};
         auto receipts = co_await scheduler.executeBlock(

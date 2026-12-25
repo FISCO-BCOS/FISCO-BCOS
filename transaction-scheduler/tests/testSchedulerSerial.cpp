@@ -2,7 +2,7 @@
 #include "bcos-crypto/hash/Keccak256.h"
 #include "bcos-framework/ledger/LedgerConfig.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
-#include "bcos-framework/storage2/MultiLayerStorage.h"
+#include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-framework/transaction-scheduler/TransactionScheduler.h"
 #include "bcos-tars-protocol/protocol/BlockHeaderImpl.h"
@@ -68,7 +68,7 @@ public:
     bcostars::protocol::TransactionReceiptFactoryImpl receiptFactory;
     BackendStorage backendStorage;
     CheckpointBackend checkpointBackend;
-    MultiLayerStorage<MutableStorage, void, CheckpointBackend> multiLayerStorage;
+    VersionedMultiLayerStorage<MutableStorage, void, CheckpointBackend> multiLayerStorage;
     bcos::IOServicePool::Ptr ioServicePool;
     SchedulerSerialImpl scheduler;
 
@@ -89,7 +89,7 @@ BOOST_AUTO_TEST_CASE(executeBlock)
             std::ranges::to<std::vector<std::unique_ptr<bcostars::protocol::TransactionImpl>>>();
 
         MockExecutorSerial executor;
-        auto view = multiLayerStorage.fork();
+        auto view = multiLayerStorage.finalizedView();
         view.newMutable();
         ledger::LedgerConfig ledgerConfig;
 
