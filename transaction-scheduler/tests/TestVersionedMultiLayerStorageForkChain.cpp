@@ -24,6 +24,7 @@
 #include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-task/Wait.h"
+#include "bcos-transaction-scheduler/StorageChainViews.h"
 #include <boost/test/unit_test.hpp>
 #include <cstdint>
 #include <memory>
@@ -46,6 +47,35 @@ struct PublicationFailureNodeId
     uint64_t value = 0;
     bool operator==(PublicationFailureNodeId const&) const = default;
 };
+
+struct DiscardFailureNodeId
+{
+    uint64_t value = 0;
+    static inline int copiesUntilFailure = -1;
+
+    DiscardFailureNodeId() = default;
+    DiscardFailureNodeId(uint64_t input) : value(input) {}
+    DiscardFailureNodeId(DiscardFailureNodeId const& other) : value(other.value)
+    {
+        if (copiesUntilFailure == 0)
+        {
+            throw std::bad_alloc{};
+        }
+        if (copiesUntilFailure > 0)
+        {
+            --copiesUntilFailure;
+        }
+    }
+    DiscardFailureNodeId(DiscardFailureNodeId&&) noexcept = default;
+    DiscardFailureNodeId& operator=(DiscardFailureNodeId const&) = default;
+    DiscardFailureNodeId& operator=(DiscardFailureNodeId&&) noexcept = default;
+    bool operator==(DiscardFailureNodeId const&) const = default;
+};
+
+inline std::ostream& operator<<(std::ostream& out, DiscardFailureNodeId const& id)
+{
+    return out << id.value;
+}
 
 inline std::ostream& operator<<(std::ostream& out, PublicationFailureNodeId const& id)
 {
@@ -77,6 +107,15 @@ struct hash<PublicationFailureNodeId>
         {
             throw std::runtime_error("injected finalization preparation failure");
         }
+        return std::hash<uint64_t>{}(id.value);
+    }
+};
+
+template <>
+struct hash<DiscardFailureNodeId>
+{
+    size_t operator()(DiscardFailureNodeId const& id) const noexcept
+    {
         return std::hash<uint64_t>{}(id.value);
     }
 };
@@ -124,7 +163,7 @@ public:
     MLS multiLayerStorage;
 };
 
-struct FailingBackendStorage : VersionedForkChainFixture::BackendStorage
+struct VersionedFailingBackendStorage : VersionedForkChainFixture::BackendStorage
 {
     using Base = VersionedForkChainFixture::BackendStorage;
     using Base::Base;
@@ -148,7 +187,7 @@ class VersionedFailingFinalizeFixture
 {
 public:
     using MutableStorage = VersionedForkChainFixture::MutableStorage;
-    using BackendStorage = FailingBackendStorage;
+    using BackendStorage = VersionedFailingBackendStorage;
     using CheckpointBackend = TrivialCheckpointStorage<StateKey, StateValue, BackendStorage>;
     using MLS = VersionedMultiLayerStorage<MutableStorage, void, CheckpointBackend>;
 
@@ -217,6 +256,24 @@ public:
         }
         return std::string(entry->get());
     }
+
+    BackendStorage backendStorage;
+    CheckpointBackend checkpointBackend;
+    MLS multiLayerStorage;
+};
+
+class VersionedDiscardFailureFixture
+{
+public:
+    using MutableStorage = VersionedForkChainFixture::MutableStorage;
+    using BackendStorage = VersionedForkChainFixture::BackendStorage;
+    using CheckpointBackend =
+        TrivialCheckpointStorage<StateKey, StateValue, BackendStorage, DiscardFailureNodeId>;
+    using MLS = VersionedMultiLayerStorage<MutableStorage, void, CheckpointBackend>;
+
+    VersionedDiscardFailureFixture()
+      : checkpointBackend(backendStorage), multiLayerStorage(checkpointBackend)
+    {}
 
     BackendStorage backendStorage;
     CheckpointBackend checkpointBackend;
@@ -513,6 +570,93 @@ BOOST_AUTO_TEST_CASE(treeDiscardBranchRemovesInternalChildIndexes)
     BOOST_CHECK(!multiLayerStorage.contains(a));
 }
 
+BOOST_FIXTURE_TEST_CASE(treeDiscardLeafPreparesResultBeforeMutation, VersionedDiscardFailureFixture)
+{
+    DiscardFailureNodeId const finalized{1};
+    DiscardFailureNodeId const target{2};
+    multiLayerStorage.initializeFinalized(finalized);
+    multiLayerStorage.attach(target, finalized, {});
+    auto const generationBefore = multiLayerStorage.generation();
+
+    DiscardFailureNodeId::copiesUntilFailure = 1;
+    BOOST_CHECK_THROW(multiLayerStorage.discardLeaf(target), std::bad_alloc);
+    DiscardFailureNodeId::copiesUntilFailure = -1;
+
+    BOOST_REQUIRE(multiLayerStorage.contains(target));
+    BOOST_CHECK_EQUAL(multiLayerStorage.generation(), generationBefore);
+    auto discarded = multiLayerStorage.discardLeaf(target);
+    BOOST_REQUIRE_EQUAL(discarded.size(), 1U);
+    BOOST_CHECK(discarded.front() == target);
+    BOOST_CHECK(!multiLayerStorage.contains(target));
+}
+
+BOOST_FIXTURE_TEST_CASE(treeDiscardBranchIsExceptionSafe, VersionedDiscardFailureFixture)
+{
+    bool removed = false;
+    for (int budget = 1; budget <= 32 && !removed; ++budget)
+    {
+        VersionedDiscardFailureFixture fixture;
+        DiscardFailureNodeId const finalized{1};
+        DiscardFailureNodeId const target{2};
+        DiscardFailureNodeId const child{3};
+        fixture.multiLayerStorage.initializeFinalized(finalized);
+        fixture.multiLayerStorage.attach(target, finalized, {});
+        fixture.multiLayerStorage.attach(child, target, {});
+        auto const generationBefore = fixture.multiLayerStorage.generation();
+
+        struct CopyBudgetGuard
+        {
+            ~CopyBudgetGuard() { DiscardFailureNodeId::copiesUntilFailure = -1; }
+        } guard;
+        DiscardFailureNodeId::copiesUntilFailure = budget;
+        bool threw = false;
+        try
+        {
+            auto discarded = fixture.multiLayerStorage.discardBranch(target);
+            BOOST_CHECK_EQUAL(discarded.size(), 2U);
+            BOOST_CHECK(!fixture.multiLayerStorage.contains(target));
+            BOOST_CHECK(!fixture.multiLayerStorage.contains(child));
+            removed = true;
+        }
+        catch (std::bad_alloc const&)
+        {
+            threw = true;
+        }
+        DiscardFailureNodeId::copiesUntilFailure = -1;
+        if (threw)
+        {
+            BOOST_CHECK(fixture.multiLayerStorage.contains(target));
+            BOOST_CHECK(fixture.multiLayerStorage.contains(child));
+            BOOST_CHECK_EQUAL(fixture.multiLayerStorage.generation(), generationBefore);
+        }
+    }
+    BOOST_CHECK(removed);
+}
+
+BOOST_AUTO_TEST_CASE(treeRollbackFinalizedRejectsSupersededFinalizedHead)
+{
+    auto const finalized = h256(810);
+    auto const newer = h256(811);
+    auto const target = h256(809);
+    multiLayerStorage.initializeFinalized(finalized);
+    auto const snapshot = multiLayerStorage.finalizedViewSnapshot();
+    BOOST_REQUIRE(snapshot.has_value());
+
+    multiLayerStorage.attach(newer, finalized, {layerWith("newer", "landed")});
+    task::syncWait(multiLayerStorage.finalizeUpTo(newer));
+    auto rollbackBatch = std::make_shared<VersionedForkChainFixture::MutableStorage>();
+    task::syncWait(
+        storage2::writeOne(*rollbackBatch, StateKey{"t"sv, "rollback"sv}, storage::Entry{"stale"}));
+
+    BOOST_CHECK_THROW(task::syncWait(multiLayerStorage.rollbackFinalized(
+                          *rollbackBatch, target, snapshot->root, snapshot->generation)),
+        StaleStorageParentError);
+    BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), newer);
+    BOOST_CHECK_EQUAL(
+        readRow(multiLayerStorage.latestBackend(), "newer").value_or("<none>"), "landed");
+    BOOST_CHECK(!readRow(multiLayerStorage.latestBackend(), "rollback").has_value());
+}
+
 BOOST_AUTO_TEST_CASE(treeFinalizeHoldsTargetById)
 {
     using MLS = VersionedForkChainFixture::MLS;
@@ -605,6 +749,35 @@ BOOST_FIXTURE_TEST_CASE(treeFailedFinalizeKeepsTreeForRetry, VersionedFailingFin
     BOOST_CHECK(!multiLayerStorage.contains(b));
 }
 
+BOOST_FIXTURE_TEST_CASE(treeExtraLayersStayOffTreeOnFailure, VersionedFailingFinalizeFixture)
+{
+    auto const finalized = h256(170);
+    auto const target = h256(171);
+    multiLayerStorage.initializeFinalized(finalized);
+    multiLayerStorage.attach(target, finalized, {layerWith("base", "base")});
+    auto const layersBefore = multiLayerStorage.layersAt(target);
+    BOOST_REQUIRE(layersBefore);
+    auto const layerCount = layersBefore->size();
+    backendStorage.failOnMergeCall = 1;
+
+    BOOST_CHECK_THROW(task::syncWait(multiLayerStorage.finalizeUpToWithExtraLayers(
+                          target, {layerWith("prune", "pruned")})),
+        std::runtime_error);
+    BOOST_CHECK(multiLayerStorage.contains(target));
+    BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), finalized);
+    auto const layersAfter = multiLayerStorage.layersAt(target);
+    BOOST_REQUIRE(layersAfter);
+    BOOST_CHECK_EQUAL(layersAfter->size(), layerCount);
+    BOOST_CHECK(!readRow(multiLayerStorage.latestBackend(), "prune").has_value());
+
+    auto retried = task::syncWait(
+        multiLayerStorage.finalizeUpToWithExtraLayers(target, {layerWith("prune", "pruned")}));
+    BOOST_REQUIRE_EQUAL(retried.finalized.size(), 1U);
+    BOOST_CHECK_EQUAL(readRow(multiLayerStorage.latestBackend(), "prune").value(), "pruned");
+    BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), target);
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 0U);
+}
+
 BOOST_FIXTURE_TEST_CASE(treeFinalizeResumesAfterSuccessfulPrefix, VersionedFailingFinalizeFixture)
 {
     auto const finalized = h256(160);
@@ -630,6 +803,54 @@ BOOST_FIXTURE_TEST_CASE(treeFinalizeResumesAfterSuccessfulPrefix, VersionedFaili
     BOOST_CHECK_EQUAL(report.finalizedTip, a2);
     BOOST_CHECK_EQUAL(readRow(multiLayerStorage.latestBackend(), "shared").value(), "a2");
     BOOST_CHECK(!multiLayerStorage.contains(b));
+}
+
+BOOST_AUTO_TEST_CASE(treeRetiredParentIsNotSelectableForExecution)
+{
+    auto const finalized = h256(770);
+    auto const a = h256(771);
+    auto const a2 = h256(772);
+    auto const b = h256(773);
+    multiLayerStorage.initializeFinalized(finalized);
+    multiLayerStorage.attach(a, finalized, {layerWith("a", "1")});
+    multiLayerStorage.attach(a2, a, {layerWith("a2", "1")});
+    multiLayerStorage.attach(b, finalized, {layerWith("b", "1")});
+    task::syncWait(multiLayerStorage.finalizeUpTo(b));
+
+    BOOST_CHECK(!multiLayerStorage.contains(a));
+    BOOST_CHECK(multiLayerStorage.viewAt(a).has_value());
+    BOOST_CHECK(!multiLayerStorage.activeViewAt(a).has_value());
+    BOOST_CHECK(multiLayerStorage.activeViewAt(b).has_value());
+    BOOST_CHECK_THROW(multiLayerStorage.forkMutable(a), UnknownStorageNodeError);
+    BOOST_CHECK_THROW(
+        multiLayerStorage.attach(a2, a, {layerWith("late", "1")}), UnknownStorageNodeError);
+}
+
+BOOST_AUTO_TEST_CASE(treeDeferredRollbackAndParentLookupOwnTemporaryIds)
+{
+    using MLS = VersionedForkChainFixture::MLS;
+    static_assert(std::is_same_v<decltype(&MLS::rollbackFinalized),
+        task::Task<void> (MLS::*)(MLS::MutableStorage&, MLS::NodeId, MLS::NodeId, uint64_t)>);
+
+    auto const finalized = h256(800);
+    auto const target = h256(801);
+    auto const child = h256(802);
+    multiLayerStorage.initializeFinalized(finalized);
+    auto const snapshot = multiLayerStorage.finalizedViewSnapshot();
+    BOOST_REQUIRE(snapshot.has_value());
+    auto rollbackLayer = layerWith("rollback", "landed");
+    auto rollback = multiLayerStorage.rollbackFinalized(
+        *rollbackLayer, h256(801), snapshot->root, snapshot->generation);
+    task::syncWait(std::move(rollback));
+    BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), target);
+    BOOST_CHECK_EQUAL(readRow(multiLayerStorage.latestBackend(), "rollback").value(), "landed");
+
+    multiLayerStorage.attach(child, target, {layerWith("child", "active")});
+    auto pendingView = scheduler_v1::viewAtParent(multiLayerStorage, h256(802));
+    auto view = task::syncWait(std::move(pendingView));
+    BOOST_REQUIRE(view.has_value());
+    BOOST_CHECK_EQUAL(readRow(*view, "rollback").value(), "landed");
+    BOOST_CHECK_EQUAL(readRow(*view, "child").value(), "active");
 }
 
 BOOST_AUTO_TEST_SUITE_END()
