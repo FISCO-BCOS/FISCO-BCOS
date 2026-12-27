@@ -62,22 +62,17 @@ struct InvalidConsensusType : public bcos::Exception
 {
 };
 
-inline task::Immediate<bool> tag_invoke(ledger::tag_t<buildGenesisBlock> /*unused*/, auto& ledger,
-    GenesisConfig const& genesis, ledger::LedgerConfig const& ledgerConfig)
-{
-    return {ledger.buildGenesisBlock(genesis, ledgerConfig)};
-}
-
 task::Task<void> prewriteBlockToStorage(LedgerInterface& ledger,
     bcos::protocol::ConstTransactionsPtr transactions, bcos::protocol::Block::ConstPtr block,
     bool withTransactionsAndReceipts, storage::StorageInterface::Ptr storage,
     std::optional<bcos::crypto::HashType> blockHashOverride = std::nullopt,
     bool writeNonces = true);
 
-task::Task<void> tag_invoke(ledger::tag_t<prewriteBlockRows> /*unused*/, LedgerInterface& ledger,
+template <class Storage>
+task::Task<void> PrewriteBlock::operator()(LedgerInterface& ledger,
     bcos::protocol::ConstTransactionsPtr transactions, bcos::protocol::Block::ConstPtr block,
-    bool withTransactionsAndReceipts, auto& storage,
-    std::optional<bcos::crypto::HashType> blockHashOverride = std::nullopt, bool writeNonces = true)
+    bool withTransactionsAndReceipts, Storage& storage,
+    std::optional<bcos::crypto::HashType> blockHashOverride, bool writeNonces) const
 {
     static_assert(
         !std::convertible_to<std::remove_const_t<decltype(storage)>, storage::StorageInterface&>,
@@ -99,9 +94,6 @@ task::Task<void> tag_invoke(ledger::tag_t<prewriteBlockRows> /*unused*/, LedgerI
     co_await prewriteBlockToStorage(ledger, std::move(transactions), std::move(block),
         withTransactionsAndReceipts, std::move(legacyStorage), blockHashOverride, writeNonces);
 }
-
-task::Task<void> tag_invoke(ledger::tag_t<storeTransactionsAndReceipts>, LedgerInterface& ledger,
-    bcos::protocol::ConstTransactionsPtr blockTxs, bcos::protocol::Block::ConstPtr block);
 
 /// A transaction pending persistence: its hash and encoded body. When the transaction
 /// came from an external @c ConstTransactionsPtr list, @p tx points at it so the caller
@@ -190,10 +182,11 @@ PrewriteBlockRows buildPrewriteBlockRows(protocol::Block::ConstPtr block,
 // path (with txs/receipts disabled) to write metadata; phase 2 writes
 // SYS_HASH_2_RECEIPT and SYS_HASH_2_TX rows directly into the same storage,
 // bypassing m_blockStorage so the caller can mergeBack everything atomically.
-task::Task<void> tag_invoke(ledger::tag_t<prewriteBlockToBuffer> /*unused*/,
+template <class Storage>
+task::Task<void> PrewriteBlockToBuffer::operator()(
     LedgerInterface& ledger, bcos::protocol::ConstTransactionsPtr blockTxs,
-    bcos::protocol::Block::ConstPtr block, auto& storage,
-    std::optional<bcos::crypto::HashType> blockHashOverride = std::nullopt, bool writeNonces = true)
+    bcos::protocol::Block::ConstPtr block, Storage& storage,
+    std::optional<bcos::crypto::HashType> blockHashOverride, bool writeNonces) const
 {
     if (!block)
     {
@@ -249,9 +242,6 @@ task::Task<void> tag_invoke(ledger::tag_t<prewriteBlockToBuffer> /*unused*/,
     }
 }
 
-task::Task<protocol::Block::Ptr> tag_invoke(ledger::tag_t<getBlockData> /*unused*/,
-    LedgerInterface& ledger, protocol::BlockNumber blockNumber, int32_t blockFlag);
-
 // Shared SYS_NUMBER_2_TXS read: decode the stored block and return its transaction hash
 // list. A missing row throws GetStorageError — the contract getBlockDataFromStorages has
 // always exposed; callback-style callers map it back to their error contract.
@@ -294,7 +284,7 @@ task::Task<std::vector<std::string>> getBlockTransactionHashStrings(
 // in the state storage (@p metaStorage), while the SYS_HASH_2_TX / SYS_HASH_2_RECEIPT rows
 // live in the block storage (@p dataStorage) — the same object unless the node runs with a
 // separate block storage (enableSeparateBlockAndState). Ledger::getBlockDataByNumber
-// passes {m_stateStorage, getBlockStorage()}; the single-storage tag_invoke below passes the
+// passes {m_stateStorage, getBlockStorage()}; the single-storage overload below passes the
 // same storage for both so the block assembly stays in exactly one place.
 task::Task<protocol::Block::Ptr> getBlockDataFromStorages(
     storage2::ReadableStorage<executor_v1::StateKeyView> auto& metaStorage,
@@ -412,9 +402,10 @@ task::Task<protocol::Block::Ptr> getBlockDataFromStorages(
     co_return block;
 }
 
-task::Task<protocol::Block::Ptr> tag_invoke(ledger::tag_t<getBlockData> /*unused*/,
-    storage2::ReadableStorage<executor_v1::StateKeyView> auto& storage,
-    protocol::BlockNumber _blockNumber, int32_t _blockFlag, protocol::BlockFactory& blockFactory)
+template <detail::LedgerReadableStorage Storage>
+task::Task<protocol::Block::Ptr> GetBlockData::operator()(Storage& storage,
+    protocol::BlockNumber _blockNumber, int32_t _blockFlag,
+    protocol::BlockFactory& blockFactory) const
 {
     // Single-storage flavor (storage2 views hold meta + tx/receipt rows together): both
     // storages are the same object.
@@ -422,15 +413,13 @@ task::Task<protocol::Block::Ptr> tag_invoke(ledger::tag_t<getBlockData> /*unused
         storage, storage, _blockNumber, _blockFlag, blockFactory);
 }
 
-task::Task<TransactionCount> tag_invoke(
-    ledger::tag_t<getTransactionCount> /*unused*/, LedgerInterface& ledger);
-
 // Storage2-native total-count read over SYS_CURRENT_STATE. A missing row means 0 with a
 // warning (NOT an error); an unparseable value throws — historically a
 // BOOST_THROW_EXCEPTION inside an async callback that nothing caught (a latent crash); in
 // coroutine form the throw properly propagates to the caller, preserving that intent.
-task::Task<TransactionCount> tag_invoke(ledger::tag_t<getTransactionCount> /*unused*/,
-    storage2::ReadableStorage<executor_v1::StateKeyView> auto& storage, FromStorage /*unused*/)
+template <detail::LedgerReadableStorage Storage>
+task::Task<TransactionCount> GetTransactionCount::operator()(
+    Storage& storage, FromStorage /*unused*/) const
 {
     static std::string_view keys[] = {
         SYS_KEY_TOTAL_TRANSACTION_COUNT, SYS_KEY_TOTAL_FAILED_TRANSACTION, SYS_KEY_CURRENT_NUMBER};
@@ -478,21 +467,6 @@ task::Task<TransactionCount> tag_invoke(ledger::tag_t<getTransactionCount> /*unu
     }
     co_return count;
 }
-
-task::Task<protocol::BlockNumber> tag_invoke(
-    ledger::tag_t<getCurrentBlockNumber> /*unused*/, LedgerInterface& ledger);
-
-task::Task<protocol::BlockNumber> tag_invoke(
-    ledger::tag_t<getBlockNumber> /*unused*/, LedgerInterface& ledger, crypto::HashType hash);
-
-task::Task<std::optional<SystemConfigEntry>> tag_invoke(
-    ledger::tag_t<getSystemConfig> /*unused*/, LedgerInterface& ledger, std::string_view key);
-
-task::Task<consensus::ConsensusNodeList> tag_invoke(
-    ledger::tag_t<getNodeList> /*unused*/, LedgerInterface& ledger, std::string_view type);
-
-task::Task<void> tag_invoke(
-    ledger::tag_t<getLedgerConfig> /*unused*/, LedgerInterface& ledger, LedgerConfig& ledgerConfig);
 
 /// The executor_version a SYS_CONFIG snapshot records; 0 (the legacy lane) when absent.
 /// Both getLedgerConfig overloads key on it to skip the Features read on Ethereum lanes,
@@ -735,14 +709,9 @@ task::Task<void> tag_invoke(ledger::tag_t<getLedgerConfig> /*unused*/, auto& sto
         blockHash, headBaseFee);
 }
 
-task::Task<Features> tag_invoke(ledger::tag_t<getFeatures> /*unused*/, LedgerInterface& ledger);
-
-task::Task<bool> tag_invoke(ledger::tag_t<getFeature> /*unused*/, LedgerInterface& ledger,
-    ledger::Features::Flag flag, protocol::BlockNumber blockNumber);
-
-template <class Storage>
-task::Task<protocol::TransactionReceipt::Ptr> tag_invoke(ledger::tag_t<getReceipt>,
-    Storage& storage, crypto::HashType const& hash, protocol::BlockFactory& blockFactory)
+template <detail::LedgerReadableStorage Storage>
+task::Task<protocol::TransactionReceipt::Ptr> GetReceipt::operator()(
+    Storage& storage, crypto::HashType hash, protocol::BlockFactory& blockFactory) const
 {
     auto entry = co_await storage2::readOne(
         storage, executor_v1::StateKeyView{SYS_HASH_2_RECEIPT, concepts::bytebuffer::toView(hash)});
@@ -753,26 +722,9 @@ task::Task<protocol::TransactionReceipt::Ptr> tag_invoke(ledger::tag_t<getReceip
         bytesConstRef(reinterpret_cast<byte const*>(encoded.data()), encoded.size()));
 }
 
-task::Task<protocol::TransactionReceipt::Ptr> tag_invoke(
-    ledger::tag_t<getReceipt>, LedgerInterface& ledger, crypto::HashType const& txHash);
-
-task::Task<protocol::TransactionsConstPtr> tag_invoke(
-    ledger::tag_t<getTransactions>, LedgerInterface& ledger, crypto::HashListPtr hashes);
-
-task::Task<std::optional<bcos::storage::Entry>> tag_invoke(ledger::tag_t<getStorageAt>,
-    LedgerInterface& ledger, std::string_view address, std::string_view key,
-    bcos::protocol::BlockNumber number);
-
-task::Task<std::shared_ptr<std::map<protocol::BlockNumber, protocol::NonceListPtr>>> tag_invoke(
-    ledger::tag_t<getNonceList> /*unused*/, LedgerInterface& ledger,
-    bcos::protocol::BlockNumber startNumber, int64_t offset);
-
-bcos::task::Task<bcos::crypto::HashType> tag_invoke(ledger::tag_t<getBlockHash> /*unused*/,
-    LedgerInterface& ledger, protocol::BlockNumber blockNumber);
-
-task::Task<std::optional<crypto::HashType>> tag_invoke(ledger::tag_t<getBlockHash> /*unused*/,
-    storage2::ReadableStorage<executor_v1::StateKeyView> auto& storage,
-    protocol::BlockNumber blockNumber, FromStorage /*unused*/)
+template <detail::LedgerReadableStorage Storage>
+task::Task<std::optional<crypto::HashType>> GetBlockHash::operator()(
+    Storage& storage, protocol::BlockNumber blockNumber, FromStorage /*unused*/) const
 {
     LEDGER_LOG(TRACE) << "GetBlockHashByNumber request" << LOG_KV("blockNumber", blockNumber);
     if (blockNumber < 0)
@@ -792,10 +744,9 @@ task::Task<std::optional<crypto::HashType>> tag_invoke(ledger::tag_t<getBlockHas
     co_return {};
 }
 
-task::Task<std::optional<protocol::BlockNumber>> tag_invoke(
-    ledger::tag_t<getBlockNumber> /*unused*/,
-    storage2::ReadableStorage<executor_v1::StateKey> auto& storage, crypto::HashType hash,
-    FromStorage /*unused*/)
+template <detail::LedgerReadableStorage Storage>
+task::Task<std::optional<protocol::BlockNumber>> GetBlockNumber::operator()(
+    Storage& storage, crypto::HashType hash, FromStorage /*unused*/) const
 {
     LEDGER_LOG(TRACE) << "GetBlockNumberByHash request" << LOG_KV("blockHash", hash);
     if (auto entry = co_await storage2::readOne(storage,
@@ -809,8 +760,9 @@ task::Task<std::optional<protocol::BlockNumber>> tag_invoke(
     co_return {};
 }
 
-task::Task<protocol::BlockNumber> tag_invoke(ledger::tag_t<getCurrentBlockNumber> /*unused*/,
-    storage2::ReadableStorage<executor_v1::StateKey> auto& storage, FromStorage /*unused*/)
+template <detail::LedgerReadableStorage Storage>
+task::Task<protocol::BlockNumber> GetCurrentBlockNumber::operator()(
+    Storage& storage, FromStorage /*unused*/) const
 {
     if (auto blockNumberEntry = co_await storage2::readOne(
             storage, executor_v1::StateKeyView{SYS_CURRENT_STATE, SYS_KEY_CURRENT_NUMBER}))
@@ -832,8 +784,8 @@ task::Task<protocol::BlockNumber> tag_invoke(ledger::tag_t<getCurrentBlockNumber
     co_return -1;
 }
 
-task::Task<consensus::ConsensusNodeList> tag_invoke(ledger::tag_t<getNodeList> /*unused*/,
-    storage2::ReadableStorage<executor_v1::StateKey> auto& storage)
+template <detail::LedgerReadableStorage Storage>
+task::Task<consensus::ConsensusNodeList> GetNodeList::operator()(Storage& storage) const
 {
     LEDGER_LOG(DEBUG) << "getNodeList";
     auto nodeListEntry =
@@ -880,9 +832,9 @@ task::Task<consensus::ConsensusNodeList> tag_invoke(ledger::tag_t<getNodeList> /
     co_return nodes;
 }
 
-task::Task<void> tag_invoke(ledger::tag_t<setNodeList> /*unused*/,
-    storage2::ReadableStorage<executor_v1::StateKey> auto& storage,
-    std::ranges::input_range auto&& nodeList, bool forceSet = false)
+template <detail::LedgerWritableStorage Storage, std::ranges::input_range NodeList>
+task::Task<void> SetNodeList::operator()(
+    Storage& storage, NodeList&& nodeList, bool forceSet) const
 {
     LEDGER_LOG(DEBUG) << "SetNodeList request";
     auto ledgerNodeList = std::ranges::views::transform(nodeList, [&](auto const& node) {
@@ -923,8 +875,9 @@ task::Task<void> tag_invoke(ledger::tag_t<setNodeList> /*unused*/,
     LEDGER_LOG(DEBUG) << "SetNodeList success" << LOG_KV("nodeList size", nodeList.size());
 }
 
-task::Task<std::optional<SystemConfigEntry>> tag_invoke(ledger::tag_t<getSystemConfig> /*unused*/,
-    storage2::ReadableStorage<executor_v1::StateKey> auto& storage, std::string_view key)
+template <detail::LedgerReadableStorage Storage>
+task::Task<std::optional<SystemConfigEntry>> GetSystemConfig::operator()(
+    Storage& storage, std::string_view key) const
 {
     if (auto entry =
             co_await storage2::readOne(storage, executor_v1::StateKeyView(SYS_CONFIG, key)))

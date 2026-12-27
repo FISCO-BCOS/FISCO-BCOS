@@ -708,20 +708,6 @@ struct TestValueB
 };
 static_assert(sizeof(TestValueB) <= 32);
 
-// ─── tag_invoke overloads for Encodable test types ────────────────
-
-template <typename Sink>
-void tag_invoke(bcos::storage::encode_t, const TestValueA& v, Sink&& sink)
-{
-    v.encode(std::forward<Sink>(sink));
-}
-
-template <typename Sink>
-void tag_invoke(bcos::storage::encode_t, const TestValueB& v, Sink&& sink)
-{
-    v.encode(std::forward<Sink>(sink));
-}
-
 // ─── Typed Entry tests ─────────────────────────────────────────────
 
 // Compile-time probe for getBuffer<T>() constraint satisfaction.

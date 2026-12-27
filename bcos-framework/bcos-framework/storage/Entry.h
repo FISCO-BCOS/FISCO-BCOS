@@ -208,33 +208,32 @@ public:
     const void* getTypedPtr() const noexcept { return nullptr; }
 };
 
-// ─── tag_invoke infrastructure ─────────────────────────────────────
-// ADL anchor declared in bcos::storage.  Users must overload tag_invoke
-// in their own namespaces to provide encode for their types.
-void tag_invoke();  // not defined — poison pill to prevent unqualified calls
-
 // ─── Encode customization point object ────────────────────────────
-// Requires: tag_invoke(encode_t, const T&, Sink) where Sink is callable
-// with bytesConstRef, to be defined in T's associated namespace.
+// Dispatches to member function T::encode(Sink), where Sink is callable
+// with bytesConstRef.
 struct encode_t
 {
     template <typename T, typename Sink>
+        requires requires(const T& v, Sink&& sink) {
+            { v.encode(std::forward<Sink>(sink)) } -> std::same_as<void>;
+        }
     void operator()(const T& v, Sink&& sink) const
     {
-        tag_invoke(*this, v, std::forward<Sink>(sink));
+        v.encode(std::forward<Sink>(sink));
     }
 };
 inline constexpr encode_t encode{};
 
 // ─── Encodable concept ─────────────────────────────────────────────
-// Satisfied when tag_invoke(encode_t, v, sink) is well-formed.
 // Decode is intentionally NOT part of the protocol: nothing in Entry
 // reconstructs a typed value from raw bytes (getTyped() only returns a
 // pointer when the entry already holds a T).
+class Entry;
+
 template <typename T>
-concept Encodable = requires(const T& v) {
+concept Encodable = !std::same_as<std::remove_cvref_t<T>, Entry> && requires(const T& v) {
     {
-        encode(v, [](bytesConstRef) {})
+        v.encode([](bytesConstRef) {})
     } -> std::same_as<void>;
 };
 
@@ -263,8 +262,6 @@ public:
     const void* getTypedPtr() const noexcept { return &m_value; }
     std::type_index typeIndex() const noexcept { return typeid(T); }
 };
-
-class Entry;
 
 // Constraint for Entry's greedy constructor.  Spelled as a concept with the
 // class as a template parameter so member lookup of `set` is dependent and
