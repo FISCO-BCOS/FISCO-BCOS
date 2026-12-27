@@ -18,6 +18,7 @@
 
 #include <concepts>
 #include <coroutine>
+#include <memory>
 #include <type_traits>
 #include <utility>
 
@@ -67,67 +68,14 @@ constexpr decltype(auto) getAwaitable(Awaitable&& awaitable, Promise& promise)
     return promise.await_transform(std::forward<Awaitable>(awaitable));
 }
 
-template <class Task>
-concept HasMemberTplCoAwait =
-    requires(Task&& task) { std::forward<Task>(task).template operator co_await <>(); };
-template <class Task>
-concept HasADLTplCoAwait =
-    requires(Task&& task) { operator co_await <>(std::forward<Task>(task)); };
-
-template <class Type>
-using ConstLike = std::conditional_t<std::is_lvalue_reference_v<Type>,
-    std::add_lvalue_reference_t<const std::remove_reference_t<Type>>,
-    const std::remove_reference_t<Type>>;
-
+// Deterministic selection: member operator co_await, then ADL, then the object itself.
+// C++ forbids co_await in unevaluated contexts, so combined member/ADL overload resolution
+// cannot be reproduced losslessly here; callers must co_await the selected awaiter rather
+// than re-running co_await on the original operand.
 template <class Awaitable>
 constexpr decltype(auto) getAwaiter(Awaitable&& awaitable)
 {
-    if constexpr (HasMemberCoAwait<Awaitable> && HasADLCoAwait<Awaitable>)
-    {
-        // When a call has no viable "<>" template overload yet succeeds, its selected winner
-        // is non-template. Use template-only probes and cv/ref probes to spot common tie-break
-        // and cv/ref ranking cases; conservatively reject ambiguous or unclear combinations.
-        using Raw = std::remove_cvref_t<Awaitable>;
-        if constexpr (!HasMemberTplCoAwait<Awaitable> && !HasADLTplCoAwait<Awaitable>)
-        {
-            if constexpr (HasMemberCoAwait<ConstLike<Awaitable>> &&
-                          !HasADLCoAwait<ConstLike<Awaitable>>)
-            {
-                return operator co_await(std::forward<Awaitable>(awaitable));
-            }
-            else
-            {
-                return;
-            }
-        }
-        else if constexpr (HasMemberTplCoAwait<Awaitable> && !HasADLTplCoAwait<Awaitable>)
-        {
-            if constexpr (!HasADLCoAwait<ConstLike<Awaitable>> && !HasMemberCoAwait<Raw&&>)
-            {
-                return operator co_await(std::forward<Awaitable>(awaitable));
-            }
-            else
-            {
-                return;
-            }
-        }
-        else if constexpr (!HasMemberTplCoAwait<Awaitable> && HasADLTplCoAwait<Awaitable>)
-        {
-            if constexpr (!HasADLCoAwait<ConstLike<Awaitable>> && !HasMemberCoAwait<Raw&&>)
-            {
-                return std::forward<Awaitable>(awaitable).operator co_await();
-            }
-            else
-            {
-                return;
-            }
-        }
-        else
-        {
-            return;
-        }
-    }
-    else if constexpr (HasMemberCoAwait<Awaitable>)
+    if constexpr (HasMemberCoAwait<Awaitable>)
     {
         return std::forward<Awaitable>(awaitable).operator co_await();
     }
@@ -141,14 +89,37 @@ constexpr decltype(auto) getAwaiter(Awaitable&& awaitable)
     }
 }
 
+// Exposes only the awaiter interface (no operator co_await) so co_await on a view uses the
+// selected awaiter directly without re-querying operator co_await on the original operand.
+template <class Awaiter, class Promise>
+struct AwaiterView
+{
+    Awaiter* m_awaiter;
+
+    bool await_ready() { return static_cast<bool>(m_awaiter->await_ready()); }
+
+    decltype(auto) await_suspend(std::coroutine_handle<Promise> handle)
+    {
+        return m_awaiter->await_suspend(std::move(handle));
+    }
+
+    decltype(auto) await_resume() { return m_awaiter->await_resume(); }
+};
+
+template <class Promise, class Awaiter>
+AwaiterView<Awaiter, Promise> makeAwaiterView(Awaiter& awaiter)
+{
+    return AwaiterView<Awaiter, Promise>{std::addressof(awaiter)};
+}
+
 template <class Awaiter>
 auto asLvalue(Awaiter&&) -> Awaiter&;
 }  // namespace detail
 
 template <class Awaiter, class... Promise>
-concept IsAwaiter = requires(Awaiter& awaiter, std::coroutine_handle<Promise...> handle) {
+concept IsAwaiter = requires(Awaiter& awaiter) {
     awaiter.await_ready() ? 1 : 0;
-    { awaiter.await_suspend(handle) } -> detail::AwaitSuspendResult;
+    { awaiter.await_suspend(std::coroutine_handle<Promise...>{}) } -> detail::AwaitSuspendResult;
     awaiter.await_resume();
 };
 
@@ -164,7 +135,18 @@ constexpr decltype(auto) getAwaiter(Task&& task)
 template <class Task>
 constexpr decltype(auto) getAwaitable(Task&& task)
 {
-    return getAwaiter(std::forward<Task>(task));
+    using AwaiterRef = decltype(getAwaiter(std::forward<Task>(task)));
+    if constexpr (std::is_lvalue_reference_v<Task> || !std::is_reference_v<AwaiterRef>)
+    {
+        return getAwaiter(std::forward<Task>(task));
+    }
+    else
+    {
+        // Materialize an owned prvalue so binding a local reference to it extends lifetime
+        // instead of referring into a temporary operand.
+        using OwnedAwaiter = std::remove_cvref_t<AwaiterRef>;
+        return OwnedAwaiter(getAwaiter(std::forward<Task>(task)));
+    }
 }
 
 template <class Task, class... Promise>
@@ -188,6 +170,22 @@ template <class Task, class... Promise>
     requires IsAwaitableWithoutTransform<Task, Promise...>
 using AwaitableReturnTypeWithoutTransform =
     decltype(detail::asLvalue(std::declval<AwaiterWithoutTransformType<Task>>()).await_resume());
+
+namespace detail
+{
+// A reference result may only escape as a reference when the awaiter itself is a reference
+// (its storage is not a temporary materialized for co_await). Otherwise syncWait materializes
+// an owned value within the co_await full-expression and returns that value.
+template <class Task, class... Promise>
+concept PreservesAwaitReference =
+    std::is_reference_v<AwaitableReturnTypeWithoutTransform<Task, Promise...>> &&
+    std::is_reference_v<AwaiterWithoutTransformType<Task>>;
+
+template <class Task, class... Promise>
+using SyncWaitReturnType = std::conditional_t<PreservesAwaitReference<Task, Promise...>,
+    AwaitableReturnTypeWithoutTransform<Task, Promise...>,
+    std::remove_cvref_t<AwaitableReturnTypeWithoutTransform<Task, Promise...>>>;
+}  // namespace detail
 
 template <class Task, class... Promise>
     requires IsAwaitable<Task, Promise...>

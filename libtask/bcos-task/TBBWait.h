@@ -37,10 +37,11 @@ transactions in the following functions
 constexpr inline struct SyncWait
 {
     template <class Task>
-    auto operator()(Task&& task, auto&&... args) const -> AwaitableReturnType<Task>
-        requires IsAwaitable<Task>
+        requires IsAwaitableWithoutTransform<Task, task::Task<void>::promise_type>
+    auto operator()(Task&& task, auto&&... args) const
+        -> detail::SyncWaitReturnType<Task, task::Task<void>::promise_type>
     {
-        using ReturnType = AwaitableReturnType<Task>;
+        using ReturnType = detail::SyncWaitReturnType<Task, task::Task<void>::promise_type>;
         using ReturnTypeWrap = std::conditional_t<std::is_reference_v<ReturnType>,
             std::add_pointer_t<ReturnType>, ReturnType>;
         using ReturnVariant = std::conditional_t<std::is_void_v<ReturnType>,
@@ -56,21 +57,20 @@ constexpr inline struct SyncWait
                             auto&&...) -> task::Task<void> {
             try
             {
+                decltype(auto) awaiter = detail::getAwaiter(std::forward<Task>(task));
+                auto awaiterView = detail::makeAwaiterView<task::Task<void>::promise_type>(awaiter);
                 if constexpr (std::is_void_v<ReturnType>)
                 {
-                    co_await std::forward<Task>(task);
+                    co_await awaiterView;
+                }
+                else if constexpr (std::is_reference_v<ReturnType>)
+                {
+                    decltype(auto) ref = co_await awaiterView;
+                    result = std::addressof(ref);
                 }
                 else
                 {
-                    if constexpr (std::is_reference_v<ReturnType>)
-                    {
-                        decltype(auto) ref = co_await std::forward<Task>(task);
-                        result = std::addressof(ref);
-                    }
-                    else
-                    {
-                        result.template emplace<ReturnType>(co_await std::forward<Task>(task));
-                    }
+                    result.template emplace<ReturnType>(co_await awaiterView);
                 }
             }
             catch (...)
@@ -110,7 +110,7 @@ constexpr inline struct SyncWait
         {
             if constexpr (std::is_reference_v<ReturnType>)
             {
-                return *(std::get<ReturnTypeWrap>(result));
+                return static_cast<ReturnType>(*std::get<ReturnTypeWrap>(result));
             }
             else
             {
