@@ -152,7 +152,7 @@ public:
       : m_storage(storage), m_slot(std::move(slot))
     {}
 
-    auto readOne(auto key, auto&&... args) -> task::Task<task::AwaitableReturnType<
+    auto readOne(auto key, auto... args) -> task::Task<task::AwaitableReturnType<
         std::invoke_result_t<storage2::ReadOne, Storage&, decltype(key), decltype(args)...>>>
     {
         try
@@ -167,7 +167,7 @@ public:
         }
     }
 
-    auto readSome(auto&& keys, auto&&... args) -> task::Task<task::AwaitableReturnType<
+    auto readSome(auto keys, auto... args) -> task::Task<task::AwaitableReturnType<
         std::invoke_result_t<storage2::ReadSome, Storage&, decltype(keys), decltype(args)...>>>
     {
         try
@@ -182,7 +182,7 @@ public:
         }
     }
 
-    auto writeOne(auto key, auto value, auto&&... args)
+    auto writeOne(auto key, auto value, auto... args)
         -> task::Task<task::AwaitableReturnType<std::invoke_result_t<storage2::WriteOne, Storage&,
             decltype(key), decltype(value), decltype(args)...>>>
     {
@@ -208,7 +208,7 @@ public:
         }
     }
 
-    auto writeSome(auto&& keyValues, auto&&... args)
+    auto writeSome(auto keyValues, auto... args)
         -> task::Task<task::AwaitableReturnType<std::invoke_result_t<storage2::WriteSome, Storage&,
             decltype(keyValues), decltype(args)...>>>
     {
@@ -236,7 +236,7 @@ public:
         }
     }
 
-    auto removeOne(auto key, auto&&... args) -> task::Task<task::AwaitableReturnType<
+    auto removeOne(auto key, auto... args) -> task::Task<task::AwaitableReturnType<
         std::invoke_result_t<storage2::RemoveOne, Storage&, decltype(key), decltype(args)...>>>
     {
         try
@@ -251,7 +251,7 @@ public:
         }
     }
 
-    auto removeSome(auto&& keys, auto&&... args) -> task::Task<task::AwaitableReturnType<
+    auto removeSome(auto keys, auto... args) -> task::Task<task::AwaitableReturnType<
         std::invoke_result_t<storage2::RemoveSome, Storage&, decltype(keys), decltype(args)...>>>
     {
         try
@@ -266,7 +266,7 @@ public:
         }
     }
 
-    auto existsOne(auto key, auto&&... args) -> task::Task<task::AwaitableReturnType<
+    auto existsOne(auto key, auto... args) -> task::Task<task::AwaitableReturnType<
         std::invoke_result_t<storage2::ExistsOne, Storage&, decltype(key), decltype(args)...>>>
     {
         try
@@ -284,7 +284,7 @@ public:
     /// range() forwards the underlying iterator; a fault surfacing lazily from
     /// iterator.next() (not from the range() call itself) does NOT pass
     /// through this wrapper (known limitation, see file header comment).
-    auto range(auto&&... args) -> task::Task<
+    auto range(auto... args) -> task::Task<
         storage2::ReturnType<std::invoke_result_t<storage2::Range, Storage&, decltype(args)...>>>
     {
         try
@@ -317,7 +317,7 @@ public:
         }
     }
 
-    auto readSomeRaw(auto&& keys, auto... tags)
+    auto readSomeRaw(auto keys, auto... tags)
         -> task::Task<task::AwaitableReturnType<decltype(std::declval<Storage&>().readSomeRaw(
             std::forward<decltype(keys)>(keys), tags...))>>
         requires executor_v1::HasReadSomeRaw<Storage>

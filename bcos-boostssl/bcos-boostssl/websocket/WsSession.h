@@ -106,6 +106,8 @@ public:
     void setMaxWriteMsgSize(int32_t _maxWriteMsgSize);
 
     std::size_t writeQueueSize();
+    // Includes the write removed from the queue and still in progress.
+    bool hasPendingWrites() const;
 
     std::size_t callbackQueueSize();
 

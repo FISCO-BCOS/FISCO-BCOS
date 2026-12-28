@@ -20,6 +20,7 @@
 #include <bcos-framework/storage2/Storage.h>
 #include <bcos-framework/transaction-executor/StateKey.h>
 #include <bcos-task/Task.h>
+#include <bcos-task/Wait.h>
 #include <boost/test/unit_test.hpp>
 #include <evmc/evmc.hpp>
 
@@ -28,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 using bcos::executor_v1::StateKey;
 using bcos::executor_v1::StateValue;
@@ -80,6 +82,71 @@ struct FaultyStorage
 
     auto range(auto&&... args) { return m_inner.range(std::forward<decltype(args)>(args)...); }
 };
+
+struct ImmediateFaultStorage
+{
+    using Key = StateKey;
+    using Value = StateValue;
+
+    [[noreturn]] static void throwFault()
+    {
+        throw std::runtime_error("injected immediate storage fault");
+    }
+
+    auto readOneRaw(auto /*key*/, auto... /*tags*/)
+        -> bcos::task::Immediate<bcos::storage2::StorageValueType<Value>>
+    {
+        throwFault();
+    }
+
+    auto readSomeRaw(auto /*keys*/, auto... /*tags*/)
+        -> bcos::task::Immediate<std::vector<bcos::storage2::StorageValueType<Value>>>
+    {
+        throwFault();
+    }
+
+    auto readOne(auto /*key*/, auto... /*args*/) -> bcos::task::Immediate<std::optional<Value>>
+    {
+        throwFault();
+    }
+
+    auto readSome(auto /*keys*/, auto... /*args*/)
+        -> bcos::task::Immediate<std::vector<std::optional<Value>>>
+    {
+        throwFault();
+    }
+
+    auto writeOne(auto /*key*/, auto /*value*/, auto... /*args*/) -> bcos::task::Immediate<void>
+    {
+        throwFault();
+    }
+
+    auto writeSome(auto /*keyValues*/, auto... /*args*/) -> bcos::task::Immediate<void>
+    {
+        throwFault();
+    }
+
+    auto removeOne(auto /*key*/, auto... /*args*/) -> bcos::task::Immediate<void> { throwFault(); }
+
+    auto removeSome(auto /*keys*/, auto... /*args*/) -> bcos::task::Immediate<void>
+    {
+        throwFault();
+    }
+
+    auto existsOne(auto /*key*/, auto... /*args*/) -> bcos::task::Immediate<bool> { throwFault(); }
+};
+
+template <class Operation>
+void checkImmediateFaultRecorded(Operation&& operation)
+{
+    ImmediateFaultStorage storage;
+    auto slot = std::make_shared<OpStorageErrorSlot>();
+    eth::FaultRecordingStorage<ImmediateFaultStorage> recorder(storage, slot);
+
+    BOOST_CHECK_THROW(bcos::task::syncWait(operation(recorder)), std::runtime_error);
+    BOOST_REQUIRE(slot->poisoned());
+    BOOST_CHECK_EQUAL(slot->firstErrorMessage(), "injected immediate storage fault");
+}
 }  // namespace
 
 BOOST_AUTO_TEST_SUITE(OpStorageErrorGuardSuite)
@@ -173,6 +240,39 @@ BOOST_AUTO_TEST_CASE(SharedSlotAggregatesAcrossInstancesFirstErrorWins)
     direct.record(std::make_exception_ptr(std::runtime_error("first")));
     direct.record(std::make_exception_ptr(std::runtime_error("second")));
     BOOST_CHECK_EQUAL(direct.firstErrorMessage(), "first");
+}
+
+BOOST_AUTO_TEST_CASE(FaultRecorderCapturesInvocationTimeStorageFailures)
+{
+    checkImmediateFaultRecorded([](auto& recorder) {
+        return recorder.readOneRaw(StateKey{"table", "key"}, bcos::storage2::BYPASS_READ_SET);
+    });
+    checkImmediateFaultRecorded([](auto& recorder) {
+        return recorder.readSomeRaw(std::vector<StateKey>{{"table", "key"}},
+            bcos::storage2::BYPASS_READ_SET, bcos::storage2::BYPASS_MULTILAYER);
+    });
+    checkImmediateFaultRecorded(
+        [](auto& recorder) { return bcos::storage2::readOne(recorder, StateKey{"table", "key"}); });
+    checkImmediateFaultRecorded([](auto& recorder) {
+        return bcos::storage2::readSome(recorder, std::vector<StateKey>{{"table", "key"}});
+    });
+    checkImmediateFaultRecorded([](auto& recorder) {
+        return bcos::storage2::writeOne(recorder, StateKey{"table", "key"}, StateValue{"value"});
+    });
+    checkImmediateFaultRecorded([](auto& recorder) {
+        return bcos::storage2::writeSome(
+            recorder, std::vector<std::pair<StateKey, StateValue>>{
+                          {StateKey{"table", "key"}, StateValue{"value"}}});
+    });
+    checkImmediateFaultRecorded([](auto& recorder) {
+        return bcos::storage2::removeOne(recorder, StateKey{"table", "key"});
+    });
+    checkImmediateFaultRecorded([](auto& recorder) {
+        return bcos::storage2::removeSome(recorder, std::vector<StateKey>{{"table", "key"}});
+    });
+    checkImmediateFaultRecorded([](auto& recorder) {
+        return bcos::storage2::existsOne(recorder, StateKey{"table", "key"});
+    });
 }
 
 /// A healthy block leaves the slot clean: reads over working storage do not

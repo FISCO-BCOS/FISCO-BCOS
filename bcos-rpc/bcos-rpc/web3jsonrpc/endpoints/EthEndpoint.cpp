@@ -120,19 +120,6 @@ Json::Value pendingTransactionJson(protocol::Transaction const& transaction)
     return result;
 }
 
-/// op-geth's default `--rpc.gascap`: the gas budget an `eth_call` uses when the request omits
-/// `gas`. geth / op-geth fall back to this cap (or MaxUint64/2 when the cap is disabled) and
-/// never execute a call with a zero budget — a raw `gas=0` is rejected as "intrinsic gas too
-/// low". The target block's own gasLimit bounds it further when it is readable and non-zero.
-///
-/// On the estimate path this is also the ceiling: eth_estimateGas will not report a budget this
-/// node refuses to execute, so a transaction that needs more than this is answered with an
-/// out-of-gas error naming the allowance rather than with a number. That makes the constant a
-/// functional limit on what the method can estimate, not only a bound on how much work one
-/// request may cost; geth exposes the same number as `--rpc.gascap`, and making it configurable
-/// here is a follow-up, not something this PR changes silently.
-constexpr uint64_t c_ethCallGasCap = 50'000'000;
-
 /// The intrinsic-gas floor of a transaction: the Yellow Paper's G_transaction base cost (21,000),
 /// paid before the EVM runs. Named because eth_estimateGas floors its search here, and an unnamed
 /// literal in that expression is indistinguishable from a magic number. EIP-2028 is NOT part of
@@ -188,28 +175,23 @@ constexpr uint64_t c_estimateGasTolerance = 64;
 /// fail-closed arm to make it symmetric.
 ///
 /// `headerLimit` is only meaningful when `headerLimitFits` is true.
-std::optional<uint64_t> defaultGasFromHeader(
-    bool isEstimate, bool headerReadable, bool headerLimitFits, uint64_t headerLimit)
+std::optional<uint64_t> defaultGasFromHeader(uint64_t gasCap, bool isEstimate, bool headerReadable,
+    bool headerLimitFits, uint64_t headerLimit)
 {
     if (!headerReadable || !headerLimitFits)
     {
-        // Nothing usable in the header: refuse on the estimate arm, keep the cap on the call arm.
-        return isEstimate ? std::nullopt : std::optional<uint64_t>(c_ethCallGasCap);
+        return isEstimate ? std::nullopt : std::optional<uint64_t>(gasCap);
     }
     if (!isEstimate && headerLimit == 0)
     {
-        // A zero header limit cannot size a dry run -- a zero budget is rejected downstream as
-        // "intrinsic gas too low" -- so a plain call keeps the cap. The estimate arm deliberately
-        // does not take this fallback: it lets the 0 through and the run then fails, which is the
-        // fail-closed behaviour estimateGasMissingParentBlockFailsClosed pins.
-        return c_ethCallGasCap;
+        return gasCap;
     }
     // Capped on both arms. For the estimate arm this is load-bearing: the value becomes the budget
     // a dry run is executed with, and every retry re-enters call() through the caller-facing `gas`
     // field, which is clamped to the same cap. An uncapped ceiling let the search scan an interval
     // no probe could reach -- a 100M block limit with 60M required ran every retry at 50M and
     // answered the whole 100M.
-    return std::min(c_ethCallGasCap, headerLimit);
+    return std::min(gasCap, headerLimit);
 }
 
 /// The JSON-RPC `error` object for an eth_call / eth_estimateGas whose execution did not
@@ -1596,12 +1578,10 @@ task::Task<void> EthEndpoint::call(const Json::Value& request, Json::Value& resp
     {
         BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, "Invalid call request!"));
     }
-    // geth clamps caller-supplied gas to the RPC gas cap (rpc.gascap) on both the call
-    // and estimate paths (TransactionArgs::CallDefaults); without this an explicit
-    // gas up to 2^64-1 bypasses the cap and sizes execution for an unauthenticated caller.
-    if (call.gas.has_value() && call.gas.value() > c_ethCallGasCap)
+    // Explicit gas and estimates' retry probes obey the same node budget as omitted gas.
+    if (call.gas.has_value() && call.gas.value() > m_callGasCap)
     {
-        call.gas = c_ethCallGasCap;
+        call.gas = m_callGasCap;
     }
     auto const blockTag = toView(request[1U]);
     auto const [blockNumber, head] = co_await getBlockNumberAndHeadByTag(blockTag);
@@ -1646,11 +1626,12 @@ task::Task<void> EthEndpoint::call(const Json::Value& request, Json::Value& resp
                 headerLimit = static_cast<uint64_t>(limit);
             }
         }
-        // fail-closed: an unreadable header or an over-wide gasLimit must fail the request with a
-        // diagnosable message, not silently size the estimate against a constant.
-        chainBlockGasLimit =
-            defaultGasFromHeader(true, block != nullptr, headerLimitFits, headerLimit);
-        if (needsGasDefault && !chainBlockGasLimit.has_value())
+        chainBlockGasLimit = defaultGasFromHeader(
+            m_callGasCap, true, block != nullptr, headerLimitFits, headerLimit);
+        // Eth and Op interpret zero as a request for an executor default independent of this cap.
+        if (needsGasDefault && (!chainBlockGasLimit ||
+                                   (chainBlockGasLimit == 0 &&
+                                       usesEthereumFeeSemantics(m_nodeService->executorVersion()))))
         {
             BOOST_THROW_EXCEPTION(JsonRpcException(JsonRpcError::InternalError,
                 "Unable to read parent block gas limit for eth_estimateGas"));
@@ -1680,7 +1661,7 @@ task::Task<void> EthEndpoint::call(const Json::Value& request, Json::Value& resp
             }
         }
         chainBlockGasLimit =
-            defaultGasFromHeader(false, headerReadable, headerLimitFits, headerLimit);
+            defaultGasFromHeader(m_callGasCap, false, headerReadable, headerLimitFits, headerLimit);
     }
     // Await the sender's committed nonce HERE (a coroutine suspension) instead of blocking
     // the handler thread with task::syncWait inside takeToTransaction. Needed so validation
@@ -1823,7 +1804,7 @@ task::Task<void> EthEndpoint::estimateGas(const Json::Value& request, Json::Valu
     }
 
     u256 gasUsed;
-    uint64_t ceiling = c_ethCallGasCap;
+    uint64_t ceiling = m_callGasCap;
     // Pin the resolved block on EVERY probe, this one included. Re-resolving the caller's tag per
     // attempt would let the probes straddle a block boundary, and the loop's whole premise -- a
     // failure at or below the ceiling failed because of the budget -- holds only within one state.
@@ -1851,7 +1832,7 @@ task::Task<void> EthEndpoint::estimateGas(const Json::Value& request, Json::Valu
         // out-of-gas, and the number the node was actually willing to spend appears nowhere.
         auto const& message = probe["error"]["message"];
         auto const outOfGas = admissionError(protocol::TransactionStatus::OutOfGas).msg();
-        if (ceiling == c_ethCallGasCap && message.isString() &&
+        if (ceiling == m_callGasCap && message.isString() &&
             std::string_view(message.asString()).starts_with(outOfGas))
         {
             probe["error"]["message"] = std::string(outOfGas) +
@@ -3402,9 +3383,10 @@ task::Task<void> EthEndpoint::getProof(const Json::Value& request, Json::Value& 
     buildJsonContent(output, response);
 }
 
-bcos::rpc::EthEndpoint::EthEndpoint(
-    NodeService::Ptr nodeService, FilterSystem::Ptr filterSystem, bool syncTransaction)
+bcos::rpc::EthEndpoint::EthEndpoint(NodeService::Ptr nodeService, FilterSystem::Ptr filterSystem,
+    bool syncTransaction, uint64_t gasCap)
   : m_nodeService(std::move(nodeService)),
     m_filterSystem(std::move(filterSystem)),
-    m_syncTransaction(syncTransaction)
+    m_syncTransaction(syncTransaction),
+    m_callGasCap(gasCap)
 {}

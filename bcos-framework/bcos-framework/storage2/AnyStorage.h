@@ -118,7 +118,7 @@ private:
         virtual task::Task<void> removeOne(Key key, bool physical) = 0;
 
         virtual task::Task<std::unique_ptr<IteratorConcept>> rangeBegin() = 0;
-        virtual task::Task<std::unique_ptr<IteratorConcept>> rangeSeekBegin(const Key& key) = 0;
+        virtual task::Task<std::unique_ptr<IteratorConcept>> rangeSeekBegin(Key key) = 0;
 
         // Generic merge: iterate source and write to destination
         virtual task::Task<void> mergeFrom(StorageConcept& from) = 0;
@@ -221,7 +221,7 @@ private:
                 std::make_unique<IteratorModel<decltype(it)>>(std::move(it)));
         }
 
-        task::Task<std::unique_ptr<IteratorConcept>> rangeSeekBegin(const Key& key) override
+        task::Task<std::unique_ptr<IteratorConcept>> rangeSeekBegin(Key key) override
         {
             if constexpr (requires { m_storage->range(RANGE_SEEK, key); })
             {
@@ -335,8 +335,7 @@ public:
         co_return Iterator(std::move(ptr));
     }
 
-    auto range(RANGE_SEEK_TYPE /*unused*/, const Key& key)
-        -> task::Task<typename AnyStorage::Iterator>
+    auto range(RANGE_SEEK_TYPE /*unused*/, Key key) -> task::Task<typename AnyStorage::Iterator>
     {
         auto ptr = co_await m_self->rangeSeekBegin(key);
         co_return Iterator(std::move(ptr));

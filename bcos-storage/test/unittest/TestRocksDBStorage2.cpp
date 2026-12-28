@@ -1,6 +1,7 @@
 #include "bcos-framework/storage2/MemoryStorage.h"
 #include "bcos-framework/storage2/MultiLayerStorage.h"
 #include "bcos-framework/storage2/Storage.h"
+#include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-task/Wait.h"
 #include <bcos-framework/storage/Entry.h>
@@ -155,6 +156,34 @@ BOOST_AUTO_TEST_CASE(readWriteRemoveSeek)
     }());
 }
 
+BOOST_AUTO_TEST_CASE(readSomeVariableLengthKeys)
+{
+    task::syncWait([this]() -> task::Task<void> {
+        RocksDBStorage2<StateKey, StateValue, StateKeyResolver,
+            bcos::storage2::rocksdb::StateValueResolver>
+            storage(*originRocksDB, StateKeyResolver{}, StateValueResolver{});
+        std::vector<StateKey> keys;
+        std::vector<std::pair<StateKey, StateValue>> rows;
+        for (auto i : std::ranges::views::iota(0, 512))
+        {
+            auto table = fmt::format("{}-{}", std::string((i % 5) + 1, 't'), i % 13);
+            auto key =
+                fmt::format("{}-{}", std::string((i % 61) + 1, static_cast<char>('a' + i % 26)), i);
+            keys.emplace_back(table, key);
+            rows.emplace_back(keys.back(), StateValue{fmt::format("value-{}", i)});
+        }
+        co_await storage2::writeSome(storage, rows);
+
+        auto values = co_await storage2::readSome(storage, keys);
+        BOOST_REQUIRE_EQUAL(values.size(), keys.size());
+        for (auto i : std::ranges::views::iota(0, 512))
+        {
+            BOOST_REQUIRE(values[i].has_value());
+            BOOST_CHECK_EQUAL(values[i]->get(), fmt::format("value-{}", i));
+        }
+    }());
+}
+
 BOOST_AUTO_TEST_CASE(merge)
 {
     task::syncWait([this]() -> task::Task<void> {
@@ -278,6 +307,42 @@ BOOST_AUTO_TEST_CASE(mergeAppliesSourcesInArgumentOrder)
     }());
 }
 
+BOOST_AUTO_TEST_CASE(readSnapshotIsPointInTime)
+{
+    task::syncWait([this]() -> task::Task<void> {
+        RocksDBStorage2<StateKey, StateValue, StateKeyResolver, StateValueResolver> storage(
+            *originRocksDB, StateKeyResolver{}, StateValueResolver{});
+        StateKey const key{"state"sv, "account"sv};
+        StateKey const added{"state"sv, "added-after-snapshot"sv};
+        co_await storage2::writeOne(storage, key, storage::Entry{"old"});
+        auto before = storage.readSnapshot();
+
+        co_await storage2::writeOne(storage, key, storage::Entry{"new"});
+        co_await storage2::writeOne(storage, added, storage::Entry{"added"});
+        auto pinned = before.readSnapshot();
+        auto after = storage.readSnapshot();
+
+        auto const beforeRows = co_await storage2::readSome(before, std::array{key, added});
+        auto const pinnedRows = co_await storage2::readSome(pinned, std::array{key, added});
+        auto const afterRows = co_await storage2::readSome(after, std::array{key, added});
+        BOOST_REQUIRE(beforeRows[0] && pinnedRows[0] && afterRows[0] && afterRows[1]);
+        BOOST_CHECK_EQUAL(beforeRows[0]->get(), "old");
+        BOOST_CHECK(!beforeRows[1]);
+        BOOST_CHECK_EQUAL(pinnedRows[0]->get(), "old");
+        BOOST_CHECK(!pinnedRows[1]);
+        BOOST_CHECK_EQUAL(afterRows[0]->get(), "new");
+        BOOST_CHECK_EQUAL(afterRows[1]->get(), "added");
+
+        auto iterator = co_await storage2::range(before);
+        auto row = co_await iterator.next();
+        BOOST_REQUIRE(row);
+        auto const& value = std::get<1>(*row);
+        BOOST_REQUIRE(std::holds_alternative<storage::Entry>(value));
+        BOOST_CHECK_EQUAL(std::get<storage::Entry>(value).get(), "old");
+        BOOST_CHECK(!(co_await iterator.next()));
+    }());
+}
+
 BOOST_AUTO_TEST_CASE(finalizedSnapshotsKeepTheOldBackendAndBypassTheCache)
 {
     using namespace storage2::memory_storage;
@@ -309,6 +374,44 @@ BOOST_AUTO_TEST_CASE(finalizedSnapshotsKeepTheOldBackendAndBypassTheCache)
     BOOST_CHECK_EQUAL(duringRows[0]->get(), "old");
     BOOST_CHECK(!duringRows[1]);
     BOOST_CHECK_EQUAL(current->get(), "new");
+    auto const cached = task::syncWait(storage2::readOne(cache, key));
+    BOOST_REQUIRE(cached);
+    BOOST_CHECK_EQUAL(cached->get(), "new");
+}
+
+BOOST_AUTO_TEST_CASE(versionedFinalizedViewsUseRocksSnapshots)
+{
+    using namespace storage2::memory_storage;
+    using Layer = MemoryStorage<StateKey, StateValue, ORDERED | LOGICAL_DELETION>;
+    using Cache = MemoryStorage<StateKey, StateValue, CONCURRENT | LRU>;
+    TestCheckpointStorage checkpoint(path + "/versioned-checkpoints");
+    Cache cache(1);
+    cache.setMaxCapacity(1024 * 1024);
+    storage2::VersionedMultiLayerStorage<Layer, Cache, TestCheckpointStorage> storage(
+        checkpoint, cache);
+
+    StateKey const key{"state"sv, "account"sv};
+    StateKey const added{"state"sv, "added-after-snapshot"sv};
+    auto first = std::make_shared<Layer>();
+    task::syncWait(storage2::writeOne(*first, key, storage::Entry{"old"}));
+    storage.attach(h256(1), storage.finalizedTip(), {first});
+    task::syncWait(storage.finalizeUpTo(h256(1)));
+    auto before = storage.finalizedView();
+
+    auto second = std::make_shared<Layer>();
+    task::syncWait(storage2::writeOne(*second, key, storage::Entry{"new"}));
+    task::syncWait(storage2::writeOne(*second, added, storage::Entry{"added"}));
+    storage.attach(h256(2), h256(1), {second});
+    task::syncWait(storage.finalizeUpTo(h256(2)));
+    auto after = storage.finalizedView();
+
+    auto const beforeRows = task::syncWait(storage2::readSome(before, std::array{key, added}));
+    auto const afterRows = task::syncWait(storage2::readSome(after, std::array{key, added}));
+    BOOST_REQUIRE(beforeRows[0] && afterRows[0] && afterRows[1]);
+    BOOST_CHECK_EQUAL(beforeRows[0]->get(), "old");
+    BOOST_CHECK(!beforeRows[1]);
+    BOOST_CHECK_EQUAL(afterRows[0]->get(), "new");
+    BOOST_CHECK_EQUAL(afterRows[1]->get(), "added");
     auto const cached = task::syncWait(storage2::readOne(cache, key));
     BOOST_REQUIRE(cached);
     BOOST_CHECK_EQUAL(cached->get(), "new");

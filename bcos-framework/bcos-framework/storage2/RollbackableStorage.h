@@ -187,13 +187,12 @@ public:
         co_await storage2::writeOne(m_storage.get(), std::move(key), std::move(value));
     }
 
-    auto removeOne(auto key, auto&&... args)
+    auto removeOne(auto key, auto... args)
         -> task::Task<task::AwaitableReturnType<std::invoke_result_t<storage2::RemoveOne,
             std::add_lvalue_reference_t<Storage>, decltype(key), decltype(args)...>>>
     {
         co_await storeOldValues(std::ranges::views::single(key), false);
-        co_return co_await storage2::removeOne(
-            m_storage.get(), std::move(key), std::forward<decltype(args)>(args)...);
+        co_return co_await storage2::removeOne(m_storage.get(), std::move(key), std::move(args)...);
     }
 
     auto removeSome(std::ranges::input_range auto keys)
@@ -204,11 +203,11 @@ public:
         co_return co_await storage2::removeSome(m_storage.get(), std::move(keys));
     }
 
-    auto range(auto&&... args)
+    auto range(auto... args)
         -> task::Task<storage2::ReturnType<std::invoke_result_t<storage2::Range,
             std::add_lvalue_reference_t<Storage>, decltype(args)...>>>
     {
-        co_return co_await storage2::range(m_storage.get(), std::forward<decltype(args)>(args)...);
+        co_return co_await storage2::range(m_storage.get(), std::move(args)...);
     }
 };
 
