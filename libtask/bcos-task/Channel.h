@@ -145,15 +145,8 @@ public:
 
     bool push(T&& value) { return push(value); }
 
-    bool tryPush(T& value) { return push(value); }
-    bool tryPush(T&& value) { return push(value); }
-
-    // Graceful close: no new items accepted; queued items remain drainable and the close error is
-    // thrown once the ring is empty. Parked consumers see an empty ring and wake with closeError.
-    void close(std::exception_ptr error = nullptr) { closeImpl(std::move(error), false); }
-
-    // Abortive close: drops queued items immediately, resets byte usage and wakes everyone now.
-    void cancel(std::exception_ptr error = nullptr) { closeImpl(std::move(error), true); }
+    // Terminal close: drops queued items immediately, resets byte usage and wakes everyone now.
+    void cancel(std::exception_ptr error = nullptr) { closeImpl(std::move(error)); }
 
     bool closed() const
     {
@@ -841,7 +834,7 @@ private:
         ProducerSlot m_node{};
     };
 
-    void closeImpl(std::exception_ptr error, bool discard)
+    void closeImpl(std::exception_ptr error)
     {
         std::vector<std::shared_ptr<WaitRecord>> consumers;
         std::vector<std::shared_ptr<WaitRecord>> producers;
@@ -858,18 +851,15 @@ private:
             m_state->closeError =
                 error ? error : std::make_exception_ptr(std::runtime_error("channel closed"));
 
-            if (discard)
+            for (std::size_t i = 0; i < m_state->m_count; ++i)
             {
-                for (std::size_t i = 0; i < m_state->m_count; ++i)
-                {
-                    m_state->slots[m_state->head].reset();
-                    m_state->head = (m_state->head + 1) % m_state->capacity();
-                }
-                m_state->tail = 0;
-                m_state->head = 0;
-                m_state->m_count = 0;
-                m_state->queuedBytes = 0;
+                m_state->slots[m_state->head].reset();
+                m_state->head = (m_state->head + 1) % m_state->capacity();
             }
+            m_state->tail = 0;
+            m_state->head = 0;
+            m_state->m_count = 0;
+            m_state->queuedBytes = 0;
 
             while (m_state->consHead)
             {

@@ -131,7 +131,6 @@ public:
     void disconnect(DisconnectReason _reason) override;
 
     void setInboundChannel(std::shared_ptr<InboundChannel> _channel);
-    std::shared_ptr<InboundChannel> inboundChannel() const;
     void setCloseHandler(std::function<void(NetworkException, SessionFace::Ptr)> _handler) override;
     void setP2PSession(std::weak_ptr<P2PSession> _p2pSession) override;
 

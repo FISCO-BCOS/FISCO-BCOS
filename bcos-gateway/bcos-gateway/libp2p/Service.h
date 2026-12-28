@@ -118,10 +118,9 @@ public:
     void eraseHandlerByMsgType(uint16_t _type) override;
 
     // Global bounded inbound channel and its fixed pool of homogeneous pull workers.
-    // One queue bounds aggregate in-flight memory independent of connection count; N workers
-    // share the existing IOServicePool threads and dispatch synchronously via onMessage().
-    // Capacity/worker count can be tuned before start(). start() after stop() starts a fresh
-    // generation with a fresh channel if the previous one was cancelled.
+    // Queue budget is fixed to DEFAULT_INBOUND_QUEUE_* and worker count defaults to the pool's
+    // IOServicePool size (or hardware_concurrency if unavailable). start() after stop() starts a
+    // fresh generation with a fresh channel if the previous one was cancelled.
     constexpr static std::size_t DEFAULT_INBOUND_QUEUE_SIZE = 16384;
     constexpr static std::size_t DEFAULT_INBOUND_QUEUE_BYTES = 256ULL * 1024 * 1024;
 
@@ -130,9 +129,6 @@ public:
         std::shared_lock lock(x_inboundChannel);
         return m_inboundChannel;
     }
-    std::size_t inboundWorkerCount() const { return m_inboundWorkerCount; }
-    void setInboundWorkerCount(std::size_t _count) { m_inboundWorkerCount = _count; }
-    void setInboundQueueCapacity(std::size_t _maxCount, std::size_t _maxBytes);
 
     void setOnMessageHandler(
         std::function<std::optional<bcos::Error>(SessionFace::Ptr, const Message&)> _handler);
@@ -197,8 +193,6 @@ protected:
     mutable std::shared_mutex x_inboundChannel;
     std::atomic<uint64_t> m_generation{0};
     std::size_t m_inboundWorkerCount{0};
-    std::size_t m_inboundMaxCount{DEFAULT_INBOUND_QUEUE_SIZE};
-    std::size_t m_inboundMaxBytes{DEFAULT_INBOUND_QUEUE_BYTES};
 
     std::array<MessageHandler, bcos::gateway::GatewayMessageType::All> m_msgHandlers{};
     mutable std::shared_mutex x_msgHandlers;

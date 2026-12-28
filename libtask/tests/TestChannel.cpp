@@ -61,32 +61,8 @@ BOOST_AUTO_TEST_CASE(parkedRecvIsWokenByPushFromAnotherThread)
     producer.join();
 }
 
-BOOST_AUTO_TEST_CASE(closeWakesParkedRecvAndQueuedValuesDrain)
+BOOST_AUTO_TEST_CASE(cancelWakesParkedRecvWithError)
 {
-    Channel<int> channel(inlinePoster(), 16);
-    channel.push(7);
-    channel.push(8);
-    channel.close(std::make_exception_ptr(std::runtime_error("peer gone")));
-    BOOST_CHECK(!channel.push(9));
-
-    auto result = syncWait([](Channel<int>& ch) -> Task<std::vector<int>> {
-        std::vector<int> values;
-        try
-        {
-            while (true)
-            {
-                values.push_back(co_await ch.recv());
-            }
-        }
-        catch (const std::exception& e)
-        {
-            BOOST_CHECK_EQUAL(e.what(), std::string("peer gone"));
-        }
-        co_return values;
-    }(channel));
-    const std::vector<int> expected{7, 8};
-    BOOST_CHECK(result == expected);
-
     std::promise<std::string> failure;
     Channel<int> parked(inlinePoster(), 1);
     bcos::task::wait([](Channel<int>& ch, std::promise<std::string>& out) -> Task<void> {
@@ -99,8 +75,9 @@ BOOST_AUTO_TEST_CASE(closeWakesParkedRecvAndQueuedValuesDrain)
             out.set_value(e.what());
         }
     }(parked, failure));
-    parked.close(std::make_exception_ptr(std::runtime_error("stopped")));
+    parked.cancel(std::make_exception_ptr(std::runtime_error("stopped")));
     BOOST_CHECK_EQUAL(failure.get_future().get(), "stopped");
+    BOOST_CHECK_EQUAL(parked.size(), 0U);
 }
 
 BOOST_AUTO_TEST_CASE(cancelDropsQueueAndWakesParkedConsumersAndProducersImmediately)
@@ -247,20 +224,18 @@ BOOST_AUTO_TEST_CASE(twoConsumersReceiveWithoutDisplacement)
 
 namespace
 {
-Task<std::size_t> drainUntilClosed(Channel<int>& ch, std::vector<std::atomic<int>>& seen)
+Task<std::size_t> drainUntilSentinel(Channel<int>& ch, std::vector<std::atomic<int>>& seen)
 {
     std::size_t count = 0;
-    try
+    while (true)
     {
-        while (true)
+        int value = co_await ch.recv();
+        if (value < 0)
         {
-            int value = co_await ch.recv();
-            seen[static_cast<std::size_t>(value)].fetch_add(1, std::memory_order_relaxed);
-            ++count;
+            break;
         }
-    }
-    catch (const std::exception&)
-    {
+        seen[static_cast<std::size_t>(value)].fetch_add(1, std::memory_order_relaxed);
+        ++count;
     }
     co_return count;
 }
@@ -295,7 +270,7 @@ BOOST_AUTO_TEST_CASE(mpmcStressDeliversEveryItemExactlyOnce)
     {
         consumers.emplace_back([&, i]() {
             received[static_cast<std::size_t>(i)] =
-                bcos::task::syncWait(drainUntilClosed(*channel, seen));
+                bcos::task::syncWait(drainUntilSentinel(*channel, seen));
         });
     }
 
@@ -310,7 +285,11 @@ BOOST_AUTO_TEST_CASE(mpmcStressDeliversEveryItemExactlyOnce)
     {
         t.join();
     }
-    channel->close();
+    // Sentinels enqueued after all producers joined sit behind every real item in the FIFO ring.
+    for (int i = 0; i < producerCount; ++i)
+    {
+        BOOST_CHECK(bcos::task::syncWait(channel->send(-1)));
+    }
     for (auto& t : consumers)
     {
         t.join();
@@ -355,7 +334,7 @@ BOOST_AUTO_TEST_CASE(posterFailureFallsBackToInlineResumeForBothSides)
     BOOST_CHECK_EQUAL(syncWait(producerSide.recv()), 2);
 }
 
-BOOST_AUTO_TEST_CASE(closeWakesAllProducersEvenWhenPosterThrows)
+BOOST_AUTO_TEST_CASE(cancelWakesAllProducersEvenWhenPosterThrows)
 {
     for (bool throwFromPoster : {false, true})
     {
@@ -377,7 +356,7 @@ BOOST_AUTO_TEST_CASE(closeWakesAllProducersEvenWhenPosterThrows)
         bcos::task::wait([](Channel<int>& ch, std::promise<bool>& out) -> Task<void> {
             out.set_value(co_await ch.send(3));
         }(channel, second));
-        BOOST_CHECK_NO_THROW(channel.close());
+        BOOST_CHECK_NO_THROW(channel.cancel());
         BOOST_CHECK(!first.get_future().get());
         BOOST_CHECK(!second.get_future().get());
         BOOST_CHECK(!syncWait(channel.send(4)));
@@ -495,7 +474,7 @@ Task<void> sendStoreResult(Channel<int>& ch, int v, Channel<int>::Poster poster,
 }
 }  // namespace
 
-BOOST_AUTO_TEST_CASE(closeInlineReentrantSiblingDestroyDoesNotResumeFreedFrame)
+BOOST_AUTO_TEST_CASE(cancelInlineReentrantSiblingDestroyDoesNotResumeFreedFrame)
 {
     Channel<int> ch(inlinePoster(), 4);
     std::atomic<int> caughtA{0};
@@ -509,7 +488,7 @@ BOOST_AUTO_TEST_CASE(closeInlineReentrantSiblingDestroyDoesNotResumeFreedFrame)
     tB->start();
     BOOST_REQUIRE_EQUAL(ch.stats().consumerWaiters, 2U);
 
-    BOOST_CHECK_NO_THROW(ch.close());
+    BOOST_CHECK_NO_THROW(ch.cancel());
     BOOST_CHECK_EQUAL(caughtA.load(), 1);
     BOOST_CHECK(!tB.has_value());
     BOOST_CHECK_EQUAL(doneB.load(), 0);

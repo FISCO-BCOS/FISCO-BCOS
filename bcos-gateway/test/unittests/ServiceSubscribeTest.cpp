@@ -132,9 +132,8 @@ bool waitForCondition(const std::function<bool()>& predicate, std::chrono::milli
 BOOST_AUTO_TEST_CASE(fullQueueBackpressuresProducer)
 {
     auto service = std::make_shared<Service>(P2PInfo("selfP2pID", "selfRawP2pID"));
-    service->setInboundWorkerCount(1);
-    service->setInboundQueueCapacity(1, 0);  // max 1 item in ring, byte budget unlimited
-    auto host = std::make_shared<TestHost>(2);
+    // 1-thread pool gives default worker count = 1 while the default ring capacity is used.
+    auto host = std::make_shared<TestHost>(1);
     service->setHost(host);
 
     auto session = makeP2PSession();
@@ -156,23 +155,33 @@ BOOST_AUTO_TEST_CASE(fullQueueBackpressuresProducer)
     auto channel = service->inboundChannel();
     BOOST_REQUIRE(channel != nullptr);
 
-    BOOST_CHECK(task::syncWait(channel->send(makeInbound(session, GatewayMessageType::ForwardMessage, 1))));
+    BOOST_CHECK(task::syncWait(
+        channel->send(makeInbound(session, GatewayMessageType::ForwardMessage, 1))));
     BOOST_REQUIRE(firstFuture.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
 
-    // Fills the single ring slot while worker 1 is occupied.
-    BOOST_CHECK(task::syncWait(channel->send(makeInbound(session, GatewayMessageType::ForwardMessage, 2))));
-    BOOST_CHECK_EQUAL(channel->size(), 1);
+    // Worker is blocked inside the first handler (cannot pop): fill the default ring to capacity.
+    std::size_t expectedTotal = 1;
+    uint32_t seq = 2;
+    while (channel->push(makeInbound(session, GatewayMessageType::ForwardMessage, seq++)))
+    {
+        ++expectedTotal;
+    }
+    BOOST_CHECK_EQUAL(channel->size(), Service::DEFAULT_INBOUND_QUEUE_SIZE);
 
-    auto third = std::async(std::launch::async, [channel, session]() {
-        return task::syncWait(channel->send(makeInbound(session, GatewayMessageType::ForwardMessage, 3)));
+    auto third = std::async(std::launch::async, [channel, session, seq]() {
+        return task::syncWait(
+            channel->send(makeInbound(session, GatewayMessageType::ForwardMessage, seq)));
     });
+    ++expectedTotal;
     BOOST_CHECK(third.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout);
-    BOOST_CHECK(channel->stats().producerWaiters >= 1);
+    BOOST_CHECK(waitForCondition(
+        [&]() { return channel->stats().producerWaiters >= 1; }, std::chrono::seconds(1)));
 
     releaseFirst.set_value();
-    BOOST_CHECK(third.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+    BOOST_CHECK(third.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
     BOOST_CHECK(third.get());
-    BOOST_CHECK(waitForCondition([&]() { return handled.load() == 3; }, std::chrono::seconds(1)));
+    BOOST_CHECK(waitForCondition([&]() { return handled.load() == (int)expectedTotal; },
+        std::chrono::seconds(5)));
 
     service->stop();
     host->stop();
@@ -181,7 +190,6 @@ BOOST_AUTO_TEST_CASE(fullQueueBackpressuresProducer)
 BOOST_AUTO_TEST_CASE(workersConsumeConcurrentlyInParallel)
 {
     auto service = std::make_shared<Service>(P2PInfo("selfP2pID", "selfRawP2pID"));
-    service->setInboundWorkerCount(4);
     auto host = std::make_shared<TestHost>(4);
     service->setHost(host);
 
@@ -244,7 +252,6 @@ BOOST_AUTO_TEST_CASE(legacyOnMessageAndHandlerWorkSynchronously)
 BOOST_AUTO_TEST_CASE(workerPullPathDispatchesThroughOnMessage)
 {
     auto service = std::make_shared<Service>(P2PInfo("selfP2pID", "selfRawP2pID"));
-    service->setInboundWorkerCount(2);
     auto host = std::make_shared<TestHost>(2);
     service->setHost(host);
 
@@ -316,7 +323,7 @@ BOOST_AUTO_TEST_CASE(gatewayRegistersStandardHandlersAndStopCancelsQueue)
 BOOST_AUTO_TEST_CASE(workersYieldPoolUnderContinuousLoad)
 {
     auto service = std::make_shared<Service>(P2PInfo("selfP2pID", "selfRawP2pID"));
-    service->setInboundWorkerCount(2);  // 2 workers on a 2-thread pool: both threads could starve
+    // 2 workers on a 2-thread pool (default ioWorkerCount()): both threads could starve without yield
     auto host = std::make_shared<TestHost>(2);
     service->setHost(host);
 
@@ -367,7 +374,6 @@ BOOST_AUTO_TEST_CASE(workersYieldPoolUnderContinuousLoad)
 BOOST_AUTO_TEST_CASE(idleOwnerReleaseDestroysServiceAndStopsHost)
 {
     auto service = std::make_shared<Service>(P2PInfo("selfP2pID", "selfRawP2pID"));
-    service->setInboundWorkerCount(2);
     auto host = std::make_shared<TestHost>(2);
     service->setHost(host);
 
@@ -386,7 +392,6 @@ BOOST_AUTO_TEST_CASE(idleOwnerReleaseDestroysServiceAndStopsHost)
 BOOST_AUTO_TEST_CASE(serviceRestartAfterStopDeliversMessages)
 {
     auto service = std::make_shared<Service>(P2PInfo("selfP2pID", "selfRawP2pID"));
-    service->setInboundWorkerCount(2);
     auto host = std::make_shared<TestHost>(2);
     service->setHost(host);
 
@@ -429,7 +434,6 @@ BOOST_AUTO_TEST_CASE(serviceRestartAfterStopDeliversMessages)
 BOOST_AUTO_TEST_CASE(serviceStopBeforeFirstStartThenStartDeliversMessages)
 {
     auto service = std::make_shared<Service>(P2PInfo("selfP2pID", "selfRawP2pID"));
-    service->setInboundWorkerCount(2);
     auto host = std::make_shared<TestHost>(2);
     service->setHost(host);
 
@@ -533,7 +537,6 @@ BOOST_AUTO_TEST_CASE(concurrentInboundChannelAccessorAndFactoryAccess)
     auto factory = std::make_shared<SessionFactory>(
         P2PInfo("selfP2pID", "selfRawP2pID"), 1024, 65536, 4096, 65536, false);
     auto service = std::make_shared<Service>(P2PInfo("selfP2pID", "selfRawP2pID"));
-    service->setInboundWorkerCount(1);
     auto host = std::make_shared<TestHost>(1, factory);
     service->setHost(host);
     service->start();
@@ -581,7 +584,6 @@ BOOST_AUTO_TEST_CASE(concurrentInboundChannelAccessorAndFactoryAccess)
 BOOST_AUTO_TEST_CASE(workerSurvivesNonStdHandlerException)
 {
     auto service = std::make_shared<Service>(P2PInfo("selfP2pID", "selfRawP2pID"));
-    service->setInboundWorkerCount(2);
     auto host = std::make_shared<TestHost>(2);
     service->setHost(host);
 

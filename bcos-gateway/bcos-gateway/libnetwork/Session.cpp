@@ -1136,10 +1136,6 @@ void bcos::gateway::Session::setInboundChannel(std::shared_ptr<InboundChannel> _
 {
     m_inboundChannel = std::move(_channel);
 }
-std::shared_ptr<InboundChannel> bcos::gateway::Session::inboundChannel() const
-{
-    return m_inboundChannel;
-}
 void bcos::gateway::Session::setCloseHandler(
     std::function<void(NetworkException, SessionFace::Ptr)> _handler)
 {

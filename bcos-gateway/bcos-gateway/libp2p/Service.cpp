@@ -162,30 +162,6 @@ void Service::stop()
     }
 }
 
-void Service::setInboundQueueCapacity(std::size_t _maxCount, std::size_t _maxBytes)
-{
-    std::shared_ptr<InboundChannel> oldChannel;
-    {
-        std::unique_lock lock(x_inboundChannel);
-        m_inboundMaxCount = _maxCount;
-        m_inboundMaxBytes = _maxBytes;
-        if (!m_run)
-        {
-            auto newChannel = createInboundChannel();
-            oldChannel = std::move(m_inboundChannel);
-            m_inboundChannel = std::move(newChannel);
-            if (m_host && m_host->sessionFactory())
-            {
-                m_host->sessionFactory()->setInboundChannel(m_inboundChannel);
-            }
-        }
-    }
-    if (oldChannel)
-    {
-        oldChannel->cancel();
-    }
-}
-
 std::shared_ptr<InboundChannel> Service::createInboundChannel()
 {
     return std::make_shared<InboundChannel>(
@@ -200,7 +176,7 @@ std::shared_ptr<InboundChannel> Service::createInboundChannel()
                 wake();
             }
         },
-        m_inboundMaxCount, m_inboundMaxBytes, inboundMessageBytes);
+        DEFAULT_INBOUND_QUEUE_SIZE, DEFAULT_INBOUND_QUEUE_BYTES, inboundMessageBytes);
 }
 
 void Service::ensureInboundChannel()
