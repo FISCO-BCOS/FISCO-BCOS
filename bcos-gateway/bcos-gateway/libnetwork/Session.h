@@ -107,8 +107,6 @@ public:
     // only for sessions that actually carry large messages. Must stay well above the message
     // header length so the first read can always make forward progress.
     constexpr static const std::size_t INITIAL_SESSION_RECV_BUFFER_SIZE = 16 * 1024UL;
-    constexpr static const std::size_t MAX_RECV_QUEUE_FRAMES = 1024;
-    constexpr static const std::size_t MAX_RECV_QUEUE_BYTES = 64 * 1024 * 1024UL;
 
     Session(std::shared_ptr<SocketFace> socket, Host& server,
         size_t _recvBufferSize = INITIAL_SESSION_RECV_BUFFER_SIZE, bool _forceSize = false);
@@ -131,10 +129,11 @@ public:
     template <typename ReadPolicy>
     void startWithPolicy();
     void disconnect(DisconnectReason _reason) override;
-    void cancelReceive(NetworkException _error) override;
 
-    task::Task<Message> recvMessage() override;
-    std::size_t recvQueueSize() const;
+    void setInboundChannel(std::shared_ptr<InboundChannel> _channel);
+    std::shared_ptr<InboundChannel> inboundChannel() const;
+    void setCloseHandler(std::function<void(NetworkException, SessionFace::Ptr)> _handler) override;
+    void setP2PSession(std::weak_ptr<P2PSession> _p2pSession) override;
 
     task::Task<std::optional<Message>> fastSendMessage(const Message& message,
         ::ranges::any_view<bytesConstRef> payloads, Options options) override;
@@ -153,11 +152,6 @@ public:
     virtual void setSocket(const std::shared_ptr<SocketFace>& socket);
 
     SessionCallbackManager& sessionCallbackManager() const;
-
-    virtual const std::function<void(NetworkException, SessionFace::Ptr, Message)>&
-    messageHandler();
-    void setMessageHandler(
-        std::function<void(NetworkException, SessionFace::Ptr, Message)> messageHandler) override;
 
     // handle before sending message: if the check fails (returns an error), the message is not
     // sent and a NetworkException surfaces so coroutine retry loops can stop. The handler receives
@@ -254,7 +248,7 @@ private:
     // down); calling it directly from an arbitrary thread would reintroduce the original race.
     void closeSocket(DisconnectReason _reason);
     bool isLocalResponse(const Message& _message) const;
-    void onReceiveError(NetworkException const& _error, Message _message);
+    void deliverLocalResponse(Message message);
 
 public:
     /// Check error code after reading and drop peer if error code.
@@ -267,9 +261,6 @@ public:
     /// concurrent callers return immediately and rely on the in-flight writer (or writeLoop's
     /// single exit) to drain the queue.
     void write();
-
-    /// called by the read loop to deal with a decoded message
-    void onMessage(NetworkException const& e, Message message);
 
     /// Settle one queued callback that resumes a suspended waiter, delivering `args...` to it.
     /// The settle error is chosen at the call site, per callback signature: a payload callback
@@ -317,7 +308,11 @@ public:
 
     std::reference_wrapper<Host> m_server;  ///< The host that owns us. Never null.
     std::shared_ptr<SocketFace> m_socket;   ///< Socket of peer's connection.
-    task::Channel<Message> m_recvChannel;
+    // Global bounded inbound channel shared by all sessions of the owning Service. Set once
+    // before start() via setInboundChannel (or injected by SessionFactory).
+    std::shared_ptr<InboundChannel> m_inboundChannel;
+    std::weak_ptr<P2PSession> m_p2pSession;
+    std::function<void(NetworkException, SessionFace::Ptr)> m_closeHandler;
 
     tbb::concurrent_queue<Payload> m_writeQueue;
     // Single-flight flag guarding the write path: write() CASes it to true to claim the writer
@@ -333,7 +328,6 @@ public:
 
     // Owned by the Host (m_server) that created us. Never null, like m_server.
     std::reference_wrapper<SessionCallbackManager> m_sessionCallbackManager;
-    std::function<void(NetworkException, SessionFace::Ptr, Message)> m_messageHandler;
     std::function<std::optional<bcos::Error>(SessionFace&, const Message&, uint32_t)>
         m_beforeMessageHandler;
 
@@ -397,8 +391,15 @@ public:
     virtual std::shared_ptr<SessionFace> createSession(
         Host& _server, std::shared_ptr<SocketFace> const& _socket);
 
+    void setInboundChannel(std::shared_ptr<InboundChannel> _channel)
+    {
+        m_inboundChannel = std::move(_channel);
+    }
+    std::shared_ptr<InboundChannel> inboundChannel() const { return m_inboundChannel; }
+
 private:
     P2PInfo m_hostInfo;
+    std::shared_ptr<InboundChannel> m_inboundChannel;
     uint32_t m_sessionRecvBufferSize;
     uint32_t m_allowMaxMsgSize{0};
     uint32_t m_maxReadDataSize{0};

@@ -56,6 +56,11 @@ public:
 
     virtual bi::tcp::acceptor* acceptor();
 
+    std::size_t ioWorkerCount() const noexcept
+    {
+        return m_ioServicePool ? m_ioServicePool->size() : 0;
+    }
+
     virtual void setVerifyCallback(
         const std::shared_ptr<SocketFace>& socket, VerifyCallback callback, bool /*unused*/ = true);
 
@@ -89,24 +94,26 @@ public:
         static void invoke(ASIOInterface* self, const std::shared_ptr<SocketFace>& socket,
             boost::asio::mutable_buffer buffers, ReadSomeHandler completion)
         {
-            switch (self->m_type)
-            {
-            case TCP_ONLY:
-                socket->ref().async_read_some(buffers, std::move(completion));
-                break;
-            case SSL:
-                socket->sslref().async_read_some(buffers, std::move(completion));
-                break;
-            default:
-                // total completion: an unexpected type must still answer the read, or the
-                // awaiting read-loop coroutine pins forever. Post the completion so it runs on
-                // the socket's io thread like every other asio completion.
-                boost::asio::post(
-                    socket->ioService(), [completion = std::move(completion)]() mutable {
-                        completion(boost::asio::error::operation_not_supported, std::size_t{0});
-                    });
-                break;
-            }
+            auto type = self->m_type;
+            // Serialize initiation onto the socket's own io_context (FIB-184): readLoop can be
+            // resumed from channel backpressure, and dispatch runs inline when already on the
+            // socket's io_context thread (zero extra post on the steady-state read path).
+            boost::asio::dispatch(socket->ioService().get_executor(),
+                [type, socket, buffers, completion = std::move(completion)]() mutable {
+                    switch (type)
+                    {
+                    case TCP_ONLY:
+                        socket->ref().async_read_some(buffers, std::move(completion));
+                        break;
+                    case SSL:
+                        socket->sslref().async_read_some(buffers, std::move(completion));
+                        break;
+                    default:
+                        completion(
+                            boost::asio::error::operation_not_supported, std::size_t{0});
+                        break;
+                    }
+                });
         }
     };
 

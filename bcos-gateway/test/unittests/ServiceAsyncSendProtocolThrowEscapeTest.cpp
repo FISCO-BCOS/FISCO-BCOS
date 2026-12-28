@@ -73,9 +73,6 @@ public:
         co_return std::nullopt;
     }
     std::shared_ptr<SocketFace> socket() override { return nullptr; }
-    void setMessageHandler(
-        std::function<void(NetworkException, SessionFace::Ptr, Message)>) override
-    {}
     void setBeforeMessageHandler(
         std::function<std::optional<bcos::Error>(SessionFace&, const Message&, uint32_t)>) override
     {}

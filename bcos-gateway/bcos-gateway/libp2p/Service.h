@@ -26,18 +26,6 @@ namespace bcos::gateway
 class Host;
 class Gateway;
 
-struct InboundMessage
-{
-    P2PSession::Ptr session;
-    Message message;
-};
-using InboundChannel = task::Channel<InboundMessage>;
-
-inline std::size_t inboundMessageBytes(const InboundMessage& _inbound)
-{
-    return _inbound.message.ownedStorageBytes();
-}
-
 class Service : public P2PInterface, public std::enable_shared_from_this<Service>
 {
 public:
@@ -56,8 +44,8 @@ public:
     virtual void onConnect(
         NetworkException e, P2PInfo const& p2pInfo, std::shared_ptr<SessionFace> session);
     virtual void onDisconnect(NetworkException e, P2PSession::Ptr p2pSession);
-    virtual task::Task<void> onMessage(NetworkException e, SessionFace::Ptr session,
-        Message message, std::weak_ptr<P2PSession> p2pSessionWeakPtr);
+    virtual void onMessage(NetworkException e, SessionFace::Ptr session, Message message,
+        std::weak_ptr<P2PSession> p2pSessionWeakPtr);
 
     virtual std::optional<bcos::Error> onBeforeMessage(
         SessionFace& _session, const Message& _message, uint32_t _wireLength);
@@ -118,6 +106,7 @@ public:
         return getP2PSessionByNodeIdWithoutLock(_nodeID);
     }
 
+
     void setBeforeMessageHandler(
         std::function<std::optional<bcos::Error>(SessionFace&, const Message&, uint32_t)> _handler);
 
@@ -127,17 +116,22 @@ public:
 
     void eraseHandlerByMsgType(uint16_t _type) override;
 
-    constexpr static std::size_t DEFAULT_INBOUND_QUEUE_SIZE = 1024;
-    constexpr static std::size_t DEFAULT_INBOUND_QUEUE_BYTES = 96 * 1024 * 1024;
-    std::shared_ptr<InboundChannel> subscribe(uint16_t _type, InboundChannel::Poster _poster,
-        std::size_t _capacity = DEFAULT_INBOUND_QUEUE_SIZE);
-    std::shared_ptr<InboundChannel> inboundChannel(uint16_t _type) const;
+    // Global bounded inbound channel and its fixed pool of homogeneous pull workers.
+    // One queue bounds aggregate in-flight memory independent of connection count; N workers
+    // share the existing IOServicePool threads and dispatch synchronously via onMessage().
+    // Capacity/worker count can be tuned before start(). Lifecycle is one-shot: once stop()
+    // cancels the channel, Service is not restarted.
+    constexpr static std::size_t DEFAULT_INBOUND_QUEUE_SIZE = 16384;
+    constexpr static std::size_t DEFAULT_INBOUND_QUEUE_BYTES = 256ULL * 1024 * 1024;
 
-    using CoroutineHandler = std::function<task::Task<bool>(InboundMessage&&)>;
-    void subscribeHandler(uint16_t _type, CoroutineHandler _handler,
-        std::size_t _capacity = DEFAULT_INBOUND_QUEUE_SIZE);
-    task::Task<void> handlerPump(
-        uint16_t _type, std::shared_ptr<InboundChannel> _channel, CoroutineHandler _handler);
+    std::shared_ptr<InboundChannel> inboundChannel()
+    {
+        ensureInboundChannel();
+        return m_inboundChannel;
+    }
+    std::size_t inboundWorkerCount() const { return m_inboundWorkerCount; }
+    void setInboundWorkerCount(std::size_t _count) { m_inboundWorkerCount = _count; }
+    void setInboundQueueCapacity(std::size_t _maxCount, std::size_t _maxBytes);
 
     void setOnMessageHandler(
         std::function<std::optional<bcos::Error>(SessionFace::Ptr, const Message&)> _handler);
@@ -169,9 +163,11 @@ protected:
     virtual void callDeleteSessionHandlers(const P2PSession::Ptr& _session);
 
     task::Task<void> acceptPump();
-    task::Task<void> receiveLoop(P2PSession::Ptr _p2pSession);
-    void teardownSession(NetworkException _error, P2PSession::Ptr _p2pSession);
-    void closeInboundChannels();
+    task::Task<void> workerLoop(
+        std::weak_ptr<Service> _weakSelf, std::shared_ptr<InboundChannel> _channel);
+    void dispatchInbound(InboundMessage&& _inbound);
+    void onSessionClosed(NetworkException _error, P2PSession::Ptr _p2pSession);
+    void ensureInboundChannel();
 
     friend class ServiceV2;
 
@@ -192,12 +188,14 @@ protected:
     P2pID m_nodeID;
     std::optional<boost::asio::steady_timer> m_timer;
     std::atomic_bool m_run{false};
-    std::atomic_bool m_dispatchStopped{false};
+
+    std::shared_ptr<InboundChannel> m_inboundChannel;
+    std::size_t m_inboundWorkerCount{0};
+    std::size_t m_inboundMaxCount{DEFAULT_INBOUND_QUEUE_SIZE};
+    std::size_t m_inboundMaxBytes{DEFAULT_INBOUND_QUEUE_BYTES};
 
     std::array<MessageHandler, bcos::gateway::GatewayMessageType::All> m_msgHandlers{};
-    std::array<std::shared_ptr<InboundChannel>, bcos::gateway::GatewayMessageType::All>
-        m_channels{};
-    mutable std::mutex x_channels;
+    mutable std::shared_mutex x_msgHandlers;
 
     // the local protocol
     bcos::protocol::ProtocolInfo::ConstPtr m_localProtocol;

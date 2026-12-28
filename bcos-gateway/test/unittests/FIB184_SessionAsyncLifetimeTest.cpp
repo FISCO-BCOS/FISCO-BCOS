@@ -164,7 +164,7 @@ BOOST_AUTO_TEST_CASE(InFlightReadKeepsSessionAlive)
     std::weak_ptr<Session> weakSession;
     {
         auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 1024, true);
-        session->setMessageHandler([](NetworkException, SessionFace::Ptr, Message) {});
+        session->setCloseHandler([](NetworkException, SessionFace::Ptr) {});
         weakSession = session;
 
         // startWithPolicy() arms the first read synchronously (the old code used to defer the
@@ -193,7 +193,7 @@ BOOST_AUTO_TEST_CASE(InFlightReadKeepsSessionAlive)
 
     // Piece 2 is why the release cannot be asserted the instant fireReadHandler returns: the
     // notification lambda captures weak_from_this() but calls lock() on the teardown thread, so
-    // while it runs it holds a strong reference (plus the copy it passes to m_messageHandler).
+    // while it runs it holds a strong reference (plus the copy it passes to m_closeHandler).
     // Asserting straight away raced that thread and made this case fail randomly in CI.
     //
     // Drain it instead of sleeping on it. m_teardownPool is a ONE-worker IOServicePool -- a single
@@ -232,7 +232,7 @@ BOOST_AUTO_TEST_CASE(DropClosesSocketInlineWhenNetworkDown)
     auto fakeHost = std::make_shared<FakeHost_Lifetime>(hashImpl, fakeAsio, nullptr);
 
     auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 1024, true);
-    session->setMessageHandler([](NetworkException, SessionFace::Ptr, Message) {});
+    session->setCloseHandler([](NetworkException, SessionFace::Ptr) {});
     BOOST_REQUIRE(fakeSocket->isConnected());
 
     // Host::stop() has already joined the io_context threads: the socket's io_context will never

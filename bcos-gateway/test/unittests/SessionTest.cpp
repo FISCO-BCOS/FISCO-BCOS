@@ -374,6 +374,39 @@ BOOST_AUTO_TEST_CASE(fakeClassTest)
     BOOST_CHECK(messageBuilder.isSameSendBuffer(ref(recvBuffer)));
 }
 
+namespace
+{
+struct PullReadStats
+{
+    std::atomic<size_t> packets{0};
+    std::atomic<size_t> bytes{0};
+};
+
+task::Task<void> collectExpectedPullMessages(InboundChannel::Ptr channel,
+    std::shared_ptr<PullReadStats> stats, std::shared_ptr<std::promise<void>> done,
+    std::size_t expected)
+{
+    try
+    {
+        while (stats->packets.load() < expected)
+        {
+            auto item = co_await channel->recv();
+            auto payload = item.message.payload();
+            BOOST_CHECK(item.message.lengthDirect() > 0);
+            BOOST_CHECK(std::all_of(payload.begin(), payload.end(),
+                [](auto b) { return b == 0xff; }));
+            stats->bytes.fetch_add(item.message.lengthDirect());
+            stats->packets.fetch_add(1);
+        }
+    }
+    catch (...)
+    {
+    }
+    done->set_value();
+    co_return;
+}
+}  // namespace
+
 BOOST_AUTO_TEST_CASE(doReadTest)
 {
     auto totalPacketNum = 500;
@@ -393,29 +426,17 @@ BOOST_AUTO_TEST_CASE(doReadTest)
         // exercised from header-size upward (frames run up to 254 bytes)
         auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 16, true);
 
-        session->setMessageHandler(
-            [&recvPacketCnt, &recvBufferSize, &lastReadTime](
-                NetworkException e, SessionFace::Ptr sessionFace, Message message) {
-                // the read loop calls this function after reading a message
-                lastReadTime = utcSteadyTime();
-                if (e.errorCode() != P2PExceptionType::Success)
-                {
-                    std::cout << "error: " << e.errorCode() << " " << e.what() << std::endl;
-                }
-                {
-                    static bcos::SharedMutex x_mutex;
-                    bcos::WriteGuard guard(x_mutex);
-                    BOOST_CHECK_EQUAL(e.errorCode(), P2PExceptionType::Success);
-                    BOOST_CHECK(message.lengthDirect() > 0);
-                    // every payload byte of the reassembled frame must be 0xff
-                    auto payload = message.payload();
-                    BOOST_CHECK(std::all_of(
-                        payload.begin(), payload.end(), [](auto b) { return b == 0xff; }));
-                }
+        // Bounded pull channel: readLoop pushes into it and a single pull consumer drains it.
+        auto channel = std::make_shared<InboundChannel>(
+            [](std::function<void()> f) { f(); }, 64);
+        session->setInboundChannel(channel);
+        session->setCloseHandler([](NetworkException, SessionFace::Ptr) {});
 
-                recvBufferSize += message.lengthDirect();
-                recvPacketCnt++;
-            });
+        auto counters = std::make_shared<PullReadStats>();
+        auto done = std::make_shared<std::promise<void>>();
+        auto doneFuture = done->get_future();
+        bcos::task::wait(collectExpectedPullMessages(
+            channel, counters, done, totalPacketNum));
 
         session->startWithPolicy<FakeASIO::ReadPolicy>();
 
@@ -426,24 +447,15 @@ BOOST_AUTO_TEST_CASE(doReadTest)
                 ->asyncAppendRecvPacket(packet);
         }
 
-        size_t retryTimes = 0;
-        while (auto restPacket = totalPacketNum - recvPacketCnt)
-        {
-            std::cout << "waiting " << restPacket << " packets" << std::endl;
-            retryTimes++;
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            BOOST_CHECK(retryTimes < 100);
-        }
+        BOOST_REQUIRE(doneFuture.wait_for(std::chrono::seconds(15)) ==
+                      std::future_status::ready);
+        BOOST_CHECK_EQUAL(counters->packets.load(), totalPacketNum);
+        BOOST_CHECK_EQUAL(counters->bytes.load(), messageBuilder.sendBufferSize());
 
-        BOOST_CHECK_EQUAL(recvPacketCnt, totalPacketNum);
-        BOOST_CHECK_EQUAL(recvBufferSize, messageBuilder.sendBufferSize());
-
-        // Teardown: a read is still parked in the fake. Swap in a tolerant message handler
-        // first — failing the parked read drops the session, and the teardown notification
-        // would otherwise reach the strict handler above with a Disconnect error — then let the
-        // fake fail the read and wait for the read loop to unwind completely before nulling
-        // the socket.
-        session->setMessageHandler([](NetworkException, SessionFace::Ptr, Message) {});
+        // Teardown: a read is still parked in the fake. Stop the consumer channel and let
+        // the fake fail the read and wait for the read loop to unwind completely.
+        channel->cancel();
+        session->drop(ClientQuit);
         fakeAsio->stopReads();
         size_t drainRetry = 0;
         while (fakeAsio->readsInFlight() != 0 && drainRetry < 200)
@@ -476,7 +488,7 @@ BOOST_AUTO_TEST_CASE(startUsesDefaultReadPolicy)
 
         auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 2, true);
         // Tolerant handler: the read error drops the session, and the drop notifies.
-        session->setMessageHandler([](NetworkException, SessionFace::Ptr, Message) {});
+        session->setCloseHandler([](NetworkException, SessionFace::Ptr) {});
 
         session->start();  // virtual production entry — NOT startWithPolicy<>
 
@@ -1242,39 +1254,34 @@ BOOST_AUTO_TEST_CASE(SessionRecvBufferTest)
     }
 }
 
-BOOST_AUTO_TEST_CASE(pullReceiveDeliversMessageAndDropWakesConsumer)
+BOOST_AUTO_TEST_CASE(pullReceiveDeliversMessageAndDropNotifiesCloseHandler)
 {
     FakeMessagesBuilder messageBuilder(1);
     auto fakeSocket = std::make_shared<FakeSocket>();
     auto fakeAsio = std::make_shared<FakeASIO>();
     auto fakeHost = std::make_shared<FakeHost>(std::make_shared<Keccak256>(), fakeAsio, nullptr);
     auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 1024, true);
+    auto channel = std::make_shared<InboundChannel>(
+        [](std::function<void()> f) { f(); }, 16);
+    session->setInboundChannel(channel);
+    auto closeError = std::make_shared<std::promise<int>>();
+    session->setCloseHandler([closeError](NetworkException e, SessionFace::Ptr) {
+        closeError->set_value(e.errorCode());
+    });
     session->startWithPolicy<FakeASIO::ReadPolicy>();
     while (auto packet = messageBuilder.nextPacket())
     {
         fakeAsio->asyncAppendRecvPacket(packet);
     }
 
-    auto message = task::syncWait(session->recvMessage());
+    auto item = bcos::task::syncWait(channel->recv());
     BOOST_CHECK_EQUAL(
-        message.lengthDirect(), Message::MESSAGE_HEADER_LENGTH + message.payload().size());
-    BOOST_CHECK(std::all_of(message.payload().begin(), message.payload().end(),
+        item.message.lengthDirect(), Message::MESSAGE_HEADER_LENGTH + item.message.payload().size());
+    BOOST_CHECK(std::all_of(item.message.payload().begin(), item.message.payload().end(),
         [](auto byte) { return byte == 0xff; }));
 
-    std::promise<int> closeError;
-    bcos::task::wait([](Session::Ptr _session, std::promise<int>& _error) -> task::Task<void> {
-        try
-        {
-            (void)co_await _session->recvMessage();
-            _error.set_value(0);
-        }
-        catch (NetworkException const& e)
-        {
-            _error.set_value(e.errorCode());
-        }
-    }(session, closeError));
     session->drop(TCPError);
-    BOOST_CHECK_EQUAL(closeError.get_future().get(), P2PExceptionType::Disconnect);
+    BOOST_CHECK_EQUAL(closeError->get_future().get(), P2PExceptionType::Disconnect);
 
     fakeAsio->stopReads();
     for (int i = 0; i < 200 && fakeAsio->readsInFlight() != 0; ++i)

@@ -59,20 +59,6 @@ Session::Session(
                               std::min<size_t>(_recvBufferSize, INITIAL_SESSION_RECV_BUFFER_SIZE)),
     m_server(server),
     m_socket(std::move(socket)),
-    m_recvChannel(
-        [weakHost = m_server.get().weak_from_this()](std::function<void()> wake) {
-            auto host = weakHost.lock();
-            if (host && host->haveNetwork())
-            {
-                host->asioInterface()->post(std::move(wake));
-            }
-            else
-            {
-                wake();
-            }
-        },
-        MAX_RECV_QUEUE_FRAMES, MAX_RECV_QUEUE_BYTES,
-        [](const Message& message) { return message.ownedStorageBytes(); }),
     m_sessionCallbackManager(server.sessionCallbackManager()),
     m_idleCheckTimer(
         std::make_shared<Timer>(m_socket->ioService(), m_idleTimeInterval, "idleChecker"))
@@ -174,11 +160,6 @@ static task::Task<boost::system::error_code> send(
 std::size_t Session::writeQueueSize()
 {
     return static_cast<std::size_t>(!m_writeQueue.empty());
-}
-
-std::size_t Session::recvQueueSize() const
-{
-    return m_recvChannel.size();
 }
 
 bool Session::tryPopSomeEncodedMsgs(
@@ -512,8 +493,6 @@ void Session::drop(DisconnectReason _reason)
         errorCode = P2PExceptionType::DuplicateSession;
         errorMsg = "DuplicateSession";
     }
-    m_recvChannel.close(std::make_exception_ptr(NetworkException(errorCode, errorMsg)));
-
     // Guard against null socket (e.g. test sets it to nullptr before destructor)
     if (!socket)
     {
@@ -524,23 +503,23 @@ void Session::drop(DisconnectReason _reason)
                        << LOG_KV("this", this) << LOG_KV("reason", reasonOf(_reason))
                        << LOG_KV("endpoint", socket->nodeIPEndpoint());
 
-    if (m_messageHandler)
+    if (m_closeHandler)
     {
         // FIB-186 (vector D): run the teardown notification on the dedicated teardown executor, NOT
-        // the shared IOServicePool. This handler drives Service::onMessage's error path ->
-        // onDisconnect -> onRemoveNodeIDs -> syncLatestNodeIDList; running it on the same reactor
-        // that carries inbound message delivery let a persistent bulk-disconnect flood starve
-        // inter-validator message delivery and permanently halt consensus. postTeardown keeps it
-        // off the delivery reactor. Ordering vs message delivery is unchanged: onDisconnect already
-        // ran asynchronously and unordered relative to delivery.
+        // the shared IOServicePool. This handler drives session teardown -> onDisconnect ->
+        // onRemoveNodeIDs -> syncLatestNodeIDList; running it on the same reactor that carries
+        // inbound message delivery let a persistent bulk-disconnect flood starve inter-validator
+        // message delivery and permanently halt consensus. postTeardown keeps it off the delivery
+        // reactor.
         auto notifyDisconnect = [self = weak_from_this(), errorCode,
-                                    errorMsg = std::move(errorMsg)]() {
+                                    errorMsg = std::move(errorMsg),
+                                    handler = m_closeHandler]() mutable {
             auto session = self.lock();
             if (!session)
             {
                 return;
             }
-            session->m_messageHandler(NetworkException(errorCode, errorMsg), session, Message{});
+            handler(NetworkException(errorCode, errorMsg), session);
         };
         // Once haveNetwork() is false the Host is on its way out, so run the notification inline
         // rather than handing it to an executor whose remaining lifetime we do not control here.
@@ -554,14 +533,10 @@ void Session::drop(DisconnectReason _reason)
         // shutdown-time callers are socket error paths, which already run on the socket's own
         // io_context.
         //
-        // KNOWN HAZARD of this inline branch (recorded, not a reason to keep it): any caller that
-        // reaches drop() while holding x_sessions would self-deadlock here, because the inline
-        // notifyDisconnect re-enters Service::onDisconnect -> getP2PSessionByNodeId, which takes
-        // that same non-reentrant shared_mutex -- and Service::stop() does iterate sessions under
-        // it exclusively. No such caller exists today (see the reachability note above). Making
-        // this branch unconditionally async would remove the hazard outright, since the teardown
-        // thread never holds x_sessions; that is worth doing on its own, with the shutdown-path
-        // verification it deserves, rather than inside a merge.
+        // Re-entrancy note: notifyDisconnect invokes m_closeHandler -> Service::onSessionClosed ->
+        // onDisconnect, which takes x_sessions in shared and then exclusive mode. Callers must not
+        // hold x_sessions when calling drop() on this branch (Service::stop() collects sessions
+        // under x_sessions and releases it BEFORE stopping sessions).
         if (m_server.get().haveNetwork())
         {
             m_server.get().postTeardown(std::move(notifyDisconnect));
@@ -691,16 +666,6 @@ void Session::disconnect(DisconnectReason _reason)
     drop(_reason);
 }
 
-void Session::cancelReceive(NetworkException _error)
-{
-    m_recvChannel.cancel(std::make_exception_ptr(std::move(_error)));
-}
-
-task::Task<Message> Session::recvMessage()
-{
-    co_return co_await m_recvChannel.recv();
-}
-
 void Session::start()
 {
     // Production read policy (default): the read loop compiles against
@@ -732,84 +697,62 @@ bool Session::isLocalResponse(const Message& _message) const
                _message.dstP2PNodeID() == m_hostInfo.rawP2pID);
 }
 
-void Session::onReceiveError(NetworkException const& _error, Message _message)
+void Session::deliverLocalResponse(Message message)
 {
-    if (m_messageHandler)
+    auto deliver = [self = weak_from_this(), message = std::move(message)]() mutable {
+        try
+        {
+            auto session = self.lock();
+            if (!session || !session->m_active || !session->m_server.get().haveNetwork())
+            {
+                return;
+            }
+
+            auto& callbackManager = session->sessionCallbackManager();
+            auto callbackPtr = callbackManager.getCallback(message.seq(), true);
+            if (!callbackPtr)
+            {
+                SESSION_LOG(WARNING)
+                    << LOG_BADGE("deliverLocalResponse")
+                    << LOG_DESC("callback not found, maybe the callback timeout")
+                    << LOG_KV("endpoint", session->nodeIPEndpoint())
+                    << LOG_KV("seq", message.seq()) << LOG_KV("resp", message.isRespPacket());
+                return;
+            }
+            // erase on the session that REGISTERED the seq: the callback manager is
+            // host-shared, so a routed response can arrive on a different session than the
+            // request went out on — erasing here would miss the owner's bookkeeping
+            if (auto owner = callbackPtr->owner.lock())
+            {
+                owner->removePendingResponseSeq(message.seq());
+            }
+
+            if (callbackPtr->timeoutHandler)
+            {
+                callbackPtr->timeoutHandler->cancel();
+            }
+            auto& callback = callbackPtr->callback;
+            if (!callback)
+            {
+                return;
+            }
+            callback(NetworkException(P2PExceptionType::Success, "Success"), std::move(message));
+        }
+        catch (std::exception const& e)
+        {
+            SESSION_LOG(WARNING) << LOG_BADGE("deliverLocalResponse")
+                                 << LOG_DESC("callback exception")
+                                 << LOG_KV("what", boost::diagnostic_information(e));
+        }
+    };
+    if (m_server.get().haveNetwork())
     {
-        onMessage(_error, std::move(_message));
+        m_server.get().asioInterface()->post(std::move(deliver));
     }
-    m_recvChannel.close(std::make_exception_ptr(_error));
-}
-
-void Session::onMessage(NetworkException const& e, Message message)
-{
-    m_server.get().asioInterface()->post(
-        [self = weak_from_this(), e, message = std::move(message)]() mutable {
-            try
-            {
-                auto session = self.lock();
-                if (!session)
-                {
-                    return;
-                }
-                // TODO: move the logic to Service for deal with the forwarding message
-                if (!message.dstP2PNodeID().empty() &&
-                    message.dstP2PNodeID() != session->m_hostInfo.p2pID &&
-                    message.dstP2PNodeID() != session->m_hostInfo.rawP2pID)
-                {
-                    session->m_messageHandler(e, session, std::move(message));
-                    return;
-                }
-                // in-activate session
-                if (!session->m_active || !session->m_server.get().haveNetwork())
-                {
-                    return;
-                }
-
-                if (!message.isRespPacket())
-                {
-                    session->m_messageHandler(e, session, std::move(message));
-                    return;
-                }
-
-                auto& callbackManager = session->sessionCallbackManager();
-                auto callbackPtr = callbackManager.getCallback(message.seq(), true);
-                // without callback, call default handler
-                if (!callbackPtr)
-                {
-                    SESSION_LOG(WARNING)
-                        << LOG_BADGE("onMessage")
-                        << LOG_DESC("callback not found, maybe the callback timeout")
-                        << LOG_KV("endpoint", session->nodeIPEndpoint())
-                        << LOG_KV("seq", message.seq()) << LOG_KV("resp", message.isRespPacket());
-                    return;
-                }
-                // erase on the session that REGISTERED the seq: the callback manager is
-                // host-shared, so a routed response can arrive on a different session than the
-                // request went out on — erasing here would miss the owner's bookkeeping
-                if (auto owner = callbackPtr->owner.lock())
-                {
-                    owner->removePendingResponseSeq(message.seq());
-                }
-
-                // with callback
-                if (callbackPtr->timeoutHandler)
-                {
-                    callbackPtr->timeoutHandler->cancel();
-                }
-                auto& callback = callbackPtr->callback;
-                if (!callback)
-                {
-                    return;
-                }
-                callback(e, std::move(message));
-            }
-            catch (std::exception const& e)
-            {
-                SESSION_LOG(WARNING) << LOG_BADGE("onMessage") << LOG_DESC("onMessage exception")
-                                     << LOG_KV("msg", boost::diagnostic_information(e));
-            }
-        });
+    else
+    {
+        deliver();
+    }
 }
 
 void Session::onTimeout(const boost::system::error_code& error, uint32_t seq)
@@ -836,8 +779,7 @@ void Session::checkNetworkStatus()
     try
     {
         auto now = utcSteadyTime();
-        // A full receive queue is backpressure, not peer idleness.
-        if ((m_lastReadTime + m_idleTimeInterval) < now && m_recvChannel.size() == 0)
+        if ((m_lastReadTime + m_idleTimeInterval) < now)
         {
             SESSION_LOG(WARNING) << LOG_DESC(
                                         "Long time without read operation, maybe session "
@@ -899,7 +841,7 @@ task::Task<std::optional<Message>> fastSendMessageWithResponse(
                 catch (std::exception const& e)
                 {
                     SESSION_LOG(WARNING) << LOG_DESC("async_wait exception")
-                                         << LOG_KV("message", boost::diagnostic_information(e));
+                                         << LOG_KV("what", boost::diagnostic_information(e));
                 }
             });
         handler->startTime = utcSteadyTime();
@@ -1183,16 +1125,22 @@ bcos::gateway::SessionCallbackManager& bcos::gateway::Session::sessionCallbackMa
 {
     return m_sessionCallbackManager;
 }
-const std::function<void(NetworkException, SessionFace::Ptr, Message)>&
-bcos::gateway::Session::messageHandler()
+void bcos::gateway::Session::setInboundChannel(std::shared_ptr<InboundChannel> _channel)
 {
-    return m_messageHandler;
+    m_inboundChannel = std::move(_channel);
 }
-void bcos::gateway::Session::setMessageHandler(
-    std::function<void(NetworkException, SessionFace::Ptr, Message)> messageHandler)
-
+std::shared_ptr<InboundChannel> bcos::gateway::Session::inboundChannel() const
 {
-    m_messageHandler = std::move(messageHandler);
+    return m_inboundChannel;
+}
+void bcos::gateway::Session::setCloseHandler(
+    std::function<void(NetworkException, SessionFace::Ptr)> _handler)
+{
+    m_closeHandler = std::move(_handler);
+}
+void bcos::gateway::Session::setP2PSession(std::weak_ptr<P2PSession> _p2pSession)
+{
+    m_p2pSession = std::move(_p2pSession);
 }
 void bcos::gateway::Session::setBeforeMessageHandler(
     std::function<std::optional<bcos::Error>(SessionFace&, const Message&, uint32_t)> handler)
@@ -1249,6 +1197,7 @@ std::shared_ptr<SessionFace> bcos::gateway::SessionFactory::createSession(
     std::shared_ptr<Session> session =
         std::make_shared<Session>(_socket, _server, m_sessionRecvBufferSize);
     session->setHostInfo(m_hostInfo);
+    session->setInboundChannel(m_inboundChannel);
     session->setAllowMaxMsgSize(m_allowMaxMsgSize);
     session->setMaxReadDataSize(m_maxReadDataSize);
     session->setMaxSendDataSize(m_maxSendDataSize);

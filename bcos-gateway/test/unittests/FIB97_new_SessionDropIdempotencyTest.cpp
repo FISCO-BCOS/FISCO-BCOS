@@ -125,8 +125,7 @@ inline SessionBundle_FIB97new makeSessionFib97new()
     auto fakeHost = std::make_shared<FakeHost_FIB97new>(hashImpl, fakeAsio, nullptr);
 
     auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 2, true);
-    session->setMessageHandler(
-        [](NetworkException /*e*/, SessionFace::Ptr /*s*/, Message /*m*/) {});
+    session->setCloseHandler([](NetworkException, SessionFace::Ptr) {});
 
     return {fakeHost, fakeSocket, session};
 }

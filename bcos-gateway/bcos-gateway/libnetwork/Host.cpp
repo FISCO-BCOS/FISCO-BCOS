@@ -597,20 +597,6 @@ void Host::handshakeServer(const boost::system::error_code& error,
         {
             return;
         }
-        if (m_connectionHandler)
-        {
-            auto weakHost = weak_from_this();
-            boost::asio::post(
-                socket->ioService(), [weakHost, session = std::move(session), info]() {
-                    auto host = weakHost.lock();
-                    if (host && host->m_connectionHandler)
-                    {
-                        host->m_connectionHandler(NetworkException(0, ""), info, session);
-                    }
-                });
-            return;
-        }
-
         AcceptedConnection accepted{info, std::move(session)};
         if (!m_acceptChannel.push(accepted))
         {
@@ -973,7 +959,7 @@ void Host::stop()
     }
     // signal run() to prepare for shutdown and reset m_timer
     m_run = false;
-    m_acceptChannel.close(
+    m_acceptChannel.cancel(
         std::make_exception_ptr(NetworkException(P2PExceptionType::Disconnect, "HostStopped")));
     // Cancel the acceptor so the accept loop's pending async_accept completes with
     // operation_aborted: acceptLoop's coroutine frame holds a strong reference to this Host, and
@@ -1108,18 +1094,6 @@ void bcos::gateway::Host::setHostPort(std::string host, uint16_t port)
     m_listenHost = std::move(host);
     m_listenPort = port;
 }
-std::function<void(NetworkException, P2PInfo const&, std::shared_ptr<SessionFace>)>
-bcos::gateway::Host::connectionHandler() const
-{
-    return m_connectionHandler;
-}
-void bcos::gateway::Host::setConnectionHandler(
-    std::function<void(NetworkException, P2PInfo const&, std::shared_ptr<SessionFace>)>
-        connectionHandler)
-{
-    m_connectionHandler = std::move(connectionHandler);
-}
-
 bcos::task::Task<bcos::gateway::Host::AcceptedConnection> bcos::gateway::Host::acceptSession()
 {
     co_return co_await m_acceptChannel.recv();

@@ -115,6 +115,8 @@ public:
     IOServicePool& operator=(IOServicePool&&) = delete;
     ~IOServicePool();
 
+    std::size_t size() const noexcept { return m_contexts.size(); }
+
     std::shared_ptr<IOService>& getIOService();
 
     template <class Task>

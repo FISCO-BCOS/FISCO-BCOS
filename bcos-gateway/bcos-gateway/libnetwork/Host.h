@@ -94,12 +94,6 @@ public:
     virtual std::string listenHost() const;
     virtual void setHostPort(std::string host, uint16_t port);
 
-    virtual std::function<void(NetworkException, P2PInfo const&, std::shared_ptr<SessionFace>)>
-    connectionHandler() const;
-    virtual void setConnectionHandler(
-        std::function<void(NetworkException, P2PInfo const&, std::shared_ptr<SessionFace>)>
-            connectionHandler);
-
     struct AcceptedConnection
     {
         P2PInfo p2pInfo;
@@ -348,9 +342,6 @@ protected:
     uint16_t m_listenPort = 0;
     // enable ssl verify or not
     bool m_enableSSLVerify = true;
-
-    std::function<void(NetworkException, P2PInfo const&, std::shared_ptr<SessionFace>)>
-        m_connectionHandler;
 
     // get the hex public key of the peer from the the SSL connection
     std::function<bool(X509* x509, std::string& pubHex)> m_sslContextPubHandler;
