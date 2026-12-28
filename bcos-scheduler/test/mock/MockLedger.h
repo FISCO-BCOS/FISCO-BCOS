@@ -4,7 +4,7 @@
 #include "bcos-framework/protocol/Protocol.h"
 #include <boost/test/unit_test.hpp>
 
-namespace bcos::test
+namespace bcos::test::scheduler_mocks
 {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
@@ -129,4 +129,4 @@ public:
     void removeExpiredNonce(protocol::BlockNumber blockNumber, bool sync) override {}
 };
 #pragma GCC diagnostic pop
-}  // namespace bcos::test
+}  // namespace bcos::test::scheduler_mocks

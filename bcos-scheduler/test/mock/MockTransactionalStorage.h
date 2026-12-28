@@ -6,7 +6,7 @@
 #include "bcos-table/src/StateStorage.h"
 
 using namespace bcos::protocol;
-namespace bcos::test
+namespace bcos::test::scheduler_mocks
 {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
@@ -89,4 +89,4 @@ public:
     bcos::storage::StateStorage::Ptr m_storage;
 };
 #pragma GCC diagnostic pop
-}  // namespace bcos::test
+}  // namespace bcos::test::scheduler_mocks

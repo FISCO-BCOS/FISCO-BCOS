@@ -208,7 +208,7 @@ public:
     void observeLocks(std::shared_ptr<ObservedKeyLocks> locks) { m_keyLocks = std::move(locks); }
 };
 
-class DmcTestStorage : public MockTransactionalStorage
+class DmcTestStorage : public scheduler_mocks::MockTransactionalStorage
 {
 public:
     DmcTestStorage() { m_storage = std::make_shared<storage::StateStorage>(nullptr, false); }
