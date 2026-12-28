@@ -232,9 +232,7 @@ class Entry;
 
 template <typename T>
 concept Encodable = !std::same_as<std::remove_cvref_t<T>, Entry> && requires(const T& v) {
-    {
-        v.encode([](bytesConstRef) {})
-    } -> std::same_as<void>;
+    { encode(v, std::function<void(bytesConstRef)>{}) } -> std::same_as<void>;
 };
 
 // ─── Typed holder model ────────────────────────────────────────────
