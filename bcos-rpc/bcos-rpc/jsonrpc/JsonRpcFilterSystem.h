@@ -15,7 +15,7 @@ public:
     JsonRpcFilterRequest() = default;
     ~JsonRpcFilterRequest() = default;
     JsonRpcFilterRequest(const FilterRequest& oth) : FilterRequest(oth) {}
-    virtual int32_t InvalidParamsCode() override { return JsonRpcError::InvalidParams; }
+    int32_t InvalidParamsCode() const override { return JsonRpcError::InvalidParams; }
 };
 
 class JsonRpcFilterRequestFactory : public FilterRequestFactory

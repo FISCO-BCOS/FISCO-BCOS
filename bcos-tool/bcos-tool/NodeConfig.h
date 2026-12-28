@@ -243,6 +243,8 @@ public:
     uint32_t web3MaxProcessBlock() const;
     /// [web3_rpc] filter_max_block_range: the one-shot eth_getLogs / eth_getFilterLogs cap
     uint32_t web3MaxBlockRange() const;
+    uint32_t web3FilterMaxCount() const;
+    size_t web3FilterHistoryBudgetBytes() const;
     uint32_t web3BatchRequestSizeLimit() const;
     uint32_t web3HttpBodySizeLimit() const;
     uint64_t web3GasCap() const { return m_web3GasCap; }
@@ -666,6 +668,8 @@ private:
     uint32_t m_web3FilterTimeout{};
     uint32_t m_web3MaxProcessBlock{};
     uint32_t m_web3MaxBlockRange{};
+    uint32_t m_web3FilterMaxCount = 1024;
+    size_t m_web3FilterHistoryBudgetBytes = 64ULL * 1024 * 1024;
     uint32_t m_web3BatchRequestSizeLimit{};
     uint32_t m_web3HttpBodySizeLimit{};
     uint64_t m_web3GasCap = DEFAULT_WEB3_RPC_GAS_CAP;

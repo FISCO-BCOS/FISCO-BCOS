@@ -102,9 +102,10 @@ public:
         {
             co_return std::nullopt;
         }
+        auto const finalized = entry->finalizedNumber;
         co_return WindowBlockView{.number = entry->number,
-            .window =
-                std::make_unique<ReadView>(m_backendOwner, m_blockFactory, std::move(*entry))};
+            .window = std::make_unique<ReadView>(
+                m_backendOwner, m_blockFactory, std::move(*entry), finalized)};
     }
 
     task::Task<std::optional<crypto::HashType>> canonicalHashAt(
@@ -302,6 +303,21 @@ private:
             // hash cannot shadow this block's receipt. Archival only applies below the window.
             return bcos::ledger::getBlockData(
                 m_window.ledgerAt(number), number, flags, *m_blockFactory);
+        }
+
+        task::Task<std::optional<crypto::HashType>> blockHash(protocol::BlockNumber number) override
+        {
+            if (number < 0 || number > m_window.number)
+            {
+                co_return std::nullopt;
+            }
+            if (number <= m_finalizedNumber)
+            {
+                co_return co_await bcos::ledger::getBlockHash(
+                    m_window.view.backendStorageRef(), number, bcos::ledger::fromStorage);
+            }
+            co_return co_await bcos::ledger::getBlockHash(
+                m_window.ledgerAt(number), number, bcos::ledger::fromStorage);
         }
 
         task::Task<std::optional<protocol::BlockNumber>> blockNumber(crypto::HashType hash) override

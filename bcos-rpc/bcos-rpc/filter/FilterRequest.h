@@ -94,7 +94,7 @@ public:
         bool failClosedOnMissingForkchoice);
     bool checkBlockRange();
 
-    virtual int32_t InvalidParamsCode() = 0;
+    virtual int32_t InvalidParamsCode() const = 0;
 
 protected:
     bcos::protocol::BlockNumber m_fromBlock = 0;

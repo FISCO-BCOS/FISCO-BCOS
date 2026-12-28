@@ -1,9 +1,19 @@
 #include "bcos-rpc/filter/FilterSystem.h"
 #include "bcos-rpc/jsonrpc/Common.h"
+#include "bcos-rpc/web3jsonrpc/utils/util.h"
+#include <bcos-framework/ledger/LedgerTypeDef.h>
 #include <bcos-framework/protocol/ReceiptBlockPosition.h>
+#include <bcos-framework/storage2/Storage.h>
+#include <bcos-framework/transaction-executor/StateKey.h>
 #include <bcos-mempool/MemPoolImpl.h>
 #include <bcos-rlp-protocol/BlockHeaderHash.h>
+#include <algorithm>
+#include <gsl/util>
+#include <iterator>
+#include <numeric>
 #include <optional>
+#include <ranges>
+#include <stdexcept>
 #include <utility>
 
 #define CPU_CORES (std::thread::hardware_concurrency() + 1)
@@ -12,16 +22,65 @@ using namespace bcos;
 using namespace bcos::rpc;
 using namespace bcos::rpc::filter;
 
+bool LogFilterHistoryBudget::replace(size_t before, size_t after, size_t maxTotalBytes) noexcept
+{
+    auto const limit = std::min(maxTotalBytes, m_capacity);
+    auto used = m_bytes.load(std::memory_order_relaxed);
+    do
+    {
+        if (used < before)
+        {
+            FILTER_LOG(WARNING) << LOG_DESC("history budget underflow prevented")
+                                << LOG_KV("usedBytes", used) << LOG_KV("before", before)
+                                << LOG_KV("after", after);
+            return false;
+        }
+        auto const base = used - before;
+        if (base > limit || after > limit - base)
+        {
+            return false;
+        }
+    } while (
+        !m_bytes.compare_exchange_weak(used, used - before + after, std::memory_order_relaxed));
+    return true;
+}
+
+void LogFilterHistoryBudget::release(size_t bytes) noexcept
+{
+    if (bytes == 0)
+    {
+        return;
+    }
+    auto used = m_bytes.load(std::memory_order_relaxed);
+    bool underflow = false;
+    size_t next = 0;
+    do
+    {
+        underflow = used < bytes;
+        next = underflow ? size_t{0} : used - bytes;
+    } while (!m_bytes.compare_exchange_weak(used, next, std::memory_order_relaxed));
+    if (underflow)
+    {
+        FILTER_LOG(WARNING) << LOG_DESC("history budget over-release saturated to zero")
+                            << LOG_KV("usedBytes", used) << LOG_KV("releaseBytes", bytes);
+    }
+}
+
 FilterSystem::FilterSystem(boost::asio::io_context& _ioService, GroupManager::Ptr groupManager,
     std::string groupId, FilterRequestFactory::Ptr factory, int filterTimeout,
-    int maxBlockProcessPerReq, int maxBlockRange)
+    int maxBlockProcessPerReq, int maxBlockRange, bool trackLogReorgs, size_t maxFilters,
+    size_t logHistoryBudgetBytes, size_t perFilterHistoryBytes)
   : m_filterTimeout(filterTimeout),
     m_maxBlockProcessPerReq(maxBlockProcessPerReq),
     m_maxBlockRange(maxBlockRange),
+    m_trackLogReorgs(trackLogReorgs),
+    m_maxFilters(maxFilters),
     m_groupManager(std::move(groupManager)),
     m_group(std::move(groupId)),
     m_matcher(std::make_shared<LogMatcher>()),
     m_factory(std::move(factory)),
+    m_logHistoryBudget(
+        std::make_shared<LogFilterHistoryBudget>(logHistoryBudgetBytes, perFilterHistoryBytes)),
     m_filters(CPU_CORES)
 {
     // Trigger a filter cleanup operation every 3s
@@ -38,23 +97,37 @@ uint64_t FilterSystem::insertFilter(Filter::Ptr filter)
     while (true)
     {
         id = generator();
+        filter->setId(id);
+        filter->updateLastAccessTime();
         FilterMap::WriteAccessor accessor;
         if (m_filters.insert(accessor, {KeyType(filter->group(), id), filter}))
         {
             break;
         }
     }
-    filter->setId(id);
-    filter->updateLastAccessTime();
+    if (m_filters.size() > m_maxFilters)
+    {
+        if (FilterMap::WriteAccessor accessor;
+            m_filters.find(accessor, KeyType(filter->group(), id)))
+        {
+            m_filters.remove(accessor);
+        }
+        FILTER_LOG(WARNING) << LOG_BADGE("insertFilter") << LOG_DESC("too many active filters")
+                            << LOG_KV("activeFilters", m_filters.size())
+                            << LOG_KV("maxFilters", m_maxFilters)
+                            << LOG_KV("historyBudgetBytes", m_logHistoryBudget->usedBytes())
+                            << LOG_KV("historyBudgetCapacity", m_logHistoryBudget->capacity());
+        BOOST_THROW_EXCEPTION(
+            JsonRpcException(InvalidParamsCode(), "too many active filters; retry later"));
+    }
     return id;
 }
 
-void FilterSystem::cleanUpExpiredFilters()
+size_t FilterSystem::removeExpiredFilters()
 {
-    m_cleanUpTimer->restart();
     if (m_filters.empty())
     {
-        return;
+        return 0;
     }
     size_t traversedFiltersNum = 0;
     uint64_t currentTime = utcTime();
@@ -72,9 +145,48 @@ void FilterSystem::cleanUpExpiredFilters()
         }
     }
     m_filters.batchRemove(expiredFilters);
-    FILTER_LOG(INFO) << LOG_DESC("cleanUpExpiredFilters") << LOG_KV("filters", m_filters.size())
-                     << LOG_KV("erasedFilters", expiredFilters.size())
-                     << LOG_KV("traversedFiltersNum", traversedFiltersNum);
+    if (expiredFilters.empty())
+    {
+        FILTER_LOG(DEBUG) << LOG_DESC("cleanUpExpiredFilters")
+                          << LOG_KV("filters", m_filters.size())
+                          << LOG_KV("erasedFilters", expiredFilters.size())
+                          << LOG_KV("traversedFiltersNum", traversedFiltersNum)
+                          << LOG_KV("historyBudgetBytes", m_logHistoryBudget->usedBytes())
+                          << LOG_KV("historyBudgetCapacity", m_logHistoryBudget->capacity());
+    }
+    else
+    {
+        FILTER_LOG(INFO) << LOG_DESC("cleanUpExpiredFilters") << LOG_KV("filters", m_filters.size())
+                         << LOG_KV("erasedFilters", expiredFilters.size())
+                         << LOG_KV("traversedFiltersNum", traversedFiltersNum)
+                         << LOG_KV("historyBudgetBytes", m_logHistoryBudget->usedBytes())
+                         << LOG_KV("historyBudgetCapacity", m_logHistoryBudget->capacity());
+    }
+    return expiredFilters.size();
+}
+
+void FilterSystem::cleanUpExpiredFilters()
+{
+    m_cleanUpTimer->restart();
+    removeExpiredFilters();
+}
+
+void FilterSystem::ensureFilterSlotAvailable(std::string_view caller)
+{
+    if (m_filters.size() >= m_maxFilters)
+    {
+        removeExpiredFilters();
+    }
+    if (m_filters.size() >= m_maxFilters)
+    {
+        FILTER_LOG(WARNING) << LOG_BADGE(caller) << LOG_DESC("too many active filters")
+                            << LOG_KV("activeFilters", m_filters.size())
+                            << LOG_KV("maxFilters", m_maxFilters)
+                            << LOG_KV("historyBudgetBytes", m_logHistoryBudget->usedBytes())
+                            << LOG_KV("historyBudgetCapacity", m_logHistoryBudget->capacity());
+        BOOST_THROW_EXCEPTION(
+            JsonRpcException(InvalidParamsCode(), "too many active filters; retry later"));
+    }
 }
 
 NodeService::Ptr FilterSystem::getNodeService(
@@ -94,8 +206,8 @@ NodeService::Ptr FilterSystem::getNodeService(
 
 namespace
 {
-// Polling filters have a height cursor. Use finalized blocks on OP so a replacement
-// at a previously observed height cannot disappear behind the cursor.
+// Block and pending-transaction filters only have a height cursor. Keep them on the
+// finalized OP chain so a replacement cannot disappear behind the cursor.
 task::Task<protocol::BlockNumber> pollingTip(NodeService& nodeService)
 {
     if (auto const& reader = nodeService.opCanonicalReader())
@@ -104,10 +216,231 @@ task::Task<protocol::BlockNumber> pollingTip(NodeService& nodeService)
     }
     co_return co_await ledger::getCurrentBlockNumber(*nodeService.ledger());
 }
+
+// Ledger reads use StateKeyView; the type-erased batch read owns its keys.
+struct LogSnapshotStorage
+{
+    using Value = executor_v1::StateValue;
+    NodeService::StateStorage& storage;
+
+    auto readOne(executor_v1::StateKeyView key) { return storage2::readOne(storage, key); }
+
+    auto readSome(std::ranges::input_range auto keys)
+    {
+        return storage2::readSome(storage, std::move(keys) | std::views::transform([](auto key) {
+            return executor_v1::StateKey(key);
+        }));
+    }
+};
+
+struct LogPollView
+{
+    NodeService& node;
+    std::optional<FilterSystem::HeadReadView> op;
+    std::shared_ptr<NodeService::StateStorage> snapshot;
+    protocol::BlockNumber head = 0;
+    protocol::BlockNumber stableThrough = 0;
+
+    task::Task<protocol::Block::Ptr> block(protocol::BlockNumber number, int32_t flags) const
+    {
+        if (op)
+        {
+            co_return co_await blockInView(*op, number, flags);
+        }
+        if (snapshot)
+        {
+            LogSnapshotStorage storage{*snapshot};
+            co_return co_await ledger::getBlockData(storage, number, flags, *node.blockFactory());
+        }
+        co_return co_await ledger::getBlockData(*node.ledger(), number, flags);
+    }
+
+    task::Task<std::optional<crypto::HashType>> hashAt(protocol::BlockNumber number) const
+    {
+        if (op)
+        {
+            co_return co_await op->window->blockHash(number);
+        }
+        if (snapshot)
+        {
+            co_return co_await ledger::getBlockHash(*snapshot, number, ledger::fromStorage);
+        }
+        co_return co_await ledger::getBlockHash(*node.ledger(), number);
+    }
+
+    task::Task<std::vector<std::optional<crypto::HashType>>> hashesInRange(
+        protocol::BlockNumber from, protocol::BlockNumber to) const
+    {
+        std::vector<std::optional<crypto::HashType>> hashes;
+        if (to < from)
+        {
+            co_return hashes;
+        }
+        auto const count = static_cast<size_t>(to - from + 1);
+        hashes.reserve(count);
+        if (snapshot)
+        {
+            std::vector<executor_v1::StateKey> keys;
+            keys.reserve(count);
+            for (auto number = from; number <= to; ++number)
+            {
+                keys.emplace_back(ledger::SYS_NUMBER_2_HASH, std::to_string(number));
+            }
+            auto entries = co_await storage2::readSome(*snapshot, std::move(keys));
+            for (auto const& entry : entries)
+            {
+                if (!entry)
+                {
+                    hashes.emplace_back(std::nullopt);
+                    continue;
+                }
+                auto const value = entry->get();
+                if (value.size() != crypto::HashType::SIZE)
+                {
+                    hashes.emplace_back(std::nullopt);
+                    continue;
+                }
+                hashes.emplace_back(crypto::HashType(value, crypto::HashType::FromBinary));
+            }
+            co_return hashes;
+        }
+        for (auto number = from; number <= to; ++number)
+        {
+            hashes.push_back(co_await hashAt(number));
+        }
+        co_return hashes;
+    }
+
+    task::Task<std::optional<protocol::BlockNumber>> pinnedBlockNumber(
+        crypto::HashType const& hash) const
+    {
+        if (op)
+        {
+            co_return co_await op->window->blockNumber(hash);
+        }
+        if (snapshot)
+        {
+            co_return co_await ledger::getBlockNumber(*snapshot, hash, ledger::fromStorage);
+        }
+        co_return std::nullopt;
+    }
+};
+
+task::Task<LogPollView> captureLogPollView(NodeService& node, bool trackLogReorgs)
+{
+    LogPollView view{.node = node, .op = std::nullopt, .snapshot = {}};
+    if (auto const& reader = node.opCanonicalReader())
+    {
+        view.op = co_await reader->captureHeadView();
+        view.head = trackLogReorgs ? view.op->head : view.op->finalized;
+        view.stableThrough = view.op->finalized;
+    }
+    else if (trackLogReorgs && node.ethLogReorgDepth() > 0)
+    {
+        auto const& snapshot = node.ethLogSnapshot();
+        if (!snapshot || !(view.snapshot = snapshot()))
+        {
+            BOOST_THROW_EXCEPTION(BCOS_ERROR(
+                ledger::LedgerError::GetStorageError, "Eth log read snapshot unavailable"));
+        }
+        view.head = co_await ledger::getCurrentBlockNumber(*view.snapshot, ledger::fromStorage);
+        view.stableThrough =
+            std::max(protocol::BlockNumber{0}, view.head - node.ethLogReorgDepth());
+    }
+    else
+    {
+        view.head = co_await ledger::getCurrentBlockNumber(*node.ledger());
+        view.stableThrough = view.head;
+    }
+    co_return view;
+}
+
+task::Task<LogFilterCursor::Blocks::iterator> firstReplacedBlock(
+    LogPollView const& view, LogFilterCursor::Blocks& observed)
+{
+    if (observed.empty())
+    {
+        co_return observed.end();
+    }
+    auto const tip = std::prev(observed.end());
+    if (tip->first <= view.head && (co_await view.hashAt(tip->first)) == tip->second.hash)
+    {
+        co_return observed.end();
+    }
+    // The retained history is a contiguous suffix. Equal hashes imply equal parents,
+    // so all the matches precede all the replacements in the captured canonical chain.
+    auto first = observed.begin()->first;
+    auto last = tip->first;
+    while (first < last)
+    {
+        auto const middle = std::midpoint(first, last);
+        if (middle <= view.head && (co_await view.hashAt(middle)) == observed.at(middle).hash)
+        {
+            first = middle + 1;
+        }
+        else
+        {
+            last = middle;
+        }
+    }
+    co_return observed.find(first);
+}
+
+class LogFilterHistoryFull : public std::runtime_error
+{
+public:
+    LogFilterHistoryFull() : std::runtime_error("log filter history capacity exhausted") {}
+};
+
+void appendRemovedLogs(Json::Value& changes, std::string const& encoded)
+{
+    Json::Value logs;
+    if (!Json::Reader().parse(encoded, logs) || !logs.isArray())
+    {
+        throw std::logic_error("invalid retained log filter history");
+    }
+    for (auto& log : logs)
+    {
+        log["removed"] = true;
+        changes.append(std::move(log));
+    }
+}
+
+LogFilterCursor::Blocks::iterator appendRemovalPage(Json::Value& changes,
+    LogFilterCursor::Blocks::iterator next, LogFilterCursor::Blocks::iterator end,
+    int64_t& remaining, size_t& released)
+{
+    for (; next != end; ++next)
+    {
+        auto const& block = next->second;
+        if (!block.logs.empty())
+        {
+            if (remaining == 0)
+            {
+                break;
+            }
+            appendRemovedLogs(changes, block.logs);
+            --remaining;
+        }
+        released += block.historyBytes();
+    }
+    return next;
+}
+
+void requireCompleteLogBlock(protocol::Block::Ptr const& block)
+{
+    if (!block || !block->blockHeader() ||
+        block->receiptsSize() !=
+            std::max(block->transactionsMetaDataSize(), block->transactionsSize()))
+    {
+        BOOST_THROW_EXCEPTION(JsonRpcException(InternalError, "incomplete log block read"));
+    }
+}
 }  // namespace
 
 task::Task<std::string> FilterSystem::newBlockFilter(std::string_view groupId)
 {
+    ensureFilterSlotAvailable("newBlockFilter");
     auto nodeService = getNodeService(groupId, "newBlockFilter");
     auto latestBlockNumber = co_await pollingTip(*nodeService);
     auto filter = std::make_shared<Filter>(
@@ -125,6 +458,7 @@ task::Task<std::string> FilterSystem::newPendingTxFilter(std::string_view groupI
 
 task::Task<std::string> FilterSystem::newPendingTxFilter(std::string_view groupId, bool web3)
 {
+    ensureFilterSlotAvailable("newPendingTxFilter");
     auto nodeService = getNodeService(groupId, "newPendingTxFilter");
     if (web3 && nodeService->executorVersion() >= ledger::ETHEREUM_EXECUTOR_VERSION)
     {
@@ -150,15 +484,68 @@ task::Task<std::string> FilterSystem::newFilter(std::string_view groupId, Filter
         FILTER_LOG(WARNING) << LOG_BADGE("newFilter") << LOG_DESC("invalid block range params")
                             << LOG_KV("fromBlock", params->fromBlock())
                             << LOG_KV("toBlock", params->toBlock());
-        BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParamsCode(), "invalid block range params"));
+        BOOST_THROW_EXCEPTION(
+            JsonRpcException(params->InvalidParamsCode(), "invalid block range params"));
     }
+    ensureFilterSlotAvailable("newFilter");
     auto nodeService = getNodeService(groupId, "newFilter");
-    auto latestBlockNumber = co_await pollingTip(*nodeService);
-    auto filter = std::make_shared<Filter>(
-        LogsSubscription, 0, params, false, latestBlockNumber + 1, groupId);
+    if (!params->blockHash().empty())
+    {
+        auto filter = std::make_shared<Filter>(LogsSubscription, 0, params, false, 0, groupId);
+        filter->logCursor().budget = m_logHistoryBudget;
+        auto id = insertFilter(filter);
+        FILTER_LOG(TRACE) << LOG_BADGE("newFilter") << LOG_KV("id", id)
+                          << LOG_KV("blockHash", params->blockHash());
+        co_return toQuantity(id);
+    }
+    auto view = co_await captureLogPollView(*nodeService, m_trackLogReorgs);
+    auto filter =
+        std::make_shared<Filter>(LogsSubscription, 0, params, false, view.head + 1, groupId);
+    auto& cursor = filter->logCursor();
+    cursor.budget = m_logHistoryBudget;
+    if (params->fromIsLatest() && view.head > view.stableThrough)
+    {
+        // Old unfinalized blocks were never delivered, but any sibling selected after
+        // installation is new. Retain their hashes without logs so even a deeper
+        // replacement starts at the first changed height without retracting unseen logs.
+        auto const count = static_cast<size_t>(view.head - view.stableThrough);
+        auto const bytes = count * LogFilterCursor::Block{}.historyBytes();
+        if (!cursor.budget->reserveForNewFilter(bytes))
+        {
+            FILTER_LOG(WARNING) << LOG_BADGE("newFilter")
+                                << LOG_DESC("log filter history capacity exhausted")
+                                << LOG_KV("requestedBytes", bytes)
+                                << LOG_KV("usedBytes", cursor.budget->usedBytes())
+                                << LOG_KV("capacity", cursor.budget->capacity())
+                                << LOG_KV("perFilterCapacity", cursor.budget->perFilterCapacity())
+                                << LOG_KV(
+                                       "admissionLimit", cursor.budget->newFilterAdmissionLimit())
+                                << LOG_KV("windowBlocks", count);
+            BOOST_THROW_EXCEPTION(JsonRpcException(
+                InvalidParamsCode(), "log filter history capacity exhausted; retry later"));
+        }
+        cursor.historyBytes = bytes;
+        auto hashes = co_await view.hashesInRange(view.stableThrough + 1, view.head);
+        if (hashes.size() != count)
+        {
+            BOOST_THROW_EXCEPTION(
+                JsonRpcException(InvalidParamsCode(), "filter installation block not found"));
+        }
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (!hashes[i])
+            {
+                BOOST_THROW_EXCEPTION(
+                    JsonRpcException(InvalidParamsCode(), "filter installation block not found"));
+            }
+            auto const number = view.stableThrough + 1 + static_cast<protocol::BlockNumber>(i);
+            cursor.observed.emplace_hint(
+                cursor.observed.end(), number, LogFilterCursor::Block{*hashes[i], {}});
+        }
+    }
     auto id = insertFilter(filter);
     FILTER_LOG(TRACE) << LOG_BADGE("newFilter") << LOG_KV("id", id)
-                      << LOG_KV("startBlockNumber", latestBlockNumber);
+                      << LOG_KV("startBlockNumber", cursor.next);
     co_return toQuantity(id);
 }
 
@@ -295,72 +682,121 @@ task::Task<Json::Value> FilterSystem::getPendingTxChangeImpl(
 
 task::Task<Json::Value> FilterSystem::getLogChangeImpl(std::string_view groupId, Filter::Ptr filter)
 {
-    auto nodeService = getNodeService(groupId, "getLogsImpl");
-    std::optional<HeadReadView> view;
-    if (auto const& reader = nodeService->opCanonicalReader())
+    auto nodeService = getNodeService(groupId, "getLogChangeImpl");
+    try
     {
-        view = co_await reader->captureHeadView();
+        co_return co_await collectLogChanges(*nodeService, filter->params(), filter->logCursor());
     }
-    auto const latestBlockNumber =
-        view ? view->finalized : co_await ledger::getCurrentBlockNumber(*nodeService->ledger());
-    auto fromBlock = filter->params()->fromBlock();
-    auto toBlock = filter->params()->toBlock();
-    auto fromIsLatest = filter->params()->fromIsLatest();
-    auto toIsLatest = filter->params()->toIsLatest();
+    catch (LogFilterHistoryFull const&)
+    {
+        uninstallFilterImpl(groupId, filter->id());
+        FILTER_LOG(WARNING) << LOG_BADGE("getLogChangeImpl")
+                            << LOG_DESC("log filter expired at history capacity")
+                            << LOG_KV("id", filter->id())
+                            << LOG_KV("historyBudgetBytes", m_logHistoryBudget->usedBytes())
+                            << LOG_KV("historyBudgetCapacity", m_logHistoryBudget->capacity())
+                            << LOG_KV("perFilterHistoryCapacity",
+                                   m_logHistoryBudget->perFilterCapacity());
+        BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParamsCode(),
+            "log filter history exhausted; reinstall the filter and backfill with eth_getLogs"));
+    }
+}
 
-    /* clang-format off */   
-    //   -------------------------------------------------------------------------------------------
-    //   The values of (fromBlock, toBlock) may be:
-    //   1. (latest, latest)
-    //   2. [from, latest)
-    //   3. [from, to]
-    //   -------------------------------------------------------------------------------------------
-    //   "end < begin" is equivalent to the following conditions:
-    //   1. (fromBlock, toBlock) => [from, latest)
-    //     - from > latestBlockNumber (the block of interest has not been generated yet)
-    //     - Since the last query, no new blocks have been generated
-    //   2. (fromBlock, toBlock) => [from, to] 
-    //     - from > latestBlockNumber (the block of interest has not been generated yet)
-    //     - to < latestBlockNumber (the blocks of interest are those that have already been stored)
-    //     - Since the last query, no new blocks have been generated
-    //     - All blocks within the interval [from, to] have been processed
-    //   3. (fromBlock, toBlock) => (latest, latest)
-    //     - Since the last query, no new blocks have been generated
-    //   -------------------------------------------------------------------------------------------
-    /* clang-format on */
-    auto const end = toIsLatest ? latestBlockNumber : std::min(toBlock, latestBlockNumber);
-    auto const startBlockNumber = filter->startBlockNumber();
-    auto const begin = fromIsLatest ? startBlockNumber : std::max(fromBlock, startBlockNumber);
-    if (end < begin)
+task::Task<Json::Value> FilterSystem::collectLogChanges(
+    NodeService& node, FilterRequest::ConstPtr params, LogFilterCursor& cursor)
+{
+    Json::Value changes(Json::arrayValue);
+    if (!params->blockHash().empty())
     {
-        co_return Json::Value(Json::arrayValue);
+        co_return changes;
+    }
+    // Only one poll may read and update a cursor at a time. A coroutine can resume on a
+    // different thread, so use a guard that does not depend on thread ownership.
+    if (cursor.polling.exchange(true, std::memory_order_acquire))
+    {
+        co_return changes;
+    }
+    auto guard =
+        gsl::finally([&cursor] { cursor.polling.store(false, std::memory_order_release); });
+
+    if (cursor.expired)
+    {
+        throw LogFilterHistoryFull{};
+    }
+    auto remaining = m_maxBlockProcessPerReq;
+    size_t released = 0;
+    if (!cursor.removals.empty())
+    {
+        auto nextRemoval = appendRemovalPage(
+            changes, cursor.removals.begin(), cursor.removals.end(), remaining, released);
+        cursor.removals.erase(cursor.removals.begin(), nextRemoval);
+        cursor.historyBytes -= released;
+        cursor.budget->release(released);
+        co_return changes;
     }
 
-    auto params = m_factory->create(*(filter->params()));
-    auto const processBlockNum = std::min(end - begin + 1, m_maxBlockProcessPerReq);
-    auto const nextBlockNumber = begin + processBlockNum;
-    params->setFromBlock(begin);
-    params->setToBlock(nextBlockNumber - 1);
-    if (!view)
+    auto view = co_await captureLogPollView(node, m_trackLogReorgs);
+    auto rewind = co_await firstReplacedBlock(view, cursor.observed);
+    auto next = rewind == cursor.observed.end() ? cursor.next : rewind->first;
+    auto const stableEnd = rewind != cursor.observed.end() && rewind->first <= view.stableThrough ?
+                               rewind :
+                               cursor.observed.upper_bound(view.stableThrough);
+    for (auto it = cursor.observed.begin(); it != stableEnd; ++it)
     {
-        filter->setStartBlockNumber(nextBlockNumber);
+        released += it->second.historyBytes();
     }
-    auto logs = co_await getLogsInternal(
-        *nodeService, std::move(params), /*enforceLogCountCap=*/false, view ? &*view : nullptr);
-    // Publish the cursor after a successful read and cap each request at one page of work.
-    if (view && !filter->advanceStartBlockNumber(startBlockNumber, nextBlockNumber))
+    // Compare the old branch before dropping entries now at or below finality: an OP
+    // replacement may already have finalized and pruned its sibling between two polls.
+    auto nextRemoval =
+        appendRemovalPage(changes, rewind, cursor.observed.end(), remaining, released);
+
+    auto const end = params->toIsLatest() ? view.head : std::min(params->toBlock(), view.head);
+    auto const count = std::clamp(end - next + 1, int64_t{0}, remaining);
+    LogFilterCursor::Blocks added;
+    size_t retained = cursor.historyBytes - released;
+    constexpr auto flags = ledger::HEADER | ledger::RECEIPTS | ledger::TRANSACTIONS_HASH;
+    for (auto limit = next + count; next < limit; ++next)
     {
-        // The poll that advanced the cursor owns this page.
-        co_return Json::Value(Json::arrayValue);
+        auto block = co_await view.block(next, flags);
+        requireCompleteLogBlock(block);
+        auto const hash = protocol::canonicalBlockHash(*block->blockHeader());
+        protocol::stampReceiptBlockPositions(*block);
+        Json::Value logs(Json::arrayValue);
+        m_matcher->matches(params, block, logs);
+        auto const reversible = next > view.stableThrough;
+        if (reversible)
+        {
+            auto const it = added
+                                .emplace(next, LogFilterCursor::Block{hash,
+                                                   logs.empty() ? std::string{} : printJson(logs)})
+                                .first;
+            retained += it->second.historyBytes();
+        }
+        for (auto& log : logs)
+        {
+            changes.append(std::move(log));
+        }
     }
-    FILTER_LOG(DEBUG) << LOG_BADGE("getLogChangeImpl") << LOG_KV("id", filter->id())
-                      << LOG_KV("latestBlockNumber", latestBlockNumber)
-                      << LOG_KV("startBlockNumber", startBlockNumber)
-                      << LOG_KV("processBlockNum", processBlockNum)
-                      << LOG_KV("nextStartBlockNumber", nextBlockNumber) << LOG_KV("begin", begin)
-                      << LOG_KV("end", end) << LOG_KV("from", begin)
-                      << LOG_KV("to", nextBlockNumber - 1);
-    co_return logs;
+    if (retained != cursor.historyBytes &&
+        (retained > cursor.budget->perFilterCapacity() ||
+            !cursor.budget->replace(cursor.historyBytes, retained)))
+    {
+        cursor.expired = true;
+        throw LogFilterHistoryFull{};
+    }
+
+    // Commit only after every read succeeded. Transferring the staged map entries avoids
+    // allocations after the old entries have been erased.
+    cursor.observed.erase(cursor.observed.begin(), stableEnd);
+    cursor.observed.erase(rewind, nextRemoval);
+    while (nextRemoval != cursor.observed.end())
+    {
+        cursor.removals.insert(cursor.observed.extract(nextRemoval++));
+    }
+    cursor.observed.merge(added);
+    cursor.historyBytes = retained;
+    cursor.next = next;
+    co_return changes;
 }
 
 task::Task<Json::Value> FilterSystem::getFilterLogsImpl(std::string_view groupId, u256 filterID)
@@ -386,24 +822,31 @@ task::Task<Json::Value> FilterSystem::getLogsImpl(std::string_view groupId,
         auto matcher = m_matcher;
         auto const requestedHash =
             bcos::crypto::HashType(params->blockHash(), bcos::crypto::HashType::FromHex);
-        // EIP-234: a successful result must belong to the requested hash. The ledger resolves a
-        // hash to a height and reads the block at that height in two independent reads with no
-        // request-wide snapshot, so a legitimate reorg between them can make the second read
-        // return a different block (or none) for the same height. Answering it would report
-        // another block's logs under the hash the caller asked for. Re-resolve once with a fresh
-        // mapping and fail closed if the header still does not match: this closes the interleaving
-        // that returns another block's logs. It checks the header only; assembling the header,
-        // transaction list and receipts from one read snapshot is the complete fix and is tracked
-        // separately, because it needs a ledger/storage API this layer does not have.
+        // EIP-234 pins the identity, not just the height. Read the hash index, header, ordered
+        // transactions and receipts through the same retained Op branch or committed view.
+        // The legacy non-reorg path keeps the existing retry and hash check.
+        auto const& opReader = nodeService->opCanonicalReader();
+        auto const usePinnedRead =
+            m_trackLogReorgs && (opReader || nodeService->ethLogReorgDepth() > 0);
+        auto const attempts = usePinnedRead ? 1 : 2;
         protocol::Block::Ptr block;
-        for (int attempt = 0; attempt < 2; ++attempt)
+        for (int attempt = 0; attempt < attempts; ++attempt)
         {
             constexpr auto flags = ledger::HEADER | ledger::RECEIPTS | ledger::TRANSACTIONS_HASH;
-            if (auto const& reader = nodeService->opCanonicalReader())
+            if (opReader)
             {
-                block = co_await reader->unfinalizedBlock(requestedHash, flags);
+                block = co_await opReader->unfinalizedBlock(requestedHash, flags);
             }
-            if (!block)
+            if (!block && usePinnedRead)
+            {
+                auto pinned = co_await captureLogPollView(*nodeService, m_trackLogReorgs);
+                if (auto number = co_await pinned.pinnedBlockNumber(requestedHash);
+                    number && *number >= 0 && *number <= pinned.head)
+                {
+                    block = co_await pinned.block(*number, flags);
+                }
+            }
+            else if (!block)
             {
                 auto const ledger = nodeService->ledger();
                 protocol::BlockNumber blockNumber;
@@ -417,13 +860,17 @@ task::Task<Json::Value> FilterSystem::getLogsImpl(std::string_view groupId,
                 }
                 block = co_await ledger::getBlockData(*ledger, blockNumber, flags);
             }
-            if (block && protocol::canonicalBlockHash(*block->blockHeader()) == requestedHash)
+            if (block && block->blockHeader() &&
+                protocol::canonicalBlockHash(*block->blockHeader()) == requestedHash)
             {
                 break;
             }
-            FILTER_LOG(WARNING) << LOG_BADGE("getLogsImpl") << LOG_DESC("block hash changed")
-                                << LOG_KV("requestedHash", requestedHash.hex())
-                                << LOG_KV("attempt", attempt);
+            if (block)
+            {
+                FILTER_LOG(WARNING)
+                    << LOG_BADGE("getLogsImpl") << LOG_DESC("block hash changed")
+                    << LOG_KV("requestedHash", requestedHash.hex()) << LOG_KV("attempt", attempt);
+            }
             block = nullptr;
         }
         if (block == nullptr)
@@ -431,6 +878,7 @@ task::Task<Json::Value> FilterSystem::getLogsImpl(std::string_view groupId,
             // Do not answer with whatever currently sits at the height the hash used to map to.
             BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParamsCode(), "unknown block"));
         }
+        requireCompleteLogBlock(block);
         Json::Value jArray(Json::arrayValue);
         // Derive the block position before matching: the matcher reads logIndex off the receipts,
         // and a stored value is not authoritative (historical rows may predate the field).
@@ -458,7 +906,7 @@ task::Task<Json::Value> FilterSystem::getLogsImpl(std::string_view groupId,
                                 << LOG_DESC("invalid block range params")
                                 << LOG_KV("fromBlock", fromBlock) << LOG_KV("toBlock", toBlock);
             BOOST_THROW_EXCEPTION(
-                JsonRpcException(InvalidParamsCode(), "invalid block range params"));
+                JsonRpcException(params->InvalidParamsCode(), "invalid block range params"));
         }
         fromBlock = params->fromIsLatest() ? latestBlockNumber : fromBlock;
         toBlock = params->toIsLatest() ? latestBlockNumber : std::min(toBlock, latestBlockNumber);
@@ -503,12 +951,12 @@ task::Task<Json::Value> FilterSystem::getLogsImpl(std::string_view groupId,
         // One-shot caller: a result larger than MAX_RETURNED_LOGS_PER_QUERY is refused rather
         // than returned, because there is no cursor to resume from (see getLogsInternal).
         co_return co_await getLogsInternal(
-            *nodeService, std::move(params), /*enforceLogCountCap=*/true, view ? &*view : nullptr);
+            *nodeService, std::move(params), view ? &*view : nullptr);
     }
 }
 
-task::Task<Json::Value> FilterSystem::getLogsInternal(NodeService& nodeService,
-    FilterRequest::Ptr params, bool enforceLogCountCap, HeadReadView const* view)
+task::Task<Json::Value> FilterSystem::getLogsInternal(
+    NodeService& nodeService, FilterRequest::Ptr params, HeadReadView const* view)
 {
     auto fromBlock = params->fromBlock();
     auto toBlock = params->toBlock();
@@ -519,6 +967,7 @@ task::Task<Json::Value> FilterSystem::getLogsInternal(NodeService& nodeService,
     {
         auto block = co_await (view ? blockInView(*view, number, flags) :
                                       ledger::getBlockData(*nodeService.ledger(), number, flags));
+        requireCompleteLogBlock(block);
         // Derive the block position before matching: the matcher reads logIndex off the receipts,
         // and a stored value is not authoritative (historical rows may predate the field).
         protocol::stampReceiptBlockPositions(*block);
@@ -526,9 +975,7 @@ task::Task<Json::Value> FilterSystem::getLogsInternal(NodeService& nodeService,
         // LogMatcher compares against its TOTAL size and stops before appending the entry that
         // would cross the cap. Checking after matches() returned would have let one dense block
         // materialise all of its matches before the guard fired.
-        requireWithinLogBudget(
-            matcher->matches(params, block, jArray,
-                enforceLogCountCap ? MAX_RETURNED_LOGS_PER_QUERY : /*unlimited=*/0),
+        requireWithinLogBudget(matcher->matches(params, block, jArray, MAX_RETURNED_LOGS_PER_QUERY),
             fromBlock, toBlock);
     }
     co_return jArray;

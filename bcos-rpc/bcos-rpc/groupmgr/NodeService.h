@@ -229,6 +229,20 @@ public:
     void setEthereumELMode(bool _enabled) noexcept { m_ethereumELMode = _enabled; }
     bool ethereumELMode() const noexcept { return m_ethereumELMode; }
 
+    /// Eth Engine log filters retain returned logs through the configured rollback window.
+    /// The Engine prewrite commits headers, transaction hashes and receipts in the same state
+    /// batch. The provider reads those rows from one committed version.
+    // Caps newFilter({}) initial MultiGet and memory (~400 KiB/filter, well under the 4 MiB
+    // per-filter cap) even when [ethereum].reorg_window is set up to 100,000.
+    static constexpr protocol::BlockNumber c_maxEthLogReorgDepth = 4096;
+    void setEthLogReorgPolicy(protocol::BlockNumber depth, StateStorageProvider snapshot) noexcept
+    {
+        m_ethLogReorgDepth = depth;
+        m_ethLogSnapshot = std::move(snapshot);
+    }
+    protocol::BlockNumber ethLogReorgDepth() const noexcept { return m_ethLogReorgDepth; }
+    StateStorageProvider const& ethLogSnapshot() const noexcept { return m_ethLogSnapshot; }
+
     /// The chain's executor_version (SYS_CONFIG), resolved by the Initializer at boot and wired
     /// by AirNodeInitializer. The RPC blob gate keys on it: executor_version==2 is the pure
     /// Ethereum executor, which admits EIP-4844; 0 defaults to refusal.
@@ -291,6 +305,8 @@ private:
     std::int64_t m_mptPruneWindow = -1;
     /// Ethereum L1 EL mode; see setEthereumELMode.
     bool m_ethereumELMode = false;
+    protocol::BlockNumber m_ethLogReorgDepth = 0;
+    StateStorageProvider m_ethLogSnapshot;
     /// The chain's executor_version; see setExecutorVersion. 0 = unknown / pre-Ethereum.
     int m_executorVersion = 0;
     std::optional<uint64_t> m_devp2pProtocolVersion;

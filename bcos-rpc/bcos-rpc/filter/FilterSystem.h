@@ -67,7 +67,10 @@ public:
 
     FilterSystem(boost::asio::io_context& _ioService, GroupManager::Ptr groupManager,
         std::string groupId, FilterRequestFactory::Ptr factory, int filterTimeout,
-        int maxBlockProcessPerReq, int maxBlockRange);
+        int maxBlockProcessPerReq, int maxBlockRange, bool trackLogReorgs = false,
+        size_t maxFilters = DEFAULT_MAX_ACTIVE_FILTERS,
+        size_t logHistoryBudgetBytes = LogFilterHistoryBudget::c_defaultCapacity,
+        size_t perFilterHistoryBytes = LogFilterHistoryBudget::c_defaultPerFilterCapacity);
     virtual ~FilterSystem() { m_cleanUpTimer->stop(); }
 
     // jsonrpc
@@ -148,15 +151,13 @@ protected:
     task::Task<Json::Value> getBlockChangeImpl(std::string_view groupId, Filter::Ptr filter);
     task::Task<Json::Value> getPendingTxChangeImpl(std::string_view groupId, Filter::Ptr filter);
     task::Task<Json::Value> getLogChangeImpl(std::string_view groupId, Filter::Ptr filter);
+    task::Task<Json::Value> collectLogChanges(
+        NodeService& nodeService, FilterRequest::ConstPtr params, LogFilterCursor& cursor);
     task::Task<Json::Value> getFilterLogsImpl(std::string_view groupId, u256 filterID);
     task::Task<Json::Value> getLogsImpl(std::string_view groupId, FilterRequest::Ptr params,
         bool needCheckRange, std::optional<HeadReadView> view = std::nullopt);
-    // @param enforceLogCountCap reject a result larger than MAX_RETURNED_LOGS_PER_QUERY. Set by
-    //        the one-shot callers, which have no cursor and cannot resume past the overflow; the
-    //        streaming path (getLogChangeImpl) leaves it off, because it pages by block and a
-    //        rejected poll would be retried forever against the same blocks.
-    task::Task<Json::Value> getLogsInternal(NodeService& nodeService, FilterRequest::Ptr params,
-        bool enforceLogCountCap, HeadReadView const* view = nullptr);
+    task::Task<Json::Value> getLogsInternal(
+        NodeService& nodeService, FilterRequest::Ptr params, HeadReadView const* view = nullptr);
 
     /// Throw when a one-shot match stopped on the response ceiling. Shared by the blockHash and
     /// the range branches so the ceiling cannot depend on the request selector.
@@ -164,6 +165,8 @@ protected:
         LogMatcher::BlockMatchOutcome const& outcome, int64_t fromBlock, int64_t toBlock);
 
     virtual int32_t InvalidParamsCode() = 0;
+    size_t removeExpiredFilters();
+    void ensureFilterSlotAvailable(std::string_view caller);
     uint64_t insertFilter(Filter::Ptr filter);
 
     Filter::Ptr getFilterByID(std::string_view groupId, u256 id)
@@ -198,10 +201,13 @@ protected:
     // range, and block size is gas-limited only (the 1000-transaction cap is gone), so the range
     // length has to carry the budget rather than assume a small number of transactions per block.
     int64_t m_maxBlockRange = 1000;
+    bool m_trackLogReorgs;
+    size_t m_maxFilters = DEFAULT_MAX_ACTIVE_FILTERS;
     GroupManager::Ptr m_groupManager;
     std::string m_group;
     LogMatcher::Ptr m_matcher;
     FilterRequestFactory::Ptr m_factory;
+    std::shared_ptr<LogFilterHistoryBudget> m_logHistoryBudget;
     FilterMap m_filters;
     // timer to clear up the expired filter in-period
     std::shared_ptr<Timer> m_cleanUpTimer;

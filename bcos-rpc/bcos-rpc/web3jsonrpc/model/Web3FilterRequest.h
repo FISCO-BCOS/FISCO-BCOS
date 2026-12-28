@@ -20,7 +20,7 @@
 
 #pragma once
 #include <bcos-rpc/filter/FilterRequest.h>
-#include <bcos-rpc/web3jsonrpc/utils/Common.h>
+#include <bcos-rpc/jsonrpc/Common.h>
 
 namespace bcos::rpc
 {
@@ -31,7 +31,7 @@ public:
     Web3FilterRequest() = default;
     ~Web3FilterRequest() = default;
     Web3FilterRequest(const FilterRequest& oth) : FilterRequest(oth) {}
-    virtual int32_t InvalidParamsCode() override { return Web3JsonRpcError::Web3DefaultError; }
+    int32_t InvalidParamsCode() const override { return JsonRpcError::InvalidParams; }
 };
 
 class Web3FilterRequestFactory : public FilterRequestFactory

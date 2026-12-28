@@ -493,7 +493,8 @@ bcos::rpc::Web3JsonRpcImpl::Ptr RpcFactory::buildWeb3JsonRpc(int sendTxTimeout,
     // FilterSystem::insertFilter is not shared concurrently.
     auto filterSystem = std::make_shared<Web3FilterSystem>(*m_ioServicePool->getIOService(),
         _groupManager, m_nodeConfig->groupId(), m_nodeConfig->web3FilterTimeout(),
-        m_nodeConfig->web3MaxProcessBlock(), m_nodeConfig->web3MaxBlockRange());
+        m_nodeConfig->web3MaxProcessBlock(), m_nodeConfig->web3MaxBlockRange(),
+        m_nodeConfig->web3FilterMaxCount(), m_nodeConfig->web3FilterHistoryBudgetBytes());
 
     auto const& engineListener = m_nodeConfig->engineApiListener();
     auto web3JsonRpc = std::make_shared<Web3JsonRpcImpl>(m_nodeConfig->groupId(),
