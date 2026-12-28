@@ -27,6 +27,7 @@
 #include <bcos-framework/storage/Serialize.h>
 #include <boost/test/unit_test.hpp>
 #include <array>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -708,19 +709,31 @@ struct TestValueB
 };
 static_assert(sizeof(TestValueB) <= 32);
 
-// ─── tag_invoke overloads for Encodable test types ────────────────
-
-template <typename Sink>
-void tag_invoke(bcos::storage::encode_t, const TestValueA& v, Sink&& sink)
+struct FunctionPointerOnlyEncoder
 {
-    v.encode(std::forward<Sink>(sink));
-}
+    void encode(void (*)(bytesConstRef)) const {}
+};
 
-template <typename Sink>
-void tag_invoke(bcos::storage::encode_t, const TestValueB& v, Sink&& sink)
+struct ErasedSinkEncoder
 {
-    v.encode(std::forward<Sink>(sink));
-}
+    void encode(std::function<void(bytesConstRef)>) const {}
+};
+
+struct ErasedSinkTemplateEncoder
+{
+    template <typename B>
+    void encode(std::function<void(B)>) const
+    {}
+};
+
+// Encodable must probe the same sink TypedHolderModel passes to storage::encode,
+// not an unerased captureless lambda.
+static_assert(!Encodable<FunctionPointerOnlyEncoder>);
+static_assert(Encodable<ErasedSinkEncoder>);
+static_assert(Encodable<ErasedSinkTemplateEncoder>);
+static_assert(Encodable<TestValueA>);
+static_assert(Encodable<TestValueB>);
+static_assert(!Encodable<Entry>);
 
 // ─── Typed Entry tests ─────────────────────────────────────────────
 

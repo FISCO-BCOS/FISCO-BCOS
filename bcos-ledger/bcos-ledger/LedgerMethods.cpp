@@ -118,9 +118,11 @@ bcos::ledger::PrewriteBlockRows bcos::ledger::buildPrewriteBlockRows(
     return out;
 }
 
-bcos::task::Task<void> bcos::ledger::tag_invoke(
-    ledger::tag_t<storeTransactionsAndReceipts> /*unused*/, LedgerInterface& ledger,
-    bcos::protocol::ConstTransactionsPtr blockTxs, bcos::protocol::Block::ConstPtr block)
+namespace bcos::ledger
+{
+
+task::Task<void> StoreTransactionsAndReceipts::operator()(LedgerInterface& ledger,
+    bcos::protocol::ConstTransactionsPtr blockTxs, bcos::protocol::Block::ConstPtr block) const
 {
     auto error = ledger.storeTransactionsAndReceipts(std::move(blockTxs), std::move(block));
     if (error)
@@ -130,15 +132,13 @@ bcos::task::Task<void> bcos::ledger::tag_invoke(
     co_return;
 }
 
-bcos::task::Task<bcos::protocol::Block::Ptr> bcos::ledger::tag_invoke(
-    ledger::tag_t<getBlockData> /*unused*/, LedgerInterface& ledger,
-    protocol::BlockNumber blockNumber, int32_t blockFlag)
+task::Task<protocol::Block::Ptr> GetBlockData::operator()(
+    LedgerInterface& ledger, protocol::BlockNumber blockNumber, int32_t blockFlag) const
 {
-    co_return co_await ledger.getBlockDataByNumber(blockNumber, blockFlag);
+    return ledger.getBlockDataByNumber(blockNumber, blockFlag);
 }
 
-bcos::task::Task<bcos::ledger::TransactionCount> bcos::ledger::tag_invoke(
-    ledger::tag_t<getTransactionCount> /*unused*/, LedgerInterface& ledger)
+task::Task<TransactionCount> GetTransactionCount::operator()(LedgerInterface& ledger) const
 {
     auto [total, failed, blockNumber] = co_await ledger.getTotalTransactionCount();
     co_return TransactionCount{
@@ -148,27 +148,25 @@ bcos::task::Task<bcos::ledger::TransactionCount> bcos::ledger::tag_invoke(
     };
 }
 
-bcos::task::Task<bcos::protocol::BlockNumber> bcos::ledger::tag_invoke(
-    ledger::tag_t<getCurrentBlockNumber> /*unused*/, LedgerInterface& ledger)
+task::Task<protocol::BlockNumber> GetCurrentBlockNumber::operator()(LedgerInterface& ledger) const
 {
-    co_return co_await ledger.getBlockNumber();
-}
-bcos::task::Task<bcos::crypto::HashType> bcos::ledger::tag_invoke(
-    ledger::tag_t<getBlockHash> /*unused*/, LedgerInterface& ledger,
-    protocol::BlockNumber blockNumber)
-{
-    co_return co_await ledger.getBlockHashByNumber(blockNumber);
+    return ledger.getBlockNumber();
 }
 
-bcos::task::Task<bcos::protocol::BlockNumber> bcos::ledger::tag_invoke(
-    bcos::ledger::tag_t<bcos::ledger::getBlockNumber> /*unused*/,
-    bcos::ledger::LedgerInterface& ledger, bcos::crypto::HashType hash)
+task::Task<crypto::HashType> GetBlockHash::operator()(
+    LedgerInterface& ledger, protocol::BlockNumber blockNumber) const
 {
-    co_return co_await ledger.getBlockNumberByHash(std::move(hash));
+    return ledger.getBlockHashByNumber(blockNumber);
 }
 
-bcos::task::Task<std::optional<bcos::ledger::SystemConfigEntry>> bcos::ledger::tag_invoke(
-    ledger::tag_t<getSystemConfig> /*unused*/, LedgerInterface& ledger, std::string_view key)
+task::Task<protocol::BlockNumber> GetBlockNumber::operator()(
+    LedgerInterface& ledger, crypto::HashType hash) const
+{
+    return ledger.getBlockNumberByHash(std::move(hash));
+}
+
+task::Task<std::optional<SystemConfigEntry>> GetSystemConfig::operator()(
+    LedgerInterface& ledger, std::string_view key) const
 {
     try
     {
@@ -187,20 +185,20 @@ bcos::task::Task<std::optional<bcos::ledger::SystemConfigEntry>> bcos::ledger::t
     }
 }
 
-bcos::task::Task<bcos::consensus::ConsensusNodeList> bcos::ledger::tag_invoke(
-    ledger::tag_t<getNodeList> /*unused*/, LedgerInterface& ledger, std::string_view type)
+task::Task<consensus::ConsensusNodeList> GetNodeList::operator()(
+    LedgerInterface& ledger, std::string_view type) const
 {
-    co_return co_await ledger.getNodeListByType(type);
+    return ledger.getNodeListByType(type);
 }
 
-bcos::task::Task<void> bcos::ledger::tag_invoke(
-    ledger::tag_t<getLedgerConfig> /*unused*/, LedgerInterface& ledger, LedgerConfig& ledgerConfig)
+task::Task<void> GetLedgerConfig::operator()(
+    LedgerInterface& ledger, LedgerConfig& ledgerConfig) const
 {
     // Fetch-then-assemble shape mirrors the storage2-view getLedgerConfig overload in
     // LedgerMethods.h: resolve all inputs (at THIS path's block basis — sysConfigs /
     // features effective at blockNumber + 1) and delegate the shared, consensus-relevant
     // assembly to applyLedgerConfig so the two paths cannot drift from each other.
-    auto nodeList = co_await getNodeList(ledger, {});
+    auto nodeList = co_await getNodeList(ledger, std::string_view{});
 
     auto blockNumber = co_await getCurrentBlockNumber(ledger);
     auto sysConfig = co_await ledger.fetchAllSystemConfigs(blockNumber + 1);
@@ -227,10 +225,16 @@ bcos::task::Task<void> bcos::ledger::tag_invoke(
     co_return;
 }
 
-bcos::task::Task<bcos::ledger::Features> bcos::ledger::tag_invoke(
-    ledger::tag_t<getFeatures> /*unused*/, LedgerInterface& ledger)
+task::Task<LedgerConfig::Ptr> GetLedgerConfig::operator()(LedgerInterface& ledger) const
 {
-    auto blockNumber = co_await getCurrentBlockNumber(ledger);
+    auto ledgerConfig = std::make_shared<LedgerConfig>();
+    co_await (*this)(ledger, *ledgerConfig);
+    co_return ledgerConfig;
+}
+
+task::Task<Features> GetFeatures::operator()(LedgerInterface& ledger) const
+{
+    auto blockNumber = co_await ledger.getBlockNumber();
     Features features;
     try
     {
@@ -245,8 +249,8 @@ bcos::task::Task<bcos::ledger::Features> bcos::ledger::tag_invoke(
     co_return features;
 }
 
-bcos::task::Task<bool> bcos::ledger::tag_invoke(ledger::tag_t<getFeature> /*unused*/,
-    LedgerInterface& ledger, ledger::Features::Flag flag, protocol::BlockNumber blockNumber)
+task::Task<bool> GetFeature::operator()(
+    LedgerInterface& ledger, ledger::Features::Flag flag, protocol::BlockNumber blockNumber) const
 {
     // Single-flag read: Ledger overrides fetchFeature with one SYS_CONFIG row instead of
     // fetchAllFeatures' scan of every feature key (~60 rows). Used by the historical
@@ -266,10 +270,10 @@ bcos::task::Task<bool> bcos::ledger::tag_invoke(ledger::tag_t<getFeature> /*unus
     }
 }
 
-bcos::task::Task<bcos::protocol::TransactionReceipt::Ptr> bcos::ledger::tag_invoke(
-    ledger::tag_t<getReceipt> /*unused*/, LedgerInterface& ledger, crypto::HashType const& txHash)
+task::Task<protocol::TransactionReceipt::Ptr> GetReceipt::operator()(
+    LedgerInterface& ledger, crypto::HashType hash) const
 {
-    auto result = co_await ledger.getTransactionReceiptByHash(txHash, false);
+    auto result = co_await ledger.getTransactionReceiptByHash(hash, false);
     if (result.error)
     {
         BOOST_THROW_EXCEPTION(*result.error);
@@ -277,24 +281,24 @@ bcos::task::Task<bcos::protocol::TransactionReceipt::Ptr> bcos::ledger::tag_invo
     co_return std::move(result.receipt);
 }
 
-bcos::task::Task<bcos::protocol::TransactionsConstPtr> bcos::ledger::tag_invoke(
-    ledger::tag_t<getTransactions> /*unused*/, LedgerInterface& ledger, crypto::HashListPtr hashes)
+task::Task<protocol::TransactionsConstPtr> GetTransactions::operator()(
+    LedgerInterface& ledger, crypto::HashListPtr hashes) const
 {
     auto result = co_await ledger.getBatchTxsByHashList(std::move(hashes), false);
     co_return std::move(result.first);
 }
 
-bcos::task::Task<std::optional<bcos::storage::Entry>> bcos::ledger::tag_invoke(
-    ledger::tag_t<getStorageAt> /*unused*/, LedgerInterface& ledger, std::string_view address,
-    std::string_view key, bcos::protocol::BlockNumber number)
+task::Task<std::optional<bcos::storage::Entry>> GetStorageAt::operator()(LedgerInterface& ledger,
+    std::string_view address, std::string_view key, bcos::protocol::BlockNumber number) const
 {
-    co_return co_await ledger.getStorageAt(address, key, number);
+    return ledger.getStorageAt(address, key, number);
 }
 
-bcos::task::Task<
-    std::shared_ptr<std::map<bcos::protocol::BlockNumber, bcos::protocol::NonceListPtr>>>
-bcos::ledger::tag_invoke(ledger::tag_t<getNonceList> /*unused*/, LedgerInterface& ledger,
-    bcos::protocol::BlockNumber startNumber, int64_t offset)
+task::Task<std::shared_ptr<std::map<protocol::BlockNumber, protocol::NonceListPtr>>>
+GetNonceList::operator()(
+    LedgerInterface& ledger, bcos::protocol::BlockNumber startNumber, int64_t offset) const
 {
-    co_return co_await ledger.getNonceList(startNumber, offset);
+    return ledger.getNonceList(startNumber, offset);
 }
+
+}  // namespace bcos::ledger
