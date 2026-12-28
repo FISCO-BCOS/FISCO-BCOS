@@ -183,10 +183,10 @@ PrewriteBlockRows buildPrewriteBlockRows(protocol::Block::ConstPtr block,
 // SYS_HASH_2_RECEIPT and SYS_HASH_2_TX rows directly into the same storage,
 // bypassing m_blockStorage so the caller can mergeBack everything atomically.
 template <class Storage>
-task::Task<void> PrewriteBlockToBuffer::operator()(
-    LedgerInterface& ledger, bcos::protocol::ConstTransactionsPtr blockTxs,
-    bcos::protocol::Block::ConstPtr block, Storage& storage,
-    std::optional<bcos::crypto::HashType> blockHashOverride, bool writeNonces) const
+task::Task<void> PrewriteBlockToBuffer::operator()(LedgerInterface& ledger,
+    bcos::protocol::ConstTransactionsPtr blockTxs, bcos::protocol::Block::ConstPtr block,
+    Storage& storage, std::optional<bcos::crypto::HashType> blockHashOverride,
+    bool writeNonces) const
 {
     if (!block)
     {
@@ -833,8 +833,7 @@ task::Task<consensus::ConsensusNodeList> GetNodeList::operator()(Storage& storag
 }
 
 template <detail::LedgerWritableStorage Storage, std::ranges::input_range NodeList>
-task::Task<void> SetNodeList::operator()(
-    Storage& storage, NodeList&& nodeList, bool forceSet) const
+task::Task<void> SetNodeList::operator()(Storage& storage, NodeList&& nodeList, bool forceSet) const
 {
     LEDGER_LOG(DEBUG) << "SetNodeList request";
     auto ledgerNodeList = std::ranges::views::transform(nodeList, [&](auto const& node) {

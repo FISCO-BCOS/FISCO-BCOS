@@ -163,8 +163,7 @@ inline constexpr struct GetNodeList
 inline constexpr struct SetNodeList
 {
     template <detail::LedgerWritableStorage Storage, std::ranges::input_range NodeList>
-    task::Task<void> operator()(
-        Storage& storage, NodeList&& nodeList, bool forceSet = false) const;
+    task::Task<void> operator()(Storage& storage, NodeList&& nodeList, bool forceSet = false) const;
 } setNodeList{};
 
 inline constexpr struct GetLedgerConfig

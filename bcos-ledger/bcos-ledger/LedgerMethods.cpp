@@ -121,9 +121,8 @@ bcos::ledger::PrewriteBlockRows bcos::ledger::buildPrewriteBlockRows(
 namespace bcos::ledger
 {
 
-task::Task<void> StoreTransactionsAndReceipts::operator()(
-    LedgerInterface& ledger, bcos::protocol::ConstTransactionsPtr blockTxs,
-    bcos::protocol::Block::ConstPtr block) const
+task::Task<void> StoreTransactionsAndReceipts::operator()(LedgerInterface& ledger,
+    bcos::protocol::ConstTransactionsPtr blockTxs, bcos::protocol::Block::ConstPtr block) const
 {
     auto error = ledger.storeTransactionsAndReceipts(std::move(blockTxs), std::move(block));
     if (error)
@@ -289,9 +288,8 @@ task::Task<protocol::TransactionsConstPtr> GetTransactions::operator()(
     co_return std::move(result.first);
 }
 
-task::Task<std::optional<bcos::storage::Entry>> GetStorageAt::operator()(
-    LedgerInterface& ledger, std::string_view address, std::string_view key,
-    bcos::protocol::BlockNumber number) const
+task::Task<std::optional<bcos::storage::Entry>> GetStorageAt::operator()(LedgerInterface& ledger,
+    std::string_view address, std::string_view key, bcos::protocol::BlockNumber number) const
 {
     return ledger.getStorageAt(address, key, number);
 }
