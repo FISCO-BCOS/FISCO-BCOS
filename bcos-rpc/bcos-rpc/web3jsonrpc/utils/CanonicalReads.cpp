@@ -27,6 +27,22 @@ using namespace bcos::rpc;
 
 namespace
 {
+// Ledger reads use StateKeyView. The type-erased batch read owns its keys.
+struct BlockSnapshotStorage
+{
+    using Value = executor_v1::StateValue;
+    NodeService::StateStorage& storage;
+
+    auto readOne(executor_v1::StateKeyView key) { return storage2::readOne(storage, key); }
+
+    auto readSome(std::ranges::input_range auto keys)
+    {
+        return storage2::readSome(storage, std::move(keys) | std::views::transform([](auto key) {
+            return executor_v1::StateKey(key);
+        }));
+    }
+};
+
 [[noreturn]] void throwNotOnCanonicalChain(protocol::BlockNumber blockNumber)
 {
     BOOST_THROW_EXCEPTION(BCOS_ERROR(bcos::ledger::LedgerError::GetStorageError,
@@ -52,6 +68,13 @@ task::Task<protocol::Block::Ptr> bcos::rpc::blockInView(
         throwNotOnCanonicalChain(blockNumber);
     }
     return view.window->block(blockNumber, blockFlag);
+}
+
+task::Task<protocol::Block::Ptr> bcos::rpc::blockInView(NodeService::StateStorage& snapshot,
+    protocol::BlockNumber blockNumber, int32_t blockFlag, protocol::BlockFactory& blockFactory)
+{
+    BlockSnapshotStorage storage{snapshot};
+    co_return co_await ledger::getBlockData(storage, blockNumber, blockFlag, blockFactory);
 }
 
 task::Task<protocol::Block::Ptr> bcos::rpc::canonicalBlockByNumber(

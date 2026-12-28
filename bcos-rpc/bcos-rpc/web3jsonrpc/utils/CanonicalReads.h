@@ -48,6 +48,10 @@ task::Task<protocol::Block::Ptr> canonicalBlockByNumber(
 task::Task<protocol::Block::Ptr> blockInView(engine::OpCanonicalReader::HeadReadView const& view,
     protocol::BlockNumber blockNumber, int32_t blockFlag);
 
+/// Read all requested rows from a captured Eth committed snapshot.
+task::Task<protocol::Block::Ptr> blockInView(NodeService::StateStorage& snapshot,
+    protocol::BlockNumber blockNumber, int32_t blockFlag, protocol::BlockFactory& blockFactory);
+
 /// The block with @p blockHash: an unfinalized block (ANY branch — op-node's backup-unsafe
 /// restore reads a replaced sibling by hash) from its own window layer, else the ledger.
 task::Task<protocol::Block::Ptr> canonicalBlockByHash(

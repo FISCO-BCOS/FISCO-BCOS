@@ -27,6 +27,7 @@
 #include <bcos-framework/storage2/AnyStorage.h>
 #include <bcos-framework/storage2/MemoryStorage.h>
 #include <bcos-mempool/MemPoolImpl.h>
+#include <bcos-rlp-protocol/EthBlockHeader.h>
 #include <bcos-rlp-protocol/EthPoSHeaderValidation.h>
 #include <bcos-rlp-protocol/Web3Transaction.h>
 #include <bcos-rpc/web3jsonrpc/utils/FeeHistory.h>
@@ -185,21 +186,30 @@ public:
         h->calculateHash(*cryptoSuite->hashImpl());
     }
 
-    /// Replace the latest block (19) with an OP block holding a deposit then a 1559 tx, both
-    /// stored with receipts. Returns the two tx hashes.
-    std::vector<h256> blockWithDepositAndTx()
+    /// Replace the latest block (19) with two transactions and receipts.
+    std::vector<h256> makeReceiptBlock(bool withDeposit = true)
     {
         auto const number = m_ledger->blockNumber();
         opHeader(number, 100, 63'000);
+        auto blockHeader = header(number);
+        if (!withDeposit)
+        {
+            blockHeader->setEthBlockVersion(protocol::EthBlockVersion::CANCUN);
+            blockHeader->setTimestamp(2'000'000'000'000);
+            blockHeader->setExtraData(bytes{});
+            blockHeader->setParentBeaconBlockRoot(h256{});
+            blockHeader->setRLPHash(protocol::EthBlockHeader::computeHash(*blockHeader));
+        }
         auto block = m_blockFactory->createBlock();
-        block->setBlockHeader(header(number));
+        block->setBlockHeader(blockHeader);
         std::vector<h256> hashes;
         std::vector<u256> const gasUsed{42'000, 21'000};
         for (std::size_t i = 0; i < gasUsed.size(); ++i)
         {
             h256 const hash(0xa0U + i);
-            auto tx = makeTx(i == 0 ? deposit() : eip1559(0, 150, 20), hash,
-                Address("0x00000000000000000000000000000000000000b1"));
+            auto tx =
+                makeTx(i == 0 && withDeposit ? deposit() : eip1559(withDeposit ? 0 : i, 150, 20),
+                    hash, Address("0x00000000000000000000000000000000000000b1"));
             std::vector<protocol::LogEntry> logs;
             auto receipt = m_blockFactory->receiptFactory()->createReceipt(
                 gasUsed[i], "", logs, 0, bytesConstRef{}, number);
@@ -456,7 +466,7 @@ BOOST_AUTO_TEST_CASE(FeeHistoryShape)
 // 100) = 20; block gasUsed 63000: p10 -> threshold 6300 -> 0, p90 -> 56700 -> 20.
 BOOST_AUTO_TEST_CASE(FeeHistoryRewardsSampleDepositsAtZero)
 {
-    blockWithDepositAndTx();
+    makeReceiptBlock();
     auto const resp = call("eth_feeHistory", params({1, "latest", params({10.0, 90.0})}));
     BOOST_REQUIRE_MESSAGE(resp.isMember("result"), printJson(resp));
     auto const& reward = resp["result"]["reward"];
@@ -493,7 +503,7 @@ BOOST_AUTO_TEST_CASE(FeeHistoryBounds)
 // deposit's OP receipt fields come through.
 BOOST_AUTO_TEST_CASE(BlockReceiptsEqualPerTxReceipts)
 {
-    auto const hashes = blockWithDepositAndTx();
+    auto const hashes = makeReceiptBlock();
     auto const byTag = call("eth_getBlockReceipts", params({"latest"}))["result"];
     auto const byHash =
         call("eth_getBlockReceipts", params({header(19)->hash().hexPrefixed()}))["result"];
@@ -510,6 +520,46 @@ BOOST_AUTO_TEST_CASE(BlockReceiptsEqualPerTxReceipts)
     BOOST_CHECK(
         call("eth_getBlockReceipts", params({h256(0xbeefU).hexPrefixed()}))["result"].isNull());
     BOOST_CHECK(call("eth_getBlockReceipts", params({"0x14"}))["result"].isNull());  // > tip
+}
+
+BOOST_AUTO_TEST_CASE(EthBlockReceiptObjectsKeepOrderAndMissingResult)
+{
+    setExecutorVersion(ledger::ETHEREUM_EXECUTOR_VERSION);
+    auto const hashes = makeReceiptBlock(false);
+    auto get = [&](Json::Value const& selector) {
+        return call("eth_getBlockReceipts", params({selector}));
+    };
+    Json::Value number(Json::objectValue);
+    number["blockNumber"] = "0x13";
+    auto const entries = get(number)["result"];
+    BOOST_REQUIRE_EQUAL(entries.size(), hashes.size());
+    for (Json::ArrayIndex index = 0; index < entries.size(); ++index)
+    {
+        BOOST_CHECK_EQUAL(
+            entries[index]["transactionHash"].asString(), hashes[index].hexPrefixed());
+        BOOST_CHECK_EQUAL(entries[index]["transactionIndex"].asString(), toQuantity(index));
+    }
+    Json::Value hash(Json::objectValue);
+    hash["blockHash"] = header(19)->hash().hexPrefixed();
+    hash["requireCanonical"] = true;
+    BOOST_CHECK(get(hash)["result"] == entries);
+
+    hash["blockHash"] = h256(0xbeefU).hexPrefixed();
+    number["blockNumber"] = "0x14";
+    for (auto const& absent : {hash, number})
+    {
+        auto const reply = get(absent);
+        BOOST_CHECK(!reply.isMember("error"));
+        BOOST_CHECK(reply.isMember("result"));
+        BOOST_CHECK(reply["result"].isNull());
+    }
+    hash["blockNumber"] = "0x13";
+    BOOST_CHECK_EQUAL(get(hash)["error"]["code"].asInt(), InvalidParams);
+    for (int executorVersion : {0, 1})
+    {
+        setExecutorVersion(executorVersion);
+        BOOST_CHECK_EQUAL(get(number)["error"]["code"].asInt(), MethodNotFound);
+    }
 }
 
 // OP lane: syncing until the first forkchoice lands, then in sync, including between a
@@ -685,7 +735,7 @@ BOOST_AUTO_TEST_CASE(LegacyLaneIsMethodNotFound)
     // Self-contained: eth_getBlockReceipts needs a block whose receipts actually exist, and the
     // fixture's default block does not have any. Relying on a previous case to have installed
     // them made this pass only when the whole suite ran in order.
-    BOOST_REQUIRE(!blockWithDepositAndTx().empty());
+    BOOST_REQUIRE(!makeReceiptBlock().empty());
 
     auto const unregistered = call("eth_noSuchMethod")["error"];
 
