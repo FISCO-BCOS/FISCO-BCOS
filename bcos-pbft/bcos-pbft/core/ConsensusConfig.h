@@ -168,12 +168,6 @@ public:
     };
     virtual RotationSnapshot getRotationSnapshot(protocol::BlockNumber blockNumber) const;
 
-    void setSinglePointConsensus(bool singlePointConsensus)
-    {
-        m_singlePointConsensus = singlePointConsensus;
-    }
-    bool singlePointConsensus() const { return m_singlePointConsensus; }
-
 protected:
     static bool isNodeExist(ConsensusNode const& _node, ConsensusNodeList const& _nodeList);
 
@@ -212,6 +206,5 @@ protected:
     // and features() take shared_lock; setFeatures takes unique_lock.
     mutable std::shared_mutex x_features;
     ledger::Features m_features;
-    bool m_singlePointConsensus = false;
 };
 }  // namespace bcos::consensus

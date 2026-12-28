@@ -123,6 +123,21 @@ public:
     RPBFTConfig::Ptr m_rpbftConfig;
 };
 BOOST_FIXTURE_TEST_SUITE(RPBFTConfigTest, RPBFTConfigFixture)
+BOOST_AUTO_TEST_CASE(testZeroStoredEpochSkipsPeriodicRotation)
+{
+    auto ledgerConfig = buildLedgerConfig(4, 0, 0);
+    Features features;
+    features.set(Features::Flag::feature_rpbft);
+    ledgerConfig->setFeatures(features);
+    ledgerConfig->setEpochBlockNum({0, 0});
+    ledgerConfig->setBlockNumber(0);
+    m_rpbftConfig->resetConfig(ledgerConfig);
+
+    ledgerConfig->setBlockNumber(1);
+    m_rpbftConfig->resetConfig(ledgerConfig);
+    BOOST_CHECK(!m_rpbftConfig->shouldRotateSealers(2));
+}
+
 BOOST_AUTO_TEST_CASE(testRPBFTConfig)
 {
     // nothing happened

@@ -717,7 +717,6 @@ std::shared_ptr<Service> GatewayFactory::buildService(const GatewayConfig::Ptr& 
         PeerBlackWhitelist::Type::Blacklist, _config->peerBlacklist(), _config->enableBlacklist()));
     host->setPeerWhitelist(PeerBlackWhitelist(
         PeerBlackWhitelist::Type::Whitelist, _config->peerWhitelist(), _config->enableWhitelist()));
-    host->setEnableSslVerify(_config->enableSSLVerify());
     // FIB-184: apply the configured inbound-session caps (no longer hardcoded in Host)
     host->setMaxConcurrentSessions(_config->maxConcurrentSessions());
     host->setMaxSessionsPerIP(_config->maxSessionsPerIP());

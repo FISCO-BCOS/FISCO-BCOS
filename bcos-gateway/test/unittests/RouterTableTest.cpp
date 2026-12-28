@@ -59,6 +59,8 @@ BOOST_AUTO_TEST_CASE(tableNodeIdAndEntries)
 
     BOOST_CHECK_EQUAL(table.routerEntries().size(), 2U);
     BOOST_CHECK_EQUAL(table.getNextHop("nodeA"), "nodeA");
+    BOOST_CHECK(table.isReachable("nodeA"));
+    BOOST_CHECK(!table.isReachable("unknown"));
 
     auto reachable = table.getAllReachableNode();
     BOOST_CHECK(reachable.find("nodeA") != reachable.end());
@@ -90,6 +92,7 @@ BOOST_AUTO_TEST_CASE(eraseRemovesEntry)
 
     std::set<std::string> unreachable;
     table.erase(unreachable, "nodeA");
+    BOOST_CHECK(!table.isReachable("nodeA"));
     auto reachable = table.getAllReachableNode();
     BOOST_CHECK(reachable.find("nodeA") == reachable.end());
 }

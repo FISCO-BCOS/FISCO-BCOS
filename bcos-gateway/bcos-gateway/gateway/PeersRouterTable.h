@@ -26,7 +26,6 @@
 #include "bcos-gateway/libp2p/P2PInterface.h"
 #include "bcos-gateway/protocol/GatewayNodeStatus.h"
 #include "bcos-task/Task.h"
-#include <oneapi/tbb/concurrent_unordered_map.h>
 #include <memory>
 #include <utility>
 
@@ -65,15 +64,11 @@ public:
 protected:
     void batchInsertNodeList(
         P2pID const& _p2pNodeID, std::vector<GroupNodeInfo::Ptr> const& _nodeList);
-    void updatePeerNodeList(P2pID const& _p2pNodeID, GatewayNodeStatus::Ptr _status);
-
     void removeP2PIDFromGroupNodeList(P2pID const& _p2pID);
-    void removePeerStatus(P2pID const& _p2pNodeID);
-
-    void updateGatewayInfo(P2pID const& _p2pNodeID, GatewayNodeStatus::Ptr _status);
-    void removeNodeFromGatewayInfo(P2pID const& _p2pID);
 
 private:
+    void removePeerFromGateway(P2pID const& _p2pID, std::string const& _uuid);
+
     std::string m_uuid;
     bcos::crypto::KeyFactory::Ptr m_keyFactory;
     P2PInterface::Ptr m_p2pInterface;
@@ -102,12 +97,15 @@ private:
     std::map<std::string, bcos::protocol::ProtocolInfo::ConstPtr> m_nodeProtocolInfo;
     mutable SharedMutex x_groupNodeList;
 
-    // the nodeIDList infos of the peers
-    // p2pNodeID => GatewayNodeStatus
+    // The same lock protects peer snapshots and their membership in the gateway index.
     std::map<P2pID, GatewayNodeStatus::Ptr> m_peersStatus;
+    struct GatewayInfo
+    {
+        GatewayStatus::Ptr status;
+        size_t peerCount = 0;
+    };
+    std::map<std::string, GatewayInfo> m_gatewayInfos;
     mutable SharedMutex x_peersStatus;
-
     GatewayStatusFactory::Ptr m_gatewayStatusFactory;
-    tbb::concurrent_unordered_map<std::string, GatewayStatus::Ptr> m_gatewayInfos;
 };
 }  // namespace bcos::gateway
