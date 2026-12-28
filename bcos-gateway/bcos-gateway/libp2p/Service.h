@@ -16,6 +16,7 @@
 #include <bcos-task/Channel.h>
 #include <boost/asio/steady_timer.hpp>
 #include <array>
+#include <cstdint>
 #include <atomic>
 #include <mutex>
 #include <shared_mutex>
@@ -119,14 +120,14 @@ public:
     // Global bounded inbound channel and its fixed pool of homogeneous pull workers.
     // One queue bounds aggregate in-flight memory independent of connection count; N workers
     // share the existing IOServicePool threads and dispatch synchronously via onMessage().
-    // Capacity/worker count can be tuned before start(). Lifecycle is one-shot: once stop()
-    // cancels the channel, Service is not restarted.
+    // Capacity/worker count can be tuned before start(). start() after stop() starts a fresh
+    // generation with a fresh channel if the previous one was cancelled.
     constexpr static std::size_t DEFAULT_INBOUND_QUEUE_SIZE = 16384;
     constexpr static std::size_t DEFAULT_INBOUND_QUEUE_BYTES = 256ULL * 1024 * 1024;
 
     std::shared_ptr<InboundChannel> inboundChannel()
     {
-        ensureInboundChannel();
+        std::shared_lock lock(x_inboundChannel);
         return m_inboundChannel;
     }
     std::size_t inboundWorkerCount() const { return m_inboundWorkerCount; }
@@ -162,12 +163,15 @@ protected:
     virtual void callNewSessionHandlers(const P2PSession::Ptr& _session);
     virtual void callDeleteSessionHandlers(const P2PSession::Ptr& _session);
 
-    task::Task<void> acceptPump();
-    task::Task<void> workerLoop(
-        std::weak_ptr<Service> _weakSelf, std::shared_ptr<InboundChannel> _channel);
+    static task::Task<void> acceptPump(std::shared_ptr<Host> _host,
+        std::weak_ptr<Service> _weakSelf, std::uint64_t _generation);
+    task::Task<void> workerLoop(std::weak_ptr<Service> _weakSelf,
+        std::shared_ptr<InboundChannel> _channel, std::uint64_t _generation);
     void dispatchInbound(InboundMessage&& _inbound);
     void onSessionClosed(NetworkException _error, P2PSession::Ptr _p2pSession);
     void ensureInboundChannel();
+    void ensureInboundChannelLocked();
+    std::shared_ptr<InboundChannel> createInboundChannel();
 
     friend class ServiceV2;
 
@@ -190,6 +194,8 @@ protected:
     std::atomic_bool m_run{false};
 
     std::shared_ptr<InboundChannel> m_inboundChannel;
+    mutable std::shared_mutex x_inboundChannel;
+    std::atomic<uint64_t> m_generation{0};
     std::size_t m_inboundWorkerCount{0};
     std::size_t m_inboundMaxCount{DEFAULT_INBOUND_QUEUE_SIZE};
     std::size_t m_inboundMaxBytes{DEFAULT_INBOUND_QUEUE_BYTES};

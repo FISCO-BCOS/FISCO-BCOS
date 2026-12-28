@@ -289,6 +289,12 @@ public:
     {
         m_run = true;
     }
+
+    std::shared_ptr<SessionFace> startSessionForTest(
+        P2PInfo const& info, std::shared_ptr<SocketFace> const& socket)
+    {
+        return startPeerSession(info, socket);
+    }
 };
 
 class FakeSocket : public SocketFace
@@ -1290,6 +1296,140 @@ BOOST_AUTO_TEST_CASE(pullReceiveDeliversMessageAndDropNotifiesCloseHandler)
     }
     BOOST_REQUIRE_EQUAL(fakeAsio->readsInFlight(), 0);
     session->setSocket(nullptr);
+    fakeSocket->close();
+}
+
+namespace
+{
+bool waitForPredicate(const std::function<bool()>& pred, std::chrono::milliseconds timeout)
+{
+    auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (pred())
+        {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return pred();
+}
+
+std::shared_ptr<std::vector<uint8_t>> buildContiguousWire(FakeMessagesBuilder& builder)
+{
+    auto wire = std::make_shared<std::vector<uint8_t>>();
+    while (auto packet = builder.nextPacket())
+    {
+        wire->insert(wire->end(), packet->begin(), packet->end());
+    }
+    return wire;
+}
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(droppedSessionCancelsParkedSendAndReleasesSlotWhileQueueFull)
+{
+    FakeMessagesBuilder messageBuilder(4);
+    auto wire = buildContiguousWire(messageBuilder);
+    BOOST_REQUIRE(wire->size() < 4096);
+
+    auto fakeSocket = std::make_shared<FakeSocket>();
+    auto fakeAsio = std::make_shared<FakeASIO>();
+    auto factory = std::make_shared<SessionFactory>(
+        P2PInfo("selfHash", "selfRaw"), 4096, 65536, 4096, 65536, false);
+    auto fakeHost = std::make_shared<FakeHost>(
+        std::make_shared<Keccak256>(), fakeAsio, factory);
+
+    // maxCount=1 with NO consumer attached: ring stays full for the entire scenario.
+    auto channel = std::make_shared<InboundChannel>([](std::function<void()> f) { f(); }, 1);
+    InboundMessage filler{std::weak_ptr<P2PSession>{}, Message{}};
+    BOOST_REQUIRE(channel->push(filler));
+    BOOST_REQUIRE_EQUAL(channel->size(), 1U);
+
+    auto sessionFace = fakeHost->startSessionForTest(P2PInfo("selfHash", "selfRaw"), fakeSocket);
+    BOOST_REQUIRE(sessionFace != nullptr);
+    BOOST_REQUIRE_EQUAL(fakeHost->currentSessionCount(), 1U);
+    auto session = std::dynamic_pointer_cast<Session>(sessionFace);
+    BOOST_REQUIRE(session != nullptr);
+    session->setInboundChannel(channel);
+    std::weak_ptr<Session> weakSession = session;
+
+    session->startWithPolicy<FakeASIO::ReadPolicy>();
+    fakeAsio->asyncAppendRecvPacket(wire);
+
+    BOOST_REQUIRE(waitForPredicate(
+        [&]() {
+            return channel->stats().producerWaiters == 1 && fakeAsio->readsInFlight() == 0;
+        },
+        std::chrono::seconds(2)));
+
+    // Drop the session while its readLoop is parked in channel.send() and ring stays full.
+    session->drop(ClientQuit);
+    session.reset();
+    sessionFace.reset();
+
+    BOOST_CHECK(waitForPredicate(
+        [&]() { return weakSession.expired() && fakeHost->currentSessionCount() == 0; },
+        std::chrono::seconds(2)));
+    // Only the original filler remains in the ring; buffered frames 2..4 were never enqueued.
+    BOOST_CHECK_EQUAL(channel->size(), 1U);
+    BOOST_CHECK_EQUAL(channel->stats().producerWaiters, 0U);
+
+    channel->cancel();
+    fakeAsio->stopReads();
+    fakeSocket->close();
+}
+
+BOOST_AUTO_TEST_CASE(readLoopKeepsHostAliveAcrossBackpressureAndOwnerRelease)
+{
+    FakeMessagesBuilder messageBuilder(3);
+    auto wire = buildContiguousWire(messageBuilder);
+
+    auto fakeSocket = std::make_shared<FakeSocket>();
+    auto fakeAsio = std::make_shared<FakeASIO>();
+    auto factory = std::make_shared<SessionFactory>(
+        P2PInfo("selfHash", "selfRaw"), 4096, 65536, 4096, 65536, false);
+    auto fakeHost = std::make_shared<FakeHost>(
+        std::make_shared<Keccak256>(), fakeAsio, factory);
+    std::weak_ptr<Host> weakHost = fakeHost;
+
+    auto channel = std::make_shared<InboundChannel>([](std::function<void()> f) { f(); }, 1);
+    InboundMessage filler{std::weak_ptr<P2PSession>{}, Message{}};
+    BOOST_REQUIRE(channel->push(filler));
+
+    auto sessionFace = fakeHost->startSessionForTest(P2PInfo("selfHash", "selfRaw"), fakeSocket);
+    BOOST_REQUIRE(sessionFace != nullptr);
+    auto session = std::dynamic_pointer_cast<Session>(sessionFace);
+    BOOST_REQUIRE(session != nullptr);
+    session->setInboundChannel(channel);
+    std::weak_ptr<Session> weakSession = session;
+
+    session->startWithPolicy<FakeASIO::ReadPolicy>();
+    fakeAsio->asyncAppendRecvPacket(wire);
+    BOOST_REQUIRE(waitForPredicate(
+        [&]() {
+            return channel->stats().producerWaiters == 1 && fakeAsio->readsInFlight() == 0;
+        },
+        std::chrono::seconds(2)));
+
+    // Stop Host and drop external Host owners while readLoop is still parked in send().
+    fakeHost->stop();
+    fakeHost.reset();
+    auto hostRef = weakHost.lock();
+    BOOST_REQUIRE(hostRef != nullptr);
+    BOOST_CHECK(!hostRef->haveNetwork());
+
+    // Cancelling the channel wakes readLoop; Host must still be alive for readLoop/drop paths,
+    // and Session must release its Host slot before Host is destroyed.
+    channel->cancel();
+    session.reset();
+    sessionFace.reset();
+    BOOST_CHECK(waitForPredicate(
+        [&]() { return weakSession.expired(); }, std::chrono::seconds(2)));
+    BOOST_CHECK_EQUAL(hostRef->currentSessionCount(), 0U);
+    hostRef.reset();
+    BOOST_CHECK(waitForPredicate([&]() { return weakHost.expired(); }, std::chrono::seconds(2)));
+
+    fakeAsio->stopReads();
     fakeSocket->close();
 }
 

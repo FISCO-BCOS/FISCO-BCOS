@@ -598,7 +598,8 @@ void Host::handshakeServer(const boost::system::error_code& error,
             return;
         }
         AcceptedConnection accepted{info, std::move(session)};
-        if (!m_acceptChannel.push(accepted))
+        auto acceptChannel = m_acceptChannel;
+        if (!acceptChannel || !acceptChannel->push(accepted))
         {
             HOST_LOG(WARNING) << LOG_DESC("accept queue full, reject connection")
                               << LOG_KV("endpoint", socket->nodeIPEndpoint());
@@ -776,6 +777,12 @@ void Host::start()
     /// if the p2p network has been stoped, then stop related service
     if (!haveNetwork())
     {
+        if (!m_acceptChannel || m_acceptChannel->closed())
+        {
+            m_acceptChannel = makeAcceptChannel();
+        }
+        m_acceptLoopStarted.store(false, std::memory_order_release);
+        m_acceptLoopExit = std::promise<void>{};
         m_run = true;
         if (m_asioInterface->acceptor() != nullptr)
         {
@@ -959,8 +966,11 @@ void Host::stop()
     }
     // signal run() to prepare for shutdown and reset m_timer
     m_run = false;
-    m_acceptChannel.cancel(
-        std::make_exception_ptr(NetworkException(P2PExceptionType::Disconnect, "HostStopped")));
+    if (auto acceptChannel = m_acceptChannel)
+    {
+        acceptChannel->cancel(
+            std::make_exception_ptr(NetworkException(P2PExceptionType::Disconnect, "HostStopped")));
+    }
     // Cancel the acceptor so the accept loop's pending async_accept completes with
     // operation_aborted: acceptLoop's coroutine frame holds a strong reference to this Host, and
     // only the completed accept lets the loop observe m_run == false and exit, releasing it.
@@ -1026,14 +1036,12 @@ void Host::stop()
     // would leave a live Host holding a dead executor, and any drop() racing the m_run store would
     // silently lose its disconnect notification.
 }
-bcos::gateway::Host::Host(bcos::crypto::Hash::Ptr _hash,
-    std::shared_ptr<ASIOInterface> _asioInterface, std::shared_ptr<SessionFactory> _sessionFactory)
-  : m_hashImpl(std::move(_hash)),
-    m_asioInterface(std::move(_asioInterface)),
-    m_sessionFactory(std::move(_sessionFactory)),
-    m_acceptChannel(
+std::shared_ptr<task::Channel<bcos::gateway::Host::AcceptedConnection>>
+bcos::gateway::Host::makeAcceptChannel()
+{
+    return std::make_shared<task::Channel<AcceptedConnection>>(
         [this](std::function<void()> wake) {
-            if (m_run)
+            if (m_run && m_asioInterface)
             {
                 m_asioInterface->post(std::move(wake));
             }
@@ -1042,7 +1050,15 @@ bcos::gateway::Host::Host(bcos::crypto::Hash::Ptr _hash,
                 wake();
             }
         },
-        MAX_ACCEPT_QUEUE_SIZE)
+        MAX_ACCEPT_QUEUE_SIZE);
+}
+
+bcos::gateway::Host::Host(bcos::crypto::Hash::Ptr _hash,
+    std::shared_ptr<ASIOInterface> _asioInterface, std::shared_ptr<SessionFactory> _sessionFactory)
+  : m_hashImpl(std::move(_hash)),
+    m_asioInterface(std::move(_asioInterface)),
+    m_sessionFactory(std::move(_sessionFactory)),
+    m_acceptChannel(makeAcceptChannel())
 {
     // FIB-186 (vector D): a single dedicated thread for session-teardown notifications, off the
     // shared IOServicePool that carries inbound-message delivery. See postTeardown / Host.h.
@@ -1096,7 +1112,8 @@ void bcos::gateway::Host::setHostPort(std::string host, uint16_t port)
 }
 bcos::task::Task<bcos::gateway::Host::AcceptedConnection> bcos::gateway::Host::acceptSession()
 {
-    co_return co_await m_acceptChannel.recv();
+    auto acceptChannel = m_acceptChannel;
+    co_return co_await acceptChannel->recv();
 }
 
 std::function<bool(X509* x509, std::string& pubHex)> bcos::gateway::Host::sslContextPubHandler()

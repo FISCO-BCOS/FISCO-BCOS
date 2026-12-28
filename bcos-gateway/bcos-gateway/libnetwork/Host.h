@@ -327,7 +327,8 @@ protected:
     /// representing to the network state
     std::shared_ptr<ASIOInterface> m_asioInterface;
     std::shared_ptr<SessionFactory> m_sessionFactory;
-    task::Channel<AcceptedConnection> m_acceptChannel;
+    std::shared_ptr<task::Channel<AcceptedConnection>> m_acceptChannel;
+    std::shared_ptr<task::Channel<AcceptedConnection>> makeAcceptChannel();
     int m_connectTimeThre = 50000;
 
     std::set<NodeIPEndpoint> m_pendingConns;

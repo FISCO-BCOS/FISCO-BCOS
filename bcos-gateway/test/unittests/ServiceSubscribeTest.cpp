@@ -1,6 +1,7 @@
 #include "bcos-gateway/Gateway.h"
 #include "bcos-gateway/libnetwork/ASIOInterface.h"
 #include "bcos-gateway/libnetwork/Host.h"
+#include "bcos-gateway/libnetwork/Session.h"
 #include "bcos-gateway/libp2p/Service.h"
 #include "bcos-utilities/testutils/TestPromptFixture.h"
 #include <bcos-task/Wait.h>
@@ -63,14 +64,48 @@ InboundMessage makeInbound(const P2PSession::Ptr& session, uint16_t type, uint32
 class TestHost : public Host
 {
 public:
-    explicit TestHost(size_t poolThreads = 4)
-      : TestHost(std::make_shared<IOServicePool>(poolThreads, "InboundPullTest"), poolThreads)
+    explicit TestHost(size_t poolThreads = 4,
+        std::shared_ptr<SessionFactory> _factory = nullptr)
+      : TestHost(std::make_shared<IOServicePool>(poolThreads, "InboundPullTest"), poolThreads,
+            std::move(_factory))
     {}
     std::shared_ptr<IOServicePool> testPool() const { return m_testPool; }
 
+    bool pushAcceptedForTest(AcceptedConnection value)
+    {
+        auto channel = m_acceptChannel;
+        return channel && channel->push(value);
+    }
+
+    // TestHost is a queue/worker fake without SSL contexts configured: keep its lifecycle to
+    // m_run and accept channel only, never launching the real TLS acceptLoop.
+    void start() override
+    {
+        if (!m_acceptChannel || m_acceptChannel->closed())
+        {
+            m_acceptChannel = makeAcceptChannel();
+        }
+        m_run = true;
+    }
+
+    void stop() override
+    {
+        if (!m_run)
+        {
+            return;
+        }
+        m_run = false;
+        if (auto channel = m_acceptChannel)
+        {
+            channel->cancel(std::make_exception_ptr(
+                NetworkException(P2PExceptionType::Disconnect, "HostStopped")));
+        }
+    }
+
 private:
-    TestHost(std::shared_ptr<IOServicePool> _pool, size_t)
-      : Host(nullptr, std::make_shared<ASIOInterface>(_pool, "0.0.0.0", 0), nullptr),
+    TestHost(std::shared_ptr<IOServicePool> _pool, size_t,
+        std::shared_ptr<SessionFactory> _factory)
+      : Host(nullptr, std::make_shared<ASIOInterface>(_pool, "0.0.0.0", 0), std::move(_factory)),
         m_testPool(std::move(_pool))
     {
         m_run = true;
@@ -151,6 +186,7 @@ BOOST_AUTO_TEST_CASE(workersConsumeConcurrentlyInParallel)
     service->setHost(host);
 
     std::atomic<int> entered{0};
+    std::atomic<int> exited{0};
     std::atomic<bool> release{false};
     service->registerHandlerByMsgType(
         GatewayMessageType::ForwardMessage,
@@ -161,6 +197,7 @@ BOOST_AUTO_TEST_CASE(workersConsumeConcurrentlyInParallel)
             {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
+            exited.fetch_add(1);
         });
 
     service->start();
@@ -177,7 +214,12 @@ BOOST_AUTO_TEST_CASE(workersConsumeConcurrentlyInParallel)
     bool allConcurrent = waitForCondition([&]() { return entered.load() == 4; },
         std::chrono::seconds(2));
     release.store(true);
+    // Wait for every entered handler to leave its loop before stack locals (release/exited)
+    // go out of scope: Service::stop() does not join in-flight handlers.
+    bool allExited = waitForCondition(
+        [&]() { return exited.load() == entered.load(); }, std::chrono::seconds(2));
     BOOST_CHECK(allConcurrent);
+    BOOST_CHECK(allExited);
 
     service->stop();
     host->stop();
@@ -317,6 +359,256 @@ BOOST_AUTO_TEST_CASE(workersYieldPoolUnderContinuousLoad)
     // Sentinels must run well before all 200 pre-filled items are drained (workers yield every 16).
     BOOST_CHECK(waitForCondition([&]() { return sentinels.load() == 2; }, std::chrono::seconds(2)));
     BOOST_CHECK_LT(maxHandledAtSentinel.load(), 150);
+
+    service->stop();
+    host->stop();
+}
+
+BOOST_AUTO_TEST_CASE(idleOwnerReleaseDestroysServiceAndStopsHost)
+{
+    auto service = std::make_shared<Service>(P2PInfo("selfP2pID", "selfRawP2pID"));
+    service->setInboundWorkerCount(2);
+    auto host = std::make_shared<TestHost>(2);
+    service->setHost(host);
+
+    std::weak_ptr<Service> weakService = service;
+    service->start();
+    BOOST_CHECK(service->active());
+
+    // No external explicit stop(): releasing the last external Service owner must run ~Service
+    // (acceptPump holds only weak Service) and stop the Host / cancel the accept wait.
+    service.reset();
+    BOOST_CHECK(weakService.expired());
+    BOOST_CHECK(!host->haveNetwork());
+    host->stop();
+}
+
+BOOST_AUTO_TEST_CASE(serviceRestartAfterStopDeliversMessages)
+{
+    auto service = std::make_shared<Service>(P2PInfo("selfP2pID", "selfRawP2pID"));
+    service->setInboundWorkerCount(2);
+    auto host = std::make_shared<TestHost>(2);
+    service->setHost(host);
+
+    std::atomic<int> calls{0};
+    std::atomic<uint32_t> lastSeq{0};
+    service->registerHandlerByMsgType(
+        GatewayMessageType::ForwardMessage,
+        [&](NetworkException, P2PSession::Ptr, Message msg) {
+            lastSeq.store(msg.seq());
+            calls.fetch_add(1);
+        });
+
+    service->start();
+    auto session = makeP2PSession();
+    auto channel1 = service->inboundChannel();
+    BOOST_REQUIRE(channel1 != nullptr);
+    BOOST_CHECK(task::syncWait(
+        channel1->send(makeInbound(session, GatewayMessageType::ForwardMessage, 11))));
+    BOOST_CHECK(waitForCondition([&]() { return calls.load() == 1; }, std::chrono::seconds(2)));
+
+    service->stop();
+    BOOST_CHECK(!service->active());
+    BOOST_CHECK(channel1->closed());
+
+    service->start();
+    BOOST_CHECK(service->active());
+    auto channel2 = service->inboundChannel();
+    BOOST_REQUIRE(channel2 != nullptr);
+    BOOST_CHECK(channel2 != channel1);
+    BOOST_CHECK(!channel2->closed());
+    BOOST_CHECK(task::syncWait(
+        channel2->send(makeInbound(session, GatewayMessageType::ForwardMessage, 12))));
+    BOOST_CHECK(waitForCondition([&]() { return calls.load() == 2; }, std::chrono::seconds(2)));
+    BOOST_CHECK_EQUAL(lastSeq.load(), 12U);
+
+    service->stop();
+    host->stop();
+}
+
+BOOST_AUTO_TEST_CASE(serviceStopBeforeFirstStartThenStartDeliversMessages)
+{
+    auto service = std::make_shared<Service>(P2PInfo("selfP2pID", "selfRawP2pID"));
+    service->setInboundWorkerCount(2);
+    auto host = std::make_shared<TestHost>(2);
+    service->setHost(host);
+
+    service->stop();
+    BOOST_CHECK(!service->active());
+
+    std::atomic<int> calls{0};
+    service->registerHandlerByMsgType(
+        GatewayMessageType::ForwardMessage,
+        [&](NetworkException, P2PSession::Ptr, Message) { calls.fetch_add(1); });
+
+    service->start();
+    BOOST_CHECK(service->active());
+    auto channel = service->inboundChannel();
+    BOOST_REQUIRE(channel != nullptr && !channel->closed());
+    auto session = makeP2PSession();
+    BOOST_CHECK(task::syncWait(
+        channel->send(makeInbound(session, GatewayMessageType::ForwardMessage, 5))));
+    BOOST_CHECK(waitForCondition([&]() { return calls.load() == 1; }, std::chrono::seconds(2)));
+
+    service->stop();
+    host->stop();
+}
+
+BOOST_AUTO_TEST_CASE(hostAcceptChannelRecreatedOnRestart)
+{
+    auto host = std::make_shared<TestHost>(1);
+    auto session1 = std::make_shared<TestSession>();
+    BOOST_CHECK(host->pushAcceptedForTest(Host::AcceptedConnection{P2PInfo{}, session1}));
+
+    auto first = task::syncWait(host->acceptSession());
+    BOOST_CHECK(first.session == session1);
+
+    host->stop();
+    BOOST_CHECK(!host->haveNetwork());
+    host->start();
+    BOOST_CHECK(host->haveNetwork());
+
+    auto session2 = std::make_shared<TestSession>();
+    BOOST_CHECK(host->pushAcceptedForTest(Host::AcceptedConnection{P2PInfo{}, session2}));
+    auto fut = std::async(std::launch::async, [&]() { return task::syncWait(host->acceptSession()); });
+    BOOST_REQUIRE(fut.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    BOOST_CHECK(fut.get().session == session2);
+
+    auto begin = std::chrono::steady_clock::now();
+    host->stop();
+    auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - begin).count();
+    BOOST_CHECK_LT(elapsedMs, 5000);
+}
+
+BOOST_AUTO_TEST_CASE(realHostRestartResetsAcceptLoopAndChannel)
+{
+    class ProbeHost : public Host
+    {
+    public:
+        ProbeHost(std::shared_ptr<ASIOInterface> asio)
+          : Host(nullptr, std::move(asio), nullptr)
+        {}
+        bool pushForTest(AcceptedConnection value)
+        {
+            auto channel = m_acceptChannel;
+            return channel && channel->push(value);
+        }
+    };
+
+    auto pool = std::make_shared<IOServicePool>(2, "HostRestartUT");
+    auto asio = std::make_shared<ASIOInterface>(pool, "0.0.0.0", 0);
+    asio->setSrvContext(boost::asio::ssl::context(boost::asio::ssl::context::tlsv12));
+    auto host = std::make_shared<ProbeHost>(asio);
+
+    auto session1 = std::make_shared<TestSession>();
+    host->start();
+    BOOST_CHECK(host->haveNetwork());
+    BOOST_CHECK(host->pushForTest(Host::AcceptedConnection{P2PInfo{}, session1}));
+    BOOST_CHECK(task::syncWait(host->acceptSession()).session == session1);
+
+    auto t0 = std::chrono::steady_clock::now();
+    host->stop();
+    BOOST_CHECK(!host->haveNetwork());
+    BOOST_CHECK_LT(std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - t0).count(), 5000);
+
+    auto session2 = std::make_shared<TestSession>();
+    host->start();
+    BOOST_CHECK(host->haveNetwork());
+    BOOST_CHECK(host->pushForTest(Host::AcceptedConnection{P2PInfo{}, session2}));
+    auto fut = std::async(std::launch::async, [&]() { return task::syncWait(host->acceptSession()); });
+    BOOST_REQUIRE(fut.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    BOOST_CHECK(fut.get().session == session2);
+
+    t0 = std::chrono::steady_clock::now();
+    host->stop();
+    BOOST_CHECK(!host->haveNetwork());
+    BOOST_CHECK_LT(std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - t0).count(), 5000);
+}
+
+BOOST_AUTO_TEST_CASE(concurrentInboundChannelAccessorAndFactoryAccess)
+{
+    auto factory = std::make_shared<SessionFactory>(
+        P2PInfo("selfP2pID", "selfRawP2pID"), 1024, 65536, 4096, 65536, false);
+    auto service = std::make_shared<Service>(P2PInfo("selfP2pID", "selfRawP2pID"));
+    service->setInboundWorkerCount(1);
+    auto host = std::make_shared<TestHost>(1, factory);
+    service->setHost(host);
+    service->start();
+    auto channel = service->inboundChannel();
+    BOOST_REQUIRE(channel != nullptr);
+    BOOST_CHECK(factory->inboundChannel() == channel);
+
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 3; ++i)
+    {
+        readers.emplace_back([&]() {
+            while (!stop.load(std::memory_order_relaxed))
+            {
+                auto a = service->inboundChannel();
+                auto b = factory->inboundChannel();
+                (void)a;
+                (void)b;
+            }
+        });
+    }
+    std::thread writer([&]() {
+        for (int i = 0; i < 500; ++i)
+        {
+            factory->setInboundChannel(channel);
+        }
+        stop.store(true, std::memory_order_relaxed);
+    });
+    for (int i = 0; i < 200; ++i)
+    {
+        service->start();  // repeated start on running service must be a pure no-op
+        BOOST_CHECK(service->inboundChannel() == channel);
+    }
+    writer.join();
+    for (auto& t : readers)
+    {
+        t.join();
+    }
+    BOOST_CHECK(factory->inboundChannel() == channel);
+
+    service->stop();
+    host->stop();
+}
+
+BOOST_AUTO_TEST_CASE(workerSurvivesNonStdHandlerException)
+{
+    auto service = std::make_shared<Service>(P2PInfo("selfP2pID", "selfRawP2pID"));
+    service->setInboundWorkerCount(2);
+    auto host = std::make_shared<TestHost>(2);
+    service->setHost(host);
+
+    std::atomic<int> seen{0};
+    std::atomic<int> completed{0};
+    service->registerHandlerByMsgType(
+        GatewayMessageType::ForwardMessage,
+        [&](NetworkException, P2PSession::Ptr, Message msg) {
+            seen.fetch_add(1);
+            if (msg.seq() == 1)
+            {
+                throw 42;  // non-std exception escaping onMessage
+            }
+            completed.fetch_add(1);
+        });
+
+    service->start();
+    auto session = makeP2PSession();
+    auto channel = service->inboundChannel();
+    for (uint32_t seq = 1; seq <= 4; ++seq)
+    {
+        BOOST_CHECK(task::syncWait(
+            channel->send(makeInbound(session, GatewayMessageType::ForwardMessage, seq))));
+    }
+    BOOST_CHECK(waitForCondition([&]() { return seen.load() == 4; }, std::chrono::seconds(2)));
+    BOOST_CHECK(waitForCondition([&]() { return completed.load() == 3; }, std::chrono::seconds(2)));
+    BOOST_CHECK(service->active());
 
     service->stop();
     host->stop();

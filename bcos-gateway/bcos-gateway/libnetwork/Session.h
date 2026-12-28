@@ -311,6 +311,8 @@ public:
     // Global bounded inbound channel shared by all sessions of the owning Service. Set once
     // before start() via setInboundChannel (or injected by SessionFactory).
     std::shared_ptr<InboundChannel> m_inboundChannel;
+    // Token used by drop() to cancel this session's send parked on m_inboundChannel.
+    std::shared_ptr<InboundChannel::SendCancelState> m_inboundSendCancel;
     std::weak_ptr<P2PSession> m_p2pSession;
     std::function<void(NetworkException, SessionFace::Ptr)> m_closeHandler;
 
@@ -393,12 +395,18 @@ public:
 
     void setInboundChannel(std::shared_ptr<InboundChannel> _channel)
     {
+        std::lock_guard lock(m_inboundChannelMutex);
         m_inboundChannel = std::move(_channel);
     }
-    std::shared_ptr<InboundChannel> inboundChannel() const { return m_inboundChannel; }
+    std::shared_ptr<InboundChannel> inboundChannel() const
+    {
+        std::lock_guard lock(m_inboundChannelMutex);
+        return m_inboundChannel;
+    }
 
 private:
     P2PInfo m_hostInfo;
+    mutable std::mutex m_inboundChannelMutex;
     std::shared_ptr<InboundChannel> m_inboundChannel;
     uint32_t m_sessionRecvBufferSize;
     uint32_t m_allowMaxMsgSize{0};

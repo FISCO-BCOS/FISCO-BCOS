@@ -59,17 +59,24 @@ task::Task<void> Session::readLoop()
     // async_read_some points into this->m_recvBuffer and the stream is this->m_socket — the frame
     // keeps both alive until the read completes, so a concurrent teardown on another thread can
     // free them only after the read finishes.
+    // Keep the Host alive for the whole readLoop frame (including channel backpressure parks).
+    // Declared before `self` so ~Session (and its slot guard) runs while Host is still alive.
+    auto hostKeepAlive = m_server.get().weak_from_this().lock();
+    Host& host = hostKeepAlive ? *hostKeepAlive : m_server.get();
     auto self = shared_from_this();
     auto inboundChannel = m_inboundChannel;
-    // Waking a producer blocked in channel.send() resumes readLoop back on this socket's own
-    // io_context thread (FIB-184). Runs inline once the network is going down so shutdown never
-    // strands a parked read loop on a stopped io_context. The poster lambda itself is always
-    // invoked synchronously from wake dispatch while this frame is still suspended.
+    // producerPoster is invoked synchronously at wake-dispatch time on the waking thread, after
+    // the producer slot has already been unlinked from the channel. Capture only owning handles
+    // (Host + socket) and never `this`, so it cannot dereference a released Host through m_server.
+    // Waking still posts back to the socket's own io_context thread (FIB-184) while network is up,
+    // and runs inline once network is down.
     task::Channel<InboundMessage>::Poster producerPoster =
-        [this](std::function<void()> wake) {
-            if (m_server.get().haveNetwork())
+        [hostKeepAlive, server = &m_server.get(), socket = m_socket](std::function<void()> wake) {
+            bool networkUp = hostKeepAlive ? hostKeepAlive->haveNetwork()
+                                           : (server != nullptr && server->haveNetwork());
+            if (networkUp && socket)
             {
-                boost::asio::post(m_socket->ioService(), std::move(wake));
+                boost::asio::post(socket->ioService(), std::move(wake));
             }
             else
             {
@@ -78,7 +85,7 @@ task::Task<void> Session::readLoop()
         };
     try
     {
-        while (m_active && m_server.get().haveNetwork())
+        while (m_active && host.haveNetwork())
         {
             if (!m_socket->isConnected())
             {
@@ -91,7 +98,7 @@ task::Task<void> Session::readLoop()
             std::size_t readSize =
                 (writeBuffer.size() > m_maxReadDataSize ? m_maxReadDataSize : writeBuffer.size());
             auto [ec, bytesTransferred] =
-                co_await m_server.get().asioInterface()->template awaitableReadSome<ReadPolicy>(
+                co_await host.asioInterface()->template awaitableReadSome<ReadPolicy>(
                     m_socket, boost::asio::buffer((void*)writeBuffer.data(), readSize));
 
             if (ec)
@@ -121,7 +128,7 @@ task::Task<void> Session::readLoop()
             }
 
             // decode every complete message already in the buffer, then loop back for more
-            while (true)
+            while (m_active)
             {
                 Message message;
                 try
@@ -153,9 +160,17 @@ task::Task<void> Session::readLoop()
                             }
                             InboundMessage item{m_p2pSession, std::move(message)};
                             // When full, send() parks this readLoop (TCP window backpressures the
-                            // peer) and completes the enqueue before waking it.
-                            if (!co_await inboundChannel->send(
-                                    std::move(item), producerPoster))
+                            // peer) and completes the enqueue before waking it. drop() cancels
+                            // this per-send park via m_inboundSendCancel.
+                            bool sent = co_await inboundChannel->send(
+                                std::move(item), producerPoster, m_inboundSendCancel);
+                            // Recheck liveness immediately after any suspension, before decoding
+                            // or enqueueing more buffered frames from a dropped session.
+                            if (!m_active) [[unlikely]]
+                            {
+                                co_return;
+                            }
+                            if (!sent)
                             {
                                 if (!inboundChannel->closed())
                                 {

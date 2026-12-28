@@ -59,6 +59,7 @@ Session::Session(
                               std::min<size_t>(_recvBufferSize, INITIAL_SESSION_RECV_BUFFER_SIZE)),
     m_server(server),
     m_socket(std::move(socket)),
+    m_inboundSendCancel(std::make_shared<InboundChannel::SendCancelState>()),
     m_sessionCallbackManager(server.sessionCallbackManager()),
     m_idleCheckTimer(
         std::make_shared<Timer>(m_socket->ioService(), m_idleTimeInterval, "idleChecker"))
@@ -421,6 +422,12 @@ void Session::drop(DisconnectReason _reason)
     auto socket = m_socket;
 
     m_active = false;
+    // Wake and unregister any send parked on the shared inbound channel before closing the socket,
+    // so a full global queue cannot pin this dropped session (and its host session-cap slot).
+    if (m_inboundSendCancel)
+    {
+        m_inboundSendCancel->cancel();
+    }
 
     // Fail any queued zero-copy sends: their completion callbacks resume suspended coroutine
     // chains (fastSendMessageWithoutResponse). Without this, a session that disappears before the
@@ -1197,7 +1204,7 @@ std::shared_ptr<SessionFace> bcos::gateway::SessionFactory::createSession(
     std::shared_ptr<Session> session =
         std::make_shared<Session>(_socket, _server, m_sessionRecvBufferSize);
     session->setHostInfo(m_hostInfo);
-    session->setInboundChannel(m_inboundChannel);
+    session->setInboundChannel(inboundChannel());
     session->setAllowMaxMsgSize(m_allowMaxMsgSize);
     session->setMaxReadDataSize(m_maxReadDataSize);
     session->setMaxSendDataSize(m_maxSendDataSize);
