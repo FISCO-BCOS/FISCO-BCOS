@@ -989,6 +989,14 @@ BOOST_AUTO_TEST_CASE(combineTxResponseLegacyUsesEip155V)
     BOOST_CHECK_EQUAL(result["type"].asString(), "0x0");
     BOOST_CHECK_EQUAL(result["chainId"].asString(), toQuantity(c_chainId));
     BOOST_CHECK_EQUAL(result["v"].asString(), toQuantity(c_eip155V));
+    BOOST_CHECK_EQUAL(result["gasPrice"].asString(), toQuantity(2'000'000'000));
+
+    auto pricedReceipt = m_blockFactory->receiptFactory()->createReceipt2(
+        21000, "", {}, 0, {}, 12, "0x7", protocol::TransactionVersion::V1_VERSION);
+    Json::Value pricedTx = Json::objectValue;
+    combineTxResponse(pricedTx, txImpl, *pricedReceipt, bcos::crypto::HashType{});
+    BOOST_CHECK_EQUAL(pricedTx["gasPrice"].asString(), result["gasPrice"].asString());
+    BOOST_CHECK_EQUAL(pricedReceipt->effectiveGasPrice(), "0x7");
 }
 
 // Positive serialization test for the EIP-2930 accessList and EIP-7702 authorizationList

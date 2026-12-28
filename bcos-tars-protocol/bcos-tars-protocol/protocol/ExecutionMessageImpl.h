@@ -87,6 +87,8 @@ public:
 
     std::string_view effectiveGasPrice() const override;
     void setEffectiveGasPrice(std::string effectiveGasPrice) override;
+    bool gasCharged() const override;
+    void setGasCharged(bool charged) override;
 
     int32_t depth() const override;
     void setDepth(int32_t depth) override;

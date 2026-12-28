@@ -53,6 +53,7 @@ struct CallParameters
     int64_t gasLimit = 0;
     u256 maxFeePerGas = 0;
     u256 maxPriorityFeePerGas = 0;
+    bool gasCharged = false;
 
     std::vector<std::string> keyLocks;  // common field
     std::string acquireKeyLock;         // by response

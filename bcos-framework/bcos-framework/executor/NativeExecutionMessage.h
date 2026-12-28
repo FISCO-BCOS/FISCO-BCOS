@@ -59,6 +59,8 @@ public:
     {
         m_maxPriorityFeePerGas = std::move(maxPriorityFeePerGas);
     }
+    bool gasCharged() const override { return m_gasCharged; }
+    void setGasCharged(bool charged) override { m_gasCharged = charged; }
     std::string_view effectiveGasPrice() const override { return m_effectiveGasPrice; }
     void setEffectiveGasPrice(std::string effectiveGasPrice) override
     {
@@ -207,6 +209,7 @@ public:
     bool m_staticCall = false;
     bool m_internalCreate = false;
     bool m_internalCall = false;
+    bool m_gasCharged = false;
 
     // for delegateCall
     bool m_delegateCall = false;

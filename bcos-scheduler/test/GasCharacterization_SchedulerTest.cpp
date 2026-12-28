@@ -37,6 +37,7 @@
 #include "bcos-framework/ledger/AccountTableName.h"
 #include "bcos-framework/testutils/GasCharacterization.h"
 #include "bcos-protocol/bcos-protocol/TransactionSubmitResultFactoryImpl.h"
+#include "bcos-rlp-protocol/Web3Transaction.h"
 #include "bcos-scheduler/src/BlockExecutive.h"
 #include "bcos-scheduler/src/SchedulerImpl.h"
 #include "bcos-scheduler/src/SerialBlockExecutive.h"
@@ -117,7 +118,9 @@ private:
 class ChargingExecutor : public MockDmcExecutor
 {
 public:
-    ChargingExecutor() : MockDmcExecutor("executor1") {}
+    explicit ChargingExecutor(bool gasCharged)
+      : MockDmcExecutor("executor1"), m_gasCharged(gasCharged)
+    {}
 
     // written from the block executive's per-contract executor threads
     std::mutex mutex;
@@ -142,6 +145,7 @@ public:
         message.setTo(std::string(message.origin()));
         message.setFrom(contract);
         message.setGasAvailable(std::max<int64_t>(message.gasAvailable() - c_frameCost, 0));
+        message.setGasCharged(m_gasCharged);
         message.setNewEVMContractAddress(
             deploy || message.create() ? "00000000000000000000000000000000000000dd" : "");
         message.setData({});
@@ -176,6 +180,9 @@ public:
     {
         executeAll(inputs, std::move(callback));
     }
+
+private:
+    bool m_gasCharged;
 };
 
 class ObservedKeyLocks : public scheduler::GraphKeyLocks
@@ -462,36 +469,19 @@ struct GasCharacterizationSchedulerFixture
         return {std::move(header), std::move(block)};
     }
 
-    void run(std::string const& config, ledger::Features const& features, bool serial,
-        Recorder& recorder)
+    auto execute(protocol::Block::Ptr const& block, ledger::Features const& features, bool serial,
+        std::string gasPrice, bool gasCharged)
     {
         auto ioServicePool = std::make_shared<IOServicePool>(1, "gas-char");
         boost::asio::io_context ioService;
         auto executorManager = std::make_shared<scheduler::ExecutorManager>(ioService);
-        auto executor = std::make_shared<ChargingExecutor>();
+        auto executor = std::make_shared<ChargingExecutor>(gasCharged);
         executorManager->addExecutor("executor1", executor);
         auto scheduler = std::make_shared<scheduler::SchedulerImpl>(executorManager,
             std::make_shared<FeatureLedger>(features), nullptr,
             std::make_shared<executor::NativeExecutionMessageFactory>(), blockFactory, txPool,
             submitResultFactory, hashImpl, false, false, serial, 0, ioServicePool);
 
-        auto block = blockFactory->createBlock();
-        block->blockHeader()->setNumber(100);
-        block->blockHeader()->calculateHash(*hashImpl);
-        int nonce = 0;
-        for (auto const& tx : c_txs)
-        {
-            auto input = bytes(tx.input.begin(), tx.input.end());
-            block->appendTransaction(
-                tx.gasLimit > 0 ?
-                    transactionFactory->createTransaction(1, tx.to, input, std::to_string(nonce++),
-                        200, "chainID", "groupID", 400, *keyPair, std::string{}, "0x0", "0x0",
-                        tx.gasLimit) :
-                    transactionFactory->createTransaction(0, tx.to, input, std::to_string(nonce++),
-                        200, "chainID", "groupID", 400, *keyPair));
-        }
-
-        std::string gasPrice = "0x0";
         std::shared_ptr<scheduler::BlockExecutive> blockExecutive;
         if (serial)
         {
@@ -513,6 +503,28 @@ struct GasCharacterizationSchedulerFixture
             });
         auto header = executed.get_future().get();
         BOOST_REQUIRE(header);
+        return std::pair{std::move(header), std::move(executor)};
+    }
+
+    void run(std::string const& config, ledger::Features const& features, bool serial,
+        Recorder& recorder)
+    {
+        auto block = blockFactory->createBlock();
+        block->blockHeader()->setNumber(100);
+        block->blockHeader()->calculateHash(*hashImpl);
+        int nonce = 0;
+        for (auto const& tx : c_txs)
+        {
+            auto input = bytes(tx.input.begin(), tx.input.end());
+            block->appendTransaction(
+                tx.gasLimit > 0 ?
+                    transactionFactory->createTransaction(1, tx.to, input, std::to_string(nonce++),
+                        200, "chainID", "groupID", 400, *keyPair, std::string{}, "0x0", "0x0",
+                        tx.gasLimit) :
+                    transactionFactory->createTransaction(0, tx.to, input, std::to_string(nonce++),
+                        200, "chainID", "groupID", 400, *keyPair));
+        }
+        auto [header, executor] = execute(block, features, serial, "0x0", false);
 
         for (size_t i = 0; i < c_txs.size(); ++i)
         {
@@ -526,8 +538,6 @@ struct GasCharacterizationSchedulerFixture
         }
         recorder.add(
             config, "block", {.status = 0, .gasUsed = lowBits(header->gasUsed()), .digest = ""});
-        blockExecutive.reset();
-        scheduler.reset();
     }
 
     void runAll(bool serial, Recorder& recorder)
@@ -772,6 +782,86 @@ BOOST_AUTO_TEST_CASE(nativeDmcMatchesSerial)
         BOOST_CHECK_EQUAL(serialReceipt->gasUsed(), u256{expectedGas[index]});
         BOOST_CHECK_EQUAL(dmcReceipt->gasUsed(), serialReceipt->gasUsed());
     }
+}
+
+BOOST_AUTO_TEST_CASE(web3ReceiptPriceCommitsOnlyAfterTheFlagAndMinimumVersion)
+{
+    ledger::Features defaultGenesis;
+    defaultGenesis.setGenesisFeatures(protocol::BlockVersion::V3_18_0_VERSION);
+    BOOST_CHECK(!defaultGenesis.get(Flag::bugfix_v0_web3_receipt_gas_price));
+
+    // Legacy signed transfer to 0x5001, chain 20200, nonce 0, gas price 7.
+    auto raw = fromHex(
+        "f86180078252089400000000000000000000000000000000000050018080829df3"
+        "a0a770fb3662f70184b35626bf9e9ad6461fc4c8fc3e29e86fc3dc0df487296dc5"
+        "a0251c3f74243f277349c356c2b511512e5d17e14c99fc12999bf2981a386e3803");
+    auto web3 = rpc::decodeWeb3RawTransaction(ref(raw), *hashImpl);
+    auto native = transactionFactory->createTransaction(
+        0, c_plainTarget, bytes{}, "1", 200, "chainID", "groupID", 400, *keyPair);
+    auto const executeWith = [&](protocol::BlockVersion version, bool flag, bool paid) {
+        ledger::Features features;
+        if (flag)
+        {
+            features.set(Flag::bugfix_v0_web3_receipt_gas_price);
+        }
+        auto block = blockFactory->createBlock();
+        block->blockHeader()->setNumber(100);
+        block->blockHeader()->setVersion(static_cast<uint32_t>(version));
+        block->blockHeader()->calculateHash(*hashImpl);
+        block->appendTransaction(web3);
+        block->appendTransaction(native);
+        auto [header, executor] = execute(block, features, true, "0x7", paid);
+        BOOST_REQUIRE_EQUAL(block->receiptsSize(), 2);
+        BOOST_CHECK_EQUAL(
+            header->receiptsRoot().hex(), block->calculateReceiptRoot(*hashImpl).hex());
+        return std::pair{std::move(header), std::move(block)};
+    };
+    auto const [oldHeader, oldBlock] =
+        executeWith(protocol::BlockVersion::V3_18_0_VERSION, false, true);
+    auto const [earlyHeader, earlyBlock] =
+        executeWith(protocol::BlockVersion::V3_17_0_VERSION, true, true);
+    auto const [pricedHeader, pricedBlock] =
+        executeWith(protocol::BlockVersion::V3_18_0_VERSION, true, true);
+    auto const [unbilledHeader, unbilledBlock] =
+        executeWith(protocol::BlockVersion::V3_18_0_VERSION, true, false);
+
+    BOOST_CHECK_EQUAL(web3->version(), 0);
+    auto old = oldBlock->receipts();
+    auto priced = pricedBlock->receipts();
+    auto unbilled = unbilledBlock->receipts();
+    BOOST_CHECK_EQUAL(old[0]->version(), 0);
+    BOOST_CHECK(old[0]->effectiveGasPrice().empty());
+    BOOST_CHECK_EQUAL(oldHeader->receiptsRoot().hex(), earlyHeader->receiptsRoot().hex());
+    BOOST_CHECK_EQUAL(priced[0]->version(), 1);
+    BOOST_CHECK_EQUAL(priced[0]->effectiveGasPrice(), "0x7");
+    BOOST_CHECK_EQUAL(unbilled[0]->version(), 1);
+    BOOST_CHECK_EQUAL(unbilled[0]->effectiveGasPrice(), "0x0");
+    BOOST_CHECK_NE(pricedHeader->receiptsRoot().hex(), oldHeader->receiptsRoot().hex());
+    BOOST_CHECK_NE(pricedHeader->receiptsRoot().hex(), unbilledHeader->receiptsRoot().hex());
+    BOOST_CHECK_EQUAL(pricedHeader->txsRoot().hex(), oldHeader->txsRoot().hex());
+    BOOST_CHECK_EQUAL(pricedHeader->stateRoot().hex(), oldHeader->stateRoot().hex());
+    BOOST_CHECK_EQUAL(priced[0]->gasUsed(), old[0]->gasUsed());
+    BOOST_CHECK_EQUAL(priced[1]->hash().hex(), old[1]->hash().hex());
+    BOOST_CHECK_EQUAL(priced[1]->version(), 0);
+
+    auto expected = blockFactory->receiptFactory()->createReceipt2(
+        c_frameCost, "", {}, 0, {}, 100, "0x7", protocol::TransactionVersion::V1_VERSION);
+    BOOST_CHECK_EQUAL(priced[0]->hash().hex(), expected->hash().hex());
+    auto receiptBlock = blockFactory->createBlock();
+    receiptBlock->appendReceipt(expected);
+    auto expectedNative =
+        blockFactory->receiptFactory()->createReceipt(c_frameCost, "", {}, 0, {}, 100);
+    BOOST_CHECK_EQUAL(old[1]->hash().hex(), expectedNative->hash().hex());
+    receiptBlock->appendReceipt(std::move(expectedNative));
+    BOOST_CHECK_EQUAL(
+        pricedHeader->receiptsRoot().hex(), receiptBlock->calculateReceiptRoot(*hashImpl).hex());
+
+    bytes encoded;
+    old[0]->encode(encoded);
+    auto decoded = blockFactory->receiptFactory()->createReceipt(encoded);
+    BOOST_CHECK_EQUAL(decoded->version(), 0);
+    BOOST_CHECK(decoded->effectiveGasPrice().empty());
+    BOOST_CHECK_EQUAL(decoded->hash().hex(), old[0]->hash().hex());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

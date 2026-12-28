@@ -58,6 +58,13 @@ CallParameters::UniquePtr BillingTransactionExecutive::start(CallParameters::Uni
                                  << LOG_KV("status", message->status) << LOG_KV("message", message);
             return message;
         }
+        if (balanceUsed != 0 &&
+            m_blockContext.features().get(ledger::Features::Flag::bugfix_v0_web3_receipt_gas_price))
+        {
+            // Preserve the rate used for the debit even if the execution returned a child frame.
+            message->gasPrice = gasPrice;
+            message->gasCharged = true;
+        }
         EXECUTIVE_LOG(TRACE) << LOG_BADGE("Billing") << "SubAccount balance success: "
                              << LOG_KV("subBalance", gasUsed * gasPrice)
                              << LOG_KV("gasUsed", gasUsed) << LOG_KV("gasPrice", gasPrice)
