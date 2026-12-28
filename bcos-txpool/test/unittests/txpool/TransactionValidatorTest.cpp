@@ -84,12 +84,11 @@ BOOST_AUTO_TEST_CASE(testTransactionValidator)
     BOOST_CHECK(result == TransactionStatus::None);
 
     std::string inputStr = "testTransactionValidatorTx";
-    // fake input str large size transaction
-    auto inputStrLarge = "0x" + std::string(MAX_INITCODE_SIZE, '1');
-    // std::string duplicatedNonceStr(duplicatedNonce);
-    tx = fakeWeb3Tx(cryptoSuite, duplicatedNonceStr, eoaKey, inputStrLarge);
-    auto resultLarge = txpoolConfig->txValidator()->validateTransaction(*tx);
-    BOOST_CHECK(resultLarge == TransactionStatus::MaxInitCodeSizeExceeded);
+    // fakeWeb3Tx sets a recipient. Large calldata is valid on a call.
+    tx = fakeWeb3Tx(
+        cryptoSuite, duplicatedNonceStr, eoaKey, std::string(MAX_INITCODE_SIZE + 1, '1'));
+    BOOST_REQUIRE(!tx->to().empty());
+    BOOST_CHECK(txpoolConfig->txValidator()->validateTransaction(*tx) == TransactionStatus::None);
 
     // check with state
     // auto resultWithStateNoAccount = TransactionValidator::ValidateTransactionWithState(tx,
