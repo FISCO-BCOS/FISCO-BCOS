@@ -1601,7 +1601,7 @@ bool Ledger::buildGenesisBlock(
             LEDGER_LOG(INFO) << LOG_DESC("[#buildGenesisBlock] success, block exists");
             std::promise<protocol::BlockHeader::Ptr> blockHeaderFuture;
             // Direct two-storage read (same pair getBlockDataByNumber would use)
-            // instead of the LedgerInterface tag_invoke → virtual dispatch round-trip;
+            // instead of the LedgerInterface virtual-dispatch round-trip;
             // HEADER-only, so the wrapper's receipts logsBloom recomputation does not apply.
             auto block = co_await ledger::getBlockDataFromStorages(
                 *m_stateStorage, *getBlockStorage(), 0, HEADER, *m_blockFactory);
