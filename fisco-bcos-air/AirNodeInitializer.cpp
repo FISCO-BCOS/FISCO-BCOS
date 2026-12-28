@@ -20,6 +20,7 @@
  */
 #include "AirNodeInitializer.h"
 #include "libinitializer/Common.h"
+#include "libinitializer/EngineServiceInitializer.h"
 #include "libinitializer/EthereumBlockImport.h"
 #include "libinitializer/EthereumSyncInitializer.h"
 #include "libinitializer/MemPoolInitializer.h"
@@ -36,6 +37,7 @@
 #include <bcos-tool/Exceptions.h>
 #include <bcos-tool/NodeConfig.h>
 #include <bcos-utilities/IOServicePool.h>
+#include <boost/asio/strand.hpp>
 #include <boost/atomic.hpp>
 #include <boost/property_tree/ini_parser.hpp>
 
@@ -208,7 +210,25 @@ void AirNodeInitializer::init(std::string const& _configFilePath, std::string co
             nodeConfig->keyEncryptionType()));
     rpcFactory.setNodeConfig(nodeConfig);
     rpcFactory.setIOServicePool(ioServicePool);
-    m_rpc = rpcFactory.buildLocalRpc(groupInfo, nodeService);
+    auto rpc = rpcFactory.buildLocalRpc(groupInfo, nodeService);
+    if (auto subscriptions = rpc->web3Subscribe();
+        subscriptions && nodeService->opCanonicalReader())
+    {
+        // The finalized block number still drives the native notifications. Web3 newHeads
+        // instead receives the exact header selected by forkchoice, in publication order.
+        rpc->setOnNewBlock({});
+        boost::asio::any_io_executor executor =
+            boost::asio::make_strand(*ioServicePool->getIOService());
+        m_nodeInitializer->engineServiceInitializer()->setOpHeadNotifier(
+            [weak = std::weak_ptr(subscriptions), executor = std::move(executor)](
+                protocol::BlockHeader::ConstPtr header) {
+                if (auto active = weak.lock())
+                {
+                    active->enqueueNewHead(std::move(header), executor);
+                }
+            });
+    }
+    m_rpc = std::move(rpc);
     if (gateway->amop())
     {
         auto topicManager = std::dynamic_pointer_cast<bcos::amop::LocalTopicManager>(

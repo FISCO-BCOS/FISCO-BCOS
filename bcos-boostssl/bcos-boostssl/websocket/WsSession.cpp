@@ -174,15 +174,13 @@ void WsSession::setNeedCheckRspPacket(bool _needCheckRespPacket)
 }
 void WsSession::drop(WsError _reason)
 {
-    if (m_isDrop)
+    if (m_isDrop.exchange(true))
     {
         WEBSOCKET_SESSION(INFO) << LOG_BADGE("drop")
                                 << LOG_DESC("the session has already been dropped")
                                 << LOG_KV("endpoint", m_endPoint) << LOG_KV("session", this);
         return;
     }
-
-    m_isDrop = true;
 
     WEBSOCKET_SESSION(INFO) << LOG_BADGE("drop") << LOG_KV("reason", wsErrorToString(_reason))
                             << LOG_KV("endpoint", m_endPoint)
@@ -231,6 +229,34 @@ void WsSession::drop(WsError _reason)
             session->disconnectHandler()(nullptr, session);
         }
     });
+}
+
+void WsSession::asyncDrop(WsError reason)
+{
+    if (m_isDrop || !m_wsStreamDelegate || m_dropScheduled.exchange(true))
+    {
+        return;
+    }
+    try
+    {
+        boost::asio::post(
+            m_wsStreamDelegate->tcpStream().get_executor(), [self = shared_from_this(), reason] {
+                if (!self->m_isDrop)
+                {
+                    // A slow writer may never accept a WebSocket close frame. Shut the
+                    // transport first so stream cleanup cannot wait for it.
+                    auto& transport = self->m_wsStreamDelegate->tcpStream();
+                    transport.cancel();
+                    transport.close();
+                    self->drop(reason);
+                }
+            });
+    }
+    catch (...)
+    {
+        m_dropScheduled = false;
+        throw;
+    }
 }
 
 // start WsSession as client
@@ -387,7 +413,7 @@ void WsSession::asyncRead()
 
 void WsSession::onWritePacket()
 {
-    if (m_writing)
+    if (m_writing || m_dropScheduled)
     {
         return;
     }
@@ -402,7 +428,7 @@ void WsSession::onWritePacket()
         return;
     }
     m_writing = true;
-    auto msg = m_writeQueue.top();
+    auto msg = m_writeQueue.front();
     m_writeQueue.pop();
     asyncWrite(msg);
 }
@@ -453,13 +479,77 @@ void WsSession::asyncWrite(std::shared_ptr<Message> _message)
     }
 }
 
+bool WsSession::enqueueWrite(
+    std::shared_ptr<Message> message, std::optional<std::size_t> maxQueuedMessages)
+{
+    Guard lock(x_writeQueue);
+    if (maxQueuedMessages && (isClosing() || m_writeQueue.size() >= *maxQueuedMessages))
+    {
+        return false;
+    }
+    m_writeQueue.push(std::move(message));
+    return true;
+}
+
+void WsSession::postWritePump()
+{
+    boost::asio::post(m_wsStreamDelegate->tcpStream().get_executor(),
+        boost::beast::bind_front_handler(&WsSession::onWritePacket, shared_from_this()));
+}
+
+bool WsSession::enqueueRawMessage(bcos::bytes payload, std::optional<std::size_t> maxQueuedMessages)
+{
+    if (!m_rawMessage || isClosing() || !m_wsStreamDelegate ||
+        static_cast<int64_t>(payload.size()) > static_cast<int64_t>(maxWriteMsgSize()))
+    {
+        return false;
+    }
+    auto message = std::make_shared<Message>(Message{std::move(payload)});
+    return enqueueWrite(std::move(message), maxQueuedMessages);
+}
+
+bool WsSession::enqueueRawNotification(bcos::bytes payload, std::size_t maxQueuedMessages)
+{
+    return enqueueRawMessage(std::move(payload), maxQueuedMessages);
+}
+
+bool WsSession::asyncSendRawResponse(bcos::bytes payload)
+{
+    auto const size = payload.size();
+    if (!enqueueRawMessage(std::move(payload), std::nullopt))
+    {
+        WEBSOCKET_SESSION(WARNING)
+            << LOG_BADGE("asyncSendRawResponse") << LOG_DESC("cannot enqueue raw response")
+            << LOG_KV("endpoint", endPoint()) << LOG_KV("msgSize", size);
+        return false;
+    }
+    postWritePump();
+    return true;
+}
+
+void WsSession::scheduleBoundedWritePump()
+{
+    if (!m_boundedWritePumpScheduled.exchange(true))
+    {
+        try
+        {
+            boost::asio::post(
+                m_wsStreamDelegate->tcpStream().get_executor(), [self = shared_from_this()] {
+                    self->m_boundedWritePumpScheduled = false;
+                    self->onWritePacket();
+                });
+        }
+        catch (...)
+        {
+            m_boundedWritePumpScheduled = false;
+            throw;
+        }
+    }
+}
+
 void WsSession::send(std::shared_ptr<Message> message)
 {
-    {
-        Guard lock(x_writeQueue);
-        // data to be sent is always enqueue first
-        m_writeQueue.push(std::move(message));
-    }
+    enqueueWrite(std::move(message));
     onWritePacket();
 }
 
@@ -560,10 +650,16 @@ void WsSession::asyncSendMessage(const WsMessage& _msg, Options _options, RespCa
         addRespCallback(seq, callback);
     }
 
+    if (m_rawMessage)
     {
-        boost::asio::post(m_wsStreamDelegate->tcpStream().get_executor(),
-            boost::beast::bind_front_handler(&WsSession::send, shared_from_this(), message));
+        // Web3 activates subscriptions once their reply is in the FIFO. Post only the
+        // write pump so posts from different threads cannot put a notification first.
+        enqueueWrite(std::move(message));
+        postWritePump();
+        return;
     }
+    boost::asio::post(m_wsStreamDelegate->tcpStream().get_executor(),
+        boost::beast::bind_front_handler(&WsSession::send, shared_from_this(), std::move(message)));
 }
 
 void WsSession::addRespCallback(const std::string& _seq, CallBack::Ptr _callback)

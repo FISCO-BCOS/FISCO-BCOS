@@ -18,10 +18,12 @@
 #include <boost/multi_index/sequenced_index.hpp>
 #include <boost/multi_index_container.hpp>
 #include <algorithm>
+#include <atomic>
 #include <concepts>
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <queue>
 #include <ranges>
 #include <string_view>
@@ -194,6 +196,9 @@ concept SenderNonces = std::ranges::input_range<SenderNoncesType> &&
 
 class MemPoolImpl
 {
+public:
+    using PendingAdmissionNotifier = std::function<void(const crypto::HashType&, uint64_t)>;
+
 private:
     // Transactions: A boost::multi_index_container that maintains multiple indexes over
     // TransactionData for different query patterns and ordering policies.
@@ -245,6 +250,8 @@ private:
     // protects both the admission decision and publication, so hashes are ordered by admission.
     std::vector<crypto::HashType> m_pendingAdmissions;
     uint64_t m_nextPendingAdmission = 0;
+    std::shared_ptr<const std::atomic<uint64_t>> m_pendingAdmissionCutoff;
+    PendingAdmissionNotifier m_pendingAdmissionNotifier;
     // mutable: the const query entries (blobSidecar / blobsByVersionedHashes) lock it too.
     mutable std::mutex m_mutex;
     MemPoolConfig m_config;
@@ -447,6 +454,15 @@ public:
 
     /// Read from the caller's cursor, inclusive. nullopt means the requested history is gone.
     std::optional<std::vector<crypto::HashType>> pendingAdmissions(uint64_t cursor) const;
+
+    /// Install before admissions start. A nonzero cutoff enables the enqueue-only notifier,
+    /// which is called in admission order under the pool mutex.
+    void setPendingAdmissionNotifier(
+        std::shared_ptr<const std::atomic<uint64_t>> cutoff, PendingAdmissionNotifier notifier)
+    {
+        m_pendingAdmissionCutoff = std::move(cutoff);
+        m_pendingAdmissionNotifier = std::move(notifier);
+    }
 
     /// The most the sender's pooled transactions can cost together (Σ protocol::costAt on
     /// @p basis, 512-bit), leaving out the one at @p excludeNonce (the slot an incoming transaction

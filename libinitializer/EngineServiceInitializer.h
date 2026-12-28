@@ -122,6 +122,9 @@ public:
             if (delegate)
             {
                 auto& service = holder->m_service;
+                initializer->m_setOpHeadNotifier = [&service](bcos::engine::OpHeadNotifier notify) {
+                    service.setHeadNotifier(std::move(notify));
+                };
                 // The scheduler is also owned by MultiVersionScheduler and may outlive this
                 // holder at shutdown: a head read after the engine is gone answers "no head"
                 // (finalized plane) instead of touching a destroyed tracker.
@@ -158,6 +161,11 @@ public:
     /// OpScheduler delegate. Keeps the holder (and so the engine service) alive through an
     /// aliasing shared_ptr, like the engineService() handle does.
     bcos::engine::OpCanonicalReader::Ptr opCanonicalReader() const { return m_opCanonicalReader; }
+
+    void setOpHeadNotifier(bcos::engine::OpHeadNotifier notifier)
+    {
+        m_setOpHeadNotifier(std::move(notifier));
+    }
 
 private:
     struct Holder
@@ -275,5 +283,6 @@ private:
     std::shared_ptr<Holder> m_holder;
     std::shared_ptr<bcos::engine::AnyEngineService> m_engineService;
     bcos::engine::OpCanonicalReader::Ptr m_opCanonicalReader;
+    std::function<void(bcos::engine::OpHeadNotifier)> m_setOpHeadNotifier;
 };
 }  // namespace bcos::initializer
