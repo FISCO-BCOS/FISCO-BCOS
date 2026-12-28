@@ -630,6 +630,92 @@ BOOST_AUTO_TEST_CASE(StateQueriesByRetainedBlockHash)
     BOOST_CHECK_EQUAL(emptyCode["result"].asString(), "0x");
 }
 
+BOOST_AUTO_TEST_CASE(EstimateGasKeepsTheSelectedBranchAcrossProbes)
+{
+    static const executor_v1::StateKey gasKey{"test", "gas"};
+    class SelectedScheduler : public FakeScheduler2
+    {
+    public:
+        using FakeScheduler2::FakeScheduler2;
+        std::function<void()> onFirstProbe;
+        protocol::BlockHeader::Ptr selectedHeader;
+        std::vector<uint64_t> probeGas;
+        std::vector<uint64_t> stateGas;
+        int preparations = 0;
+
+        task::Task<SelectedCall> prepareCallAtState(
+            protocol::BlockHeader::Ptr header, std::shared_ptr<CallStateStorage> storage) override
+        {
+            ++preparations;
+            selectedHeader = std::move(header);
+            co_return [this, storage = std::move(storage)](protocol::Transaction::Ptr tx)
+                          -> task::Task<protocol::TransactionReceipt::Ptr> {
+                if (auto advance = std::exchange(onFirstProbe, {}))
+                {
+                    advance();
+                }
+                BOOST_REQUIRE(storage);
+                auto marker = co_await storage2::readOne(*storage, gasKey);
+                BOOST_REQUIRE(marker);
+                auto const required = std::stoull(std::string(marker->get()));
+                auto const budget = static_cast<uint64_t>(tx->gasLimit());
+                stateGas.push_back(required);
+                probeGas.push_back(budget);
+                auto receipt = std::make_shared<bcostars::protocol::TransactionReceiptImpl>();
+                receipt->inner().data.status =
+                    static_cast<int32_t>(budget < required ? protocol::TransactionStatus::OutOfGas :
+                                                             protocol::TransactionStatus::None);
+                receipt->inner().data.gasUsed = std::to_string(required);
+                co_return receipt;
+            };
+        }
+    };
+
+    using FlatStorage = storage2::memory_storage::MemoryStorage<executor_v1::StateKey,
+        executor_v1::StateValue, storage2::memory_storage::ORDERED>;
+    for (auto const& [hash, gas] : {std::pair{hashA, "30000"}, std::pair{hashB, "70000"}})
+    {
+        FlatStorage storage;
+        task::syncWait(storage2::writeOne(storage, gasKey, bcos::storage::Entry(gas)));
+        reader->flatStates[hash] =
+            storage2::makeOwningAnyStorage<executor_v1::StateKey, executor_v1::StateValue>(
+                std::move(storage));
+    }
+    setHead(a);
+    auto selected = std::make_shared<SelectedScheduler>(m_ledger, m_blockFactory);
+    auto service = std::make_shared<rpc::NodeService>(
+        m_ledger, selected, nullptr, nullptr, nullptr, m_blockFactory, nullptr);
+    service->setOpCanonicalReader(reader);
+    rpc::EthEndpoint endpoint(service, nullptr, false);
+
+    Json::Value tx(Json::objectValue);
+    tx["to"] = "0x00000000000000000000000000000000000000b1";
+    tx["from"] = "0x00000000000000000000000000000000000000b2";
+    tx["gas"] = "0x249f0";
+    Json::Value selector(Json::objectValue);
+    selector["blockHash"] = hashA.hexPrefixed();
+    selector["requireCanonical"] = true;
+    auto const captures = reader->headViewCaptures;
+    selected->onFirstProbe = [&] {
+        setHead(b);
+        reader->window.erase(hashA);
+        reader->flatStates.erase(hashA);
+    };
+
+    Json::Value response;
+    task::syncWait(endpoint.estimateGas(params({tx, selector}), response));
+    BOOST_CHECK_EQUAL(response["result"].asString(), toQuantity(30'000));
+    BOOST_REQUIRE(selected->selectedHeader);
+    BOOST_CHECK_EQUAL(protocol::canonicalBlockHash(*selected->selectedHeader).hex(), hashA.hex());
+    BOOST_CHECK_EQUAL(selected->preparations, 1);
+    BOOST_CHECK_EQUAL(reader->headViewCaptures - captures, 1);
+    BOOST_REQUIRE_EQUAL(selected->probeGas.size(), 2U);
+    BOOST_CHECK_EQUAL(selected->probeGas[0], 150'000);
+    BOOST_CHECK_EQUAL(selected->probeGas[1], 30'000);
+    BOOST_CHECK_EQUAL(selected->stateGas[0], 30'000);
+    BOOST_CHECK_EQUAL(selected->stateGas[1], 30'000);
+}
+
 // latest = the facade's head, finalized = its finalized tip, safe = tracker or finalized; the
 // [web3_rpc] depths do not apply on this lane.
 BOOST_AUTO_TEST_CASE(TagsFollowTheFacade)

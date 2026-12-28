@@ -87,6 +87,8 @@ public:
         std::function<void(Error::Ptr, std::shared_ptr<scheduler::CallTrace>)> callback) override;
     void callAtBlock(protocol::Transaction::Ptr transaction, protocol::BlockNumber blockNumber,
         std::function<void(Error::Ptr, protocol::TransactionReceipt::Ptr)> callback) override;
+    task::Task<SelectedCall> prepareCallAtState(
+        protocol::BlockHeader::Ptr header, std::shared_ptr<CallStateStorage> storage) override;
 
     /// Adopt a verify=false probe as the pending block. Forwarded so a caller reaching
     /// OpScheduler through this wrapper gets its real adopt, not SchedulerInterface's

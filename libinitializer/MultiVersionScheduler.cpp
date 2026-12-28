@@ -86,6 +86,12 @@ void bcos::scheduler_v1::MultiVersionScheduler::callAtBlock(protocol::Transactio
     auto& scheduler = getScheduler();
     scheduler.callAtBlock(std::move(transaction), blockNumber, std::move(callback));
 }
+bcos::task::Task<bcos::scheduler::SchedulerInterface::SelectedCall>
+bcos::scheduler_v1::MultiVersionScheduler::prepareCallAtState(
+    protocol::BlockHeader::Ptr header, std::shared_ptr<CallStateStorage> storage)
+{
+    co_return co_await getScheduler().prepareCallAtState(std::move(header), std::move(storage));
+}
 void bcos::scheduler_v1::MultiVersionScheduler::adoptProbeAsPending(
     bcos::protocol::Block::Ptr block,
     std::function<void(bcos::Error::Ptr, bcos::protocol::BlockHeader::Ptr, bool)> callback)
