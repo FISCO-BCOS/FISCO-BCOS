@@ -9,6 +9,12 @@
 #include <condition_variable>
 #include <future>
 
+// windows.h (via <boost/asio.hpp>) defines ERROR as 0 after BoostLog.h's one-time #undef, which
+// would turn BCOS_LOG(ERROR) into bcos::LogLevel::0. Undo it after all includes (see Worker.cpp).
+#ifdef ERROR
+#undef ERROR
+#endif
+
 using namespace bcos;
 
 namespace

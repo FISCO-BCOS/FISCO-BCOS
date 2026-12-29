@@ -11,6 +11,11 @@
 #include "bcos-utilities/Common.h"
 #include <bcos-task/Wait.h>
 
+// windows.h defines ERROR as 0; keep BCOS_LOG(ERROR) valid under Unity builds (see Worker.cpp).
+#ifdef ERROR
+#undef ERROR
+#endif
+
 using namespace bcos;
 using namespace bcos::gateway;
 using namespace bcos::protocol;
