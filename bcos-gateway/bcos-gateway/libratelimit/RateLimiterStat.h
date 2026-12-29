@@ -24,6 +24,7 @@
 #include "bcos-utilities/Timer.h"
 #include <boost/asio/io_context.hpp>
 #include <array>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -148,7 +149,7 @@ public:
     bool working() const;
 
 private:
-    bool m_running = false;
+    std::atomic_bool m_running{false};
 
     // print more debug info
     bool m_enableConnectDebugInfo = true;

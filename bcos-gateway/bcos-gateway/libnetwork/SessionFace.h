@@ -16,6 +16,7 @@
 #include "bcos-gateway/libnetwork/Common.h"
 #include "bcos-gateway/libnetwork/Message.h"
 #include "bcos-gateway/libnetwork/SessionCallback.h"
+#include "bcos-task/Channel.h"
 #include "bcos-task/Task.h"
 #include "bcos-utilities/Error.h"
 #include <bcos-utilities/AnyView.h>
@@ -25,6 +26,7 @@
 
 namespace bcos::gateway
 {
+class P2PSession;
 class SocketFace;
 
 class SessionFace
@@ -47,11 +49,15 @@ public:
 
     virtual std::shared_ptr<SocketFace> socket() = 0;
 
-    // The handler is invoked with the decoded message by value (move it out if it must outlive
-    // the call); on error delivery the message is default-constructed and the error carries the
-    // cause.
-    virtual void setMessageHandler(
-        std::function<void(NetworkException, SessionFace::Ptr, Message)> messageHandler) = 0;
+    // Non-pure hooks for the pull-based inbound path; default no-ops keep lightweight test
+    // doubles source-compatible. setCloseHandler fires at most once from drop() on the teardown
+    // executor (or inline once network is down). setP2PSession binds the owning P2PSession weak
+    // reference carried in queue items.
+    virtual void setCloseHandler(
+        std::function<void(NetworkException, SessionFace::Ptr)> /*handler*/)
+    {}
+    virtual void setP2PSession(std::weak_ptr<P2PSession> /*p2pSession*/) {}
+
 
     // Outgoing pre-send check (rate limiting). _wireLength is the actual frame size including the
     // payload views — a zero-copy message does not carry its payload, so message.length() alone
@@ -70,4 +76,18 @@ public:
 
     virtual std::size_t writeQueueSize() = 0;
 };
+
+// Item queued into the global bounded inbound channel shared by all sessions of a Service.
+// p2pSession is a weak_ptr so queued items never pin a disconnected P2PSession in memory.
+struct InboundMessage
+{
+    std::weak_ptr<P2PSession> p2pSession;
+    Message message;
+};
+using InboundChannel = task::Channel<InboundMessage>;
+
+inline std::size_t inboundMessageBytes(const InboundMessage& _inbound)
+{
+    return sizeof(InboundMessage) + _inbound.message.ownedStorageBytes();
+}
 }  // namespace bcos::gateway

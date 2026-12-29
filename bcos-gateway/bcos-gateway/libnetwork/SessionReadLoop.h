@@ -14,6 +14,7 @@
 #include "bcos-gateway/libnetwork/Session.h"
 #include <bcos-task/Wait.h>
 #include <boost/asio/error.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/ssl/error.hpp>
 #include <boost/exception/diagnostic_information.hpp>
 
@@ -29,16 +30,18 @@ template <typename ReadPolicy>
 void Session::startWithPolicy()
 {
     SESSION_LOG(INFO) << "[Session::start] this=" << this;
-    if (!m_active && m_server.get().haveNetwork())
+    // One-shot CAS: only the first start() while network is up and still in Created may launch
+    // the read loop and idle timer. Concurrent/repeated start() and start() after drop() return
+    // here without touching m_idleCheckTimer or arming another read.
+    State expected = State::Created;
+    if (!m_server.get().haveNetwork() ||
+        !m_state.compare_exchange_strong(expected, State::Running, std::memory_order_acq_rel))
     {
-        m_active = true;
-        m_lastWriteTime.store(utcSteadyTime());
-        m_lastReadTime.store(utcSteadyTime());
-        // fire-and-forget: the detached task owns the coroutine chain; readLoop() holds the
-        // session alive in its frame (FIB-184) and exits on error, drop or shutdown.
-        task::wait(readLoop<ReadPolicy>());
+        return;
     }
 
+    m_lastWriteTime.store(utcSteadyTime());
+    m_lastReadTime.store(utcSteadyTime());
     auto self = weak_from_this();
     m_idleCheckTimer->registerTimeoutHandler([self]() {
         auto session = self.lock();
@@ -48,6 +51,9 @@ void Session::startWithPolicy()
         }
     });
     m_idleCheckTimer->start();
+    // fire-and-forget: the detached task owns the coroutine chain; readLoop() holds the
+    // session alive in its frame (FIB-184) and exits on error, drop or shutdown.
+    task::wait(readLoop<ReadPolicy>());
 }
 
 template <typename ReadPolicy>
@@ -57,12 +63,33 @@ task::Task<void> Session::readLoop()
     // loop. While the loop is suspended at the co_await below, the buffer handed to
     // async_read_some points into this->m_recvBuffer and the stream is this->m_socket — the frame
     // keeps both alive until the read completes, so a concurrent teardown on another thread can
-    // free them only after the read finishes. This supersedes the FIB-97/FIB-184 completion-
-    // handler captures with a structural guarantee.
+    // free them only after the read finishes.
+    // Keep the Host alive for the whole readLoop frame (including channel backpressure parks).
+    // Declared before `self` so ~Session (and its slot guard) runs while Host is still alive.
+    auto hostKeepAlive = m_server.get().weak_from_this().lock();
+    Host& host = hostKeepAlive ? *hostKeepAlive : m_server.get();
     auto self = shared_from_this();
+    auto inboundChannel = m_inboundChannel;
+    // producerPoster is invoked synchronously at wake-dispatch time on the waking thread, after
+    // the producer slot has already been unlinked from the channel. Capture only owning handles
+    // (Host + socket) and never `this`, so it cannot dereference a released Host through m_server.
+    // Waking still posts back to the socket's own io_context thread (FIB-184) while network is up,
+    // and runs inline once network is down.
+    task::Channel<InboundMessage>::Poster producerPoster =
+        [hostKeepAlive, server = &m_server.get(), socket = m_socket](std::function<void()> wake) {
+            bool networkUp = hostKeepAlive ? hostKeepAlive->haveNetwork() : server->haveNetwork();
+            if (networkUp && socket)
+            {
+                boost::asio::post(socket->ioService(), std::move(wake));
+            }
+            else
+            {
+                wake();
+            }
+        };
     try
     {
-        while (m_active && m_server.get().haveNetwork())
+        while (running() && host.haveNetwork())
         {
             if (!m_socket->isConnected())
             {
@@ -75,7 +102,7 @@ task::Task<void> Session::readLoop()
             std::size_t readSize =
                 (writeBuffer.size() > m_maxReadDataSize ? m_maxReadDataSize : writeBuffer.size());
             auto [ec, bytesTransferred] =
-                co_await m_server.get().asioInterface()->template awaitableReadSome<ReadPolicy>(
+                co_await host.asioInterface()->template awaitableReadSome<ReadPolicy>(
                     m_socket, boost::asio::buffer((void*)writeBuffer.data(), readSize));
 
             if (ec)
@@ -94,11 +121,6 @@ task::Task<void> Session::readLoop()
             m_lastReadTime.store(utcSteadyTime());
 
             auto& recvBuffer = this->recvBuffer();
-            // FIB-184 (review): onWrite advances the write position and returns false if the
-            // just-read bytes would overrun the recv buffer. With the lazy-initial / grow-on-
-            // demand buffer the read size is bounded by the write-buffer span, so this should
-            // not happen; but if it ever did the bytes would be silently dropped and the stream
-            // desynchronized. Treat it as a transport error and drop the session instead.
             if (!recvBuffer.onWrite(bytesTransferred))
             {
                 SESSION_LOG(ERROR)
@@ -110,7 +132,7 @@ task::Task<void> Session::readLoop()
             }
 
             // decode every complete message already in the buffer, then loop back for more
-            while (true)
+            while (running())
             {
                 Message message;
                 try
@@ -121,9 +143,58 @@ task::Task<void> Session::readLoop()
                     ssize_t result = message.decode(readBuffer);
                     if (result > 0)
                     {
-                        NetworkException e(P2PExceptionType::Success, "Success");
-                        onMessage(e, std::move(message));
                         recvBuffer.onRead(result);
+                        // Local responses bypass the global business queue (and its backpressure)
+                        // so request-response callbacks never queue behind bulk data, matching
+                        // legacy Session::onMessage semantics. Relayed responses have non-local
+                        // dstP2PNodeID and fall through to the queue for ServiceV2 forwarding.
+                        if (isLocalResponse(message))
+                        {
+                            deliverLocalResponse(std::move(message));
+                        }
+                        else
+                        {
+                            if (!inboundChannel)
+                            {
+                                SESSION_LOG(ERROR)
+                                    << LOG_DESC("inbound channel not set, drop session")
+                                    << LOG_KV("endpoint", nodeIPEndpoint());
+                                drop(UserReason);
+                                co_return;
+                            }
+                            InboundMessage item{m_p2pSession, std::move(message)};
+                            // When full, send() parks this readLoop (TCP window backpressures the
+                            // peer) and completes the enqueue before waking it. drop() cancels
+                            // this per-send park via m_inboundSendCancel.
+                            bool sent = co_await inboundChannel->send(
+                                std::move(item), producerPoster, m_inboundSendCancel);
+                            // Recheck liveness immediately after any suspension, before decoding
+                            // or enqueueing more buffered frames from a dropped session.
+                            if (!running()) [[unlikely]]
+                            {
+                                co_return;
+                            }
+                            if (!sent)
+                            {
+                                if (!inboundChannel->closed())
+                                {
+                                    SESSION_LOG(WARNING)
+                                        << LOG_DESC(
+                                               "message exceeds inbound channel byte budget, "
+                                               "drop session")
+                                        << LOG_KV("endpoint", nodeIPEndpoint());
+                                    drop(UserReason);
+                                }
+                                else
+                                {
+                                    drop(ClientQuit);
+                                }
+                                co_return;
+                            }
+                            // Progress under backpressure refreshes read activity; pure peer
+                            // silence is still handled by checkNetworkStatus.
+                            m_lastReadTime.store(utcSteadyTime());
+                        }
                     }
                     else if (result == 0)
                     {
@@ -136,9 +207,6 @@ task::Task<void> Session::readLoop()
                                 << LOG_KV("msgSize", message.length())
                                 << LOG_KV("allowMaxMsgSize", allowMaxMsgSize());
 
-                            onMessage(NetworkException(P2PExceptionType::ProtocolError,
-                                          "ProtocolError(msg overflow)"),
-                                std::move(message));
                             drop(UserReason);
                             co_return;
                         }
@@ -171,7 +239,6 @@ task::Task<void> Session::readLoop()
                         }
 
                         // need more data: continue the outer loop and arm the next read
-                        // (replaces the doRead() recursion of the old callback version)
                         break;
                     }
                     else
@@ -179,9 +246,6 @@ task::Task<void> Session::readLoop()
                         SESSION_LOG(ERROR)
                             << LOG_BADGE("readLoop") << LOG_DESC("decode message error")
                             << LOG_KV("result", result);
-                        onMessage(NetworkException(P2PExceptionType::ProtocolError,
-                                      "ProtocolError(decode msg error)"),
-                            std::move(message));
                         drop(UserReason);
                         co_return;
                     }
@@ -190,9 +254,6 @@ task::Task<void> Session::readLoop()
                 {
                     SESSION_LOG(ERROR) << LOG_DESC("Decode message exception")
                                        << LOG_KV("message", boost::diagnostic_information(e));
-                    onMessage(NetworkException(P2PExceptionType::ProtocolError,
-                                  "ProtocolError(decode msg exception)"),
-                        std::move(message));
                     drop(UserReason);
                     co_return;
                 }
@@ -201,9 +262,6 @@ task::Task<void> Session::readLoop()
                     SESSION_LOG(ERROR)
                         << LOG_DESC("Decode message exception")
                         << LOG_KV("message", boost::current_exception_diagnostic_information());
-                    onMessage(NetworkException(P2PExceptionType::ProtocolError,
-                                  "ProtocolError(decode msg exception)"),
-                        std::move(message));
                     drop(UserReason);
                     co_return;
                 }

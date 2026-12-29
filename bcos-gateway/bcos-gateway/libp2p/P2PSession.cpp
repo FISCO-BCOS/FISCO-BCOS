@@ -11,6 +11,11 @@
 #include "bcos-utilities/Common.h"
 #include <bcos-task/Wait.h>
 
+// windows.h defines ERROR as 0; keep BCOS_LOG(ERROR) valid under Unity builds (see Worker.cpp).
+#ifdef ERROR
+#undef ERROR
+#endif
+
 using namespace bcos;
 using namespace bcos::gateway;
 using namespace bcos::protocol;
@@ -31,7 +36,7 @@ P2PSession::~P2PSession()
 
 bool P2PSession::active()
 {
-    return m_run;
+    return running();
 }
 
 SessionFace::Ptr P2PSession::session()
@@ -90,29 +95,41 @@ bcos::protocol::ProtocolInfo::ConstPtr P2PSession::protocolInfo() const
 void P2PSession::start()
 {
     P2PSESSION_LOG(DEBUG) << "[P2PSession::start] this=" << this;
-    if (!m_run && m_session)
+    auto session = m_session;
+    if (!session)
     {
-        m_run = true;
-
-        m_session->start();
-        heartBeat();
+        return;
     }
+    State expected = State::Created;
+    if (!m_state.compare_exchange_strong(expected, State::Running, std::memory_order_acq_rel))
+    {
+        return;
+    }
+
+    session->start();
+    heartBeat();
 }
 
 void P2PSession::stop(DisconnectReason reason)
 {
-    if (m_run)
+    if (m_state.exchange(State::Stopped, std::memory_order_acq_rel) == State::Stopped)
     {
-        m_run = false;
-        if (m_session && m_session->active())
-        {
-            m_session->disconnect(reason);
-        }
+        return;
+    }
+    // Always disconnect the underlying session: Session::drop() is itself idempotent and also
+    // releases pending callbacks/inbound parks when the socket is already disconnected.
+    if (m_session)
+    {
+        m_session->disconnect(reason);
     }
 }
 
 void P2PSession::heartBeat()
 {
+    if (!running())
+    {
+        return;
+    }
     auto service = m_service.lock();
     if (service && service->active())
     {
@@ -149,6 +166,10 @@ void P2PSession::heartBeat()
             }
         }
 
+        if (!running())
+        {
+            return;
+        }
         auto self = std::weak_ptr<P2PSession>(shared_from_this());
         m_timer.emplace(service->host()->asioInterface()->newTimer(HEARTBEAT_INTERVEL));
         m_timer->async_wait([self](boost::system::error_code e) {

@@ -115,6 +115,12 @@ public:
     IOServicePool& operator=(IOServicePool&&) = delete;
     ~IOServicePool();
 
+    std::size_t size() const noexcept { return m_contexts.size(); }
+
+    // True when id (default: calling thread) belongs to one of this pool's worker threads.
+    // Used by shutdown barriers to avoid blocking an executor thread waiting on its own work.
+    bool isPoolThread(std::thread::id id = std::this_thread::get_id()) const noexcept;
+
     std::shared_ptr<IOService>& getIOService();
 
     template <class Task>

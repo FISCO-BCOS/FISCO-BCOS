@@ -16,19 +16,65 @@
 #include "bcos-utilities/BoostLog.h"
 #include "bcos-utilities/Common.h"
 #include "bcos-utilities/LogStream.h"
+#include <bcos-task/Deadline.h>
+#include <bcos-task/FireAwaitable.h>
 #include <bcos-task/Wait.h>
 #include <boost/random.hpp>
 #include <boost/throw_exception.hpp>
+#include <algorithm>
+#include <chrono>
 #include <range/v3/view/single.hpp>
 #include <ranges>
 #include <shared_mutex>
+#include <thread>
 #include <utility>
+
+// windows.h defines ERROR as 0; keep BCOS_LOG(ERROR) valid under Unity builds (see Worker.cpp).
+#ifdef ERROR
+#undef ERROR
+#endif
 
 using namespace bcos;
 using namespace bcos::gateway;
 using namespace bcos::protocol;
 
 static const uint32_t CHECK_INTERVAL = 10000;
+
+namespace
+{
+void safeDisconnect(const SessionFace::Ptr& session, DisconnectReason reason) noexcept
+{
+    if (!session)
+    {
+        return;
+    }
+    try
+    {
+        session->disconnect(reason);
+    }
+    catch (...)
+    {}
+}
+
+bool pumpStopped(std::weak_ptr<Service> const& weak, std::shared_ptr<Host> const& host) noexcept
+{
+    auto self = weak.lock();
+    return !self || !self->active() || !host || !host->haveNetwork();
+}
+
+bcos::task::Task<void> backoffSleep(std::shared_ptr<Host> host, uint32_t ms)
+{
+    try
+    {
+        if (host && host->asioInterface())
+        {
+            (void)co_await task::awaitableSleep(host->asioInterface()->ioContext(), ms);
+        }
+    }
+    catch (...)
+    {}
+}
+}  // namespace
 
 Service::Service(P2PInfo const& _p2pInfo) : m_selfInfo(_p2pInfo), m_nodeID(m_selfInfo.rawP2pID)
 {
@@ -63,51 +109,280 @@ Service::~Service()
 
 void Service::start()
 {
-    if (!m_run)
+    // One-shot lifecycle: start once per instance; any repeated start or start after stop is a
+    // pure no-op and never touches channels, factory or Host.
+    State expected = State::Created;
+    if (!m_state.compare_exchange_strong(expected, State::Running, std::memory_order_acq_rel))
     {
-        m_run = true;
+        return;
+    }
 
-        auto self = std::weak_ptr<Service>(shared_from_this());
-        m_host->setConnectionHandler([self](NetworkException e, P2PInfo const& p2pInfo,
-                                         std::shared_ptr<SessionFace> session) {
-            auto service = self.lock();
-            if (service)
-            {
-                service->onConnect(std::move(e), p2pInfo, std::move(session));
-            }
-        });
+    auto [channel, workerCount] = ensureInboundChannel();
+
+    auto weakSelf = weak_from_this();
+    for (std::size_t i = 0; i < workerCount; ++i)
+    {
+        task::wait(workerLoop(weakSelf, channel));
+    }
+    // If a concurrent stop() intervened while launching workers, workers see Stopped state /
+    // closed channel and exit on their own; skip starting Host and acceptPump.
+    if (!running())
+    {
+        return;
+    }
+    if (m_host)
+    {
         m_host->start();
-
-        heartBeat();
+        if (m_host->haveNetwork())
+        {
+            task::wait(acceptPump(m_host, weakSelf));
+            heartBeat();
+        }
+        else
+        {
+            // Host failed to bring network up: run full idempotent stop() so this Service is
+            // terminally Stopped (cannot be restarted) and Host/channel/workers are cleaned up.
+            stop();
+        }
     }
 }
 
 void Service::stop()
 {
-    if (m_run)
+    bool firstStop =
+        (m_state.exchange(State::Stopped, std::memory_order_acq_rel) != State::Stopped);
+
+    // Host::stop() is idempotent: external threads wait for acceptLoop exit inside it while pool
+    // worker threads never block on their own executor. Close jobs posted by drop() run on socket
+    // executors and are drained by ~IOServicePool before pool destruction.
+    if (m_host)
     {
-        m_run = false;
-        if (m_timer)
-        {
-            m_timer->cancel();
-        }
         m_host->stop();
+    }
+    if (!firstStop)
+    {
+        return;
+    }
 
-        /// disconnect sessions
+    if (m_timer)
+    {
+        m_timer->cancel();
+    }
+
+    std::vector<P2PSession::Ptr> sessions;
+    {
         std::unique_lock lock(x_sessions);
-        for (auto& session : m_sessions)
+        sessions.reserve(m_sessions.size());
+        for (auto& entry : m_sessions)
         {
-            session.second->stop(ClientQuit);
+            sessions.emplace_back(entry.second);
+        }
+        m_sessions.clear();
+    }
+
+    std::shared_ptr<InboundChannel> channel;
+    {
+        std::shared_lock lock(x_inboundChannel);
+        channel = m_inboundChannel;
+    }
+    if (channel)
+    {
+        channel->cancel(std::make_exception_ptr(
+            NetworkException(P2PExceptionType::Disconnect, "ServiceStopped")));
+    }
+
+    for (auto const& session : sessions)
+    {
+        if (!session)
+        {
+            continue;
+        }
+        // P2PSession::stop() is one-shot and always disconnects its Session (whose drop() is
+        // also idempotent), so no separate Session::disconnect() pass is needed here.
+        try
+        {
+            session->stop(ClientQuit);
+        }
+        catch (...)
+        {}
+    }
+}
+
+std::pair<std::shared_ptr<InboundChannel>, std::size_t> Service::ensureInboundChannel()
+{
+    std::unique_lock lock(x_inboundChannel);
+    if (!m_inboundChannel || m_inboundChannel->closed())
+    {
+        m_inboundChannel = std::make_shared<InboundChannel>(
+            [weakSelf = weak_from_this()](std::function<void()> wake) {
+                auto self = weakSelf.lock();
+                if (self && self->m_host && self->m_host->haveNetwork())
+                {
+                    self->m_host->asioInterface()->post(std::move(wake));
+                }
+                else
+                {
+                    wake();
+                }
+            },
+            DEFAULT_INBOUND_QUEUE_SIZE, DEFAULT_INBOUND_QUEUE_BYTES, inboundMessageBytes);
+    }
+    if (m_host && m_host->sessionFactory())
+    {
+        m_host->sessionFactory()->setInboundChannel(m_inboundChannel);
+    }
+    if (m_inboundWorkerCount == 0)
+    {
+        auto poolWorkers =
+            (m_host && m_host->asioInterface()) ? m_host->asioInterface()->ioWorkerCount() : 0;
+        m_inboundWorkerCount =
+            poolWorkers > 0 ? poolWorkers : std::max(1u, std::thread::hardware_concurrency());
+    }
+    return {m_inboundChannel, m_inboundWorkerCount};
+}
+
+bcos::task::Task<void> Service::acceptPump(
+    std::shared_ptr<Host> _host, std::weak_ptr<Service> _weakSelf)
+{
+    // Holds Host (strong) and Service (weak) while suspended; Host owns one immutable accept
+    // channel for its lifetime and cancels it on stop(). Only lifecycle conditions retire pump.
+    std::uint32_t backoffMs = 10;
+    while (_host)
+    {
+        Host::AcceptedConnection accepted;
+        bool receiveFailed = false;
+        try
+        {
+            accepted = co_await _host->acceptSession();
+        }
+        catch (...)
+        {
+            if (pumpStopped(_weakSelf, _host))
+            {
+                co_return;
+            }
+            receiveFailed = true;
+            SERVICE_LOG(WARNING) << LOG_DESC("accept pump receive failed; retrying")
+                                 << LOG_KV(
+                                        "what", boost::current_exception_diagnostic_information());
         }
 
-        /// clear sessions
-        m_sessions.clear();
+        if (receiveFailed)
+        {
+            co_await backoffSleep(_host, backoffMs);
+            backoffMs = std::min<std::uint32_t>(backoffMs * 2, 200);
+            continue;
+        }
+
+        backoffMs = 10;
+        if (pumpStopped(_weakSelf, _host))
+        {
+            safeDisconnect(accepted.session, ClientQuit);
+            co_return;
+        }
+        try
+        {
+            if (auto self = _weakSelf.lock())
+            {
+                self->onConnect(NetworkException{}, accepted.p2pInfo, std::move(accepted.session));
+            }
+        }
+        catch (...)
+        {
+            SERVICE_LOG(WARNING) << LOG_DESC("accept connection handler exception")
+                                 << LOG_KV(
+                                        "what", boost::current_exception_diagnostic_information());
+        }
+    }
+}
+
+bcos::task::Task<void> Service::workerLoop(
+    std::weak_ptr<Service> _weakSelf, std::shared_ptr<InboundChannel> _channel)
+{
+    // Pull 1 item at a time (work-conserving), yield to pool every 16 items via FireAwaitable
+    // (executor-drop rescue guarantees exactly-once resume even if poster drops the job).
+    while (true)
+    {
+        try
+        {
+            for (std::size_t i = 0; i < 16; ++i)
+            {
+                InboundMessage inbound = co_await _channel->recv();
+                auto self = _weakSelf.lock();
+                if (!self || !self->running())
+                {
+                    co_return;
+                }
+                self->dispatchInbound(std::move(inbound));
+            }
+            (void)co_await task::makeFireAwaitable<boost::system::error_code>(
+                [_weakSelf](auto handler) mutable {
+                    auto h = std::make_shared<std::decay_t<decltype(handler)>>(std::move(handler));
+                    auto self = _weakSelf.lock();
+                    auto asio = (self && self->m_host) ? self->m_host->asioInterface() : nullptr;
+                    if (asio)
+                    {
+                        asio->post([h]() mutable { (*h)(boost::system::error_code{}); });
+                    }
+                },
+                boost::asio::error::operation_aborted);
+        }
+        catch (...)
+        {
+            auto self = _weakSelf.lock();
+            if (!self || !self->running() || _channel->closed())
+            {
+                co_return;
+            }
+            SERVICE_LOG(WARNING) << LOG_DESC("inbound worker iteration failed")
+                                 << LOG_KV(
+                                        "what", boost::current_exception_diagnostic_information());
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+}
+
+void Service::dispatchInbound(InboundMessage&& _inbound)
+{
+    auto p2pSession = _inbound.p2pSession.lock();
+    if (!p2pSession)
+    {
+        return;
+    }
+    auto session = p2pSession->session();
+    if (!session || !session->active())
+    {
+        return;
+    }
+    onMessage(
+        NetworkException{}, session, std::move(_inbound.message), std::move(_inbound.p2pSession));
+}
+
+void Service::onSessionClosed(NetworkException _error, P2PSession::Ptr _p2pSession)
+{
+    if (!_p2pSession)
+    {
+        return;
+    }
+    try
+    {
+        if (_error.errorCode() == 0)
+        {
+            _error = NetworkException(P2PExceptionType::Disconnect, "PeerDisconnected");
+        }
+        _p2pSession->stop(UserReason);
+        onDisconnect(std::move(_error), std::move(_p2pSession));
+    }
+    catch (std::exception const& e)
+    {
+        SERVICE_LOG(WARNING) << LOG_DESC("onSessionClosed exception")
+                             << LOG_KV("what", boost::diagnostic_information(e));
     }
 }
 
 void Service::heartBeat()
 {
-    if (!m_run)
+    if (!running())
     {
         return;
     }
@@ -145,23 +420,23 @@ void Service::heartBeat()
         // detached: each reconnect runs in its own coroutine so a stalled connect cannot block the
         // heartBeat pass; the connection result is fed to onConnect exactly like the old callback
         // (error-only on failure; success carries the established session)
-        task::wait(
-            [](std::shared_ptr<Service> _service, NodeIPEndpoint _endpoint) -> task::Task<void> {
-                try
+        task::wait([](std::shared_ptr<Service> _service,
+                       NodeIPEndpoint _endpoint) -> task::Task<void> {
+            try
+            {
+                auto [error, p2pInfo, session] = co_await _service->m_host->connect(_endpoint);
+                if (session || error.errorCode() != 0)
                 {
-                    auto [error, p2pInfo, session] = co_await _service->m_host->connect(_endpoint);
-                    if (session || error.errorCode() != 0)
-                    {
-                        _service->onConnect(std::move(error), p2pInfo, std::move(session));
-                    }
+                    _service->onConnect(std::move(error), p2pInfo, std::move(session));
                 }
-                catch (std::exception const& e)
-                {
-                    SERVICE_LOG(WARNING) << LOG_DESC("heartBeat reconnect exception")
-                                         << LOG_KV("endpoint", _endpoint)
-                                         << LOG_KV("what", boost::diagnostic_information(e));
-                }
-            }(shared_from_this(), it.first));
+            }
+            catch (...)
+            {
+                SERVICE_LOG(WARNING)
+                    << LOG_DESC("heartBeat reconnect exception") << LOG_KV("endpoint", _endpoint)
+                    << LOG_KV("what", boost::current_exception_diagnostic_information());
+            }
+        }(shared_from_this(), it.first));
     }
 
     std::shared_lock sessionLock(x_sessions);
@@ -265,22 +540,18 @@ void Service::onConnect(
     p2pSession->setService(weak_from_this());
     p2pSession->setProtocolInfo(m_localProtocol);
 
-    auto p2pSessionWeakPtr = std::weak_ptr<P2PSession>(p2pSession);
-    p2pSession->session()->setMessageHandler([self = shared_from_this(), p2pSessionWeakPtr](
-                                                 auto&& exception, auto&& session, auto&& message) {
-        self->onMessage(std::forward<decltype(exception)>(exception),
-            std::forward<decltype(session)>(session), std::forward<decltype(message)>(message),
-            p2pSessionWeakPtr);
-    });
-    p2pSession->session()->setBeforeMessageHandler(
-        [this](SessionFace& session, const Message& message, uint32_t wireLength) {
-            return onBeforeMessage(session, message, wireLength);
-        });
-
-    // Note: the lock must be here, otherwise there will be more than one started sessions,
-    // and a session not maintained in m_sessions will be choosed when send messages in some cases
-    // which will cause coredump
+    // x_sessions is both the session-map lock and the linearization point against Service::stop()'s
+    // snapshot: stop() publishes Stopped (and never restarts) BEFORE locking x_sessions, so any
+    // registration acquiring x_sessions after stop's snapshot observes Stopped and rejects.
     std::unique_lock lock(x_sessions);
+    bool const staleAdmission = !running() || !m_host || !m_host->haveNetwork();
+    if (staleAdmission)
+    {
+        lock.unlock();
+        safeDisconnect(session, ClientQuit);
+        return;
+    }
+
     auto existedSession = getP2PSessionByNodeIdWithoutLock(p2pID);
     if (existedSession && existedSession->active())
     {
@@ -290,19 +561,49 @@ void Service::onConnect(
         session->disconnect(DuplicatePeer);
         return;
     }
-    p2pSession->start();
-    sendProtocol(p2pSession);
-    updateStaticNodes(session->socket(), p2pID);
+    // Bind pull-path context and handlers before starting the read loop (p2pSession->start()).
+    // Both callbacks hold Service weakly so a retained Session cannot keep a stopped Service
+    // alive or dereference a destroyed Service through raw `this`.
+    session->setP2PSession(p2pSession);
+    session->setBeforeMessageHandler(
+        [weakService = weak_from_this()](SessionFace& _session, const Message& message,
+            uint32_t wireLength) -> std::optional<bcos::Error> {
+            if (auto service = weakService.lock())
+            {
+                return service->onBeforeMessage(_session, message, wireLength);
+            }
+            return bcos::Error::buildError("", P2PExceptionType::Disconnect, "ServiceStopped");
+        });
+    session->setCloseHandler(
+        [weakService = weak_from_this(), p2pSessionWeak = std::weak_ptr<P2PSession>(p2pSession)](
+            NetworkException e, SessionFace::Ptr) mutable {
+            auto service = weakService.lock();
+            auto p2p = p2pSessionWeak.lock();
+            if (service && p2p)
+            {
+                service->onSessionClosed(std::move(e), std::move(p2p));
+            }
+        });
 
-    if (existedSession)
+    bool const insertedNew = (existedSession == nullptr);
+    try
     {
+        p2pSession->start();
+        sendProtocol(p2pSession);
+        updateStaticNodes(session->socket(), p2pID);
+
         m_sessions[p2pID] = p2pSession;
-        lock.unlock();
     }
-    else
+    catch (...)
     {
-        m_sessions.insert(std::make_pair(p2pID, p2pSession));
+        // Never leave a started session outside m_sessions or untracked on exception.
         lock.unlock();
+        safeDisconnect(session, ClientQuit);
+        throw;
+    }
+    lock.unlock();
+    if (insertedNew && running())
+    {
         callNewSessionHandlers(p2pSession);
     }
     // accepted sockets are bound to the listen port, dialled ones to an ephemeral port
@@ -805,7 +1106,7 @@ bcos::task::Task<std::optional<Message>> bcos::gateway::Service::sendMessageByNo
 }
 bool bcos::gateway::Service::active()
 {
-    return m_run;
+    return running();
 }
 bcos::gateway::P2pID bcos::gateway::Service::id() const
 {
@@ -847,6 +1148,7 @@ std::shared_ptr<Host> bcos::gateway::Service::host()
 void bcos::gateway::Service::setHost(std::shared_ptr<Host> host)
 {
     m_host = std::move(host);
+    ensureInboundChannel();
 }
 uint32_t bcos::gateway::Service::newSeq()
 {
@@ -879,6 +1181,7 @@ std::shared_ptr<P2PSession> bcos::gateway::Service::getP2PSessionByNodeIdWithout
 bool bcos::gateway::Service::registerHandlerByMsgType(
     uint16_t _type, MessageHandler const& _msgHandler)
 {
+    std::unique_lock lock(x_msgHandlers);
     if (m_msgHandlers.at(_type))
     {
         return false;
@@ -890,10 +1193,12 @@ bool bcos::gateway::Service::registerHandlerByMsgType(
 bcos::gateway::P2PInterface::MessageHandler bcos::gateway::Service::getMessageHandlerByMsgType(
     uint16_t _type)
 {
+    std::shared_lock lock(x_msgHandlers);
     return m_msgHandlers.at(_type);
 }
 void bcos::gateway::Service::eraseHandlerByMsgType(uint16_t _type)
 {
+    std::unique_lock lock(x_msgHandlers);
     m_msgHandlers.at(_type) = nullptr;
 }
 void bcos::gateway::Service::setBeforeMessageHandler(

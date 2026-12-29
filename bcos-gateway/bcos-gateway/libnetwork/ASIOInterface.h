@@ -46,15 +46,33 @@ public:
 
     virtual boost::asio::steady_timer newTimer(uint32_t timeout);
     // Unlike newTimer (round-robin pool context), this timer is bound to the acceptor's own
-    // executor, so awaiting it resumes the caller on the acceptor's single io_context thread.
-    // The accept retry loop relies on that thread to serialize its m_run re-check and its
-    // async_accept re-arm against the cancelAcceptor() that Host::stop() posts there.
+    // executor. Host::acceptLoop retry backoff uses awaitableSleep on acceptorIOContext(), which
+    // stays on this same acceptor executor for cancel/re-arm serialization.
     virtual boost::asio::steady_timer newAcceptorTimer(uint32_t timeout);
 
     virtual std::shared_ptr<SocketFace> newSocket(
         bool _server, NodeIPEndpoint nodeIPEndpoint = NodeIPEndpoint());
 
     virtual bi::tcp::acceptor* acceptor();
+
+    std::size_t ioWorkerCount() const noexcept
+    {
+        return m_ioServicePool ? m_ioServicePool->size() : 0;
+    }
+
+    bool isIoPoolThread() const noexcept
+    {
+        return m_ioServicePool && m_ioServicePool->isPoolThread();
+    }
+
+    // Round-robin pool io_context (for generic coroutine sleeps like awaitableSleep).
+    ba::io_context& ioContext() { return *m_ioServicePool->getIOService(); }
+    // The acceptor's own io_context: acceptLoop retry sleeps must stay on this executor so
+    // running() re-check / async_accept re-arm stay serialized against cancelAcceptor().
+    ba::io_context& acceptorIOContext()
+    {
+        return static_cast<ba::io_context&>(m_acceptor.get_executor().context());
+    }
 
     virtual void setVerifyCallback(
         const std::shared_ptr<SocketFace>& socket, VerifyCallback callback, bool /*unused*/ = true);
@@ -89,24 +107,36 @@ public:
         static void invoke(ASIOInterface* self, const std::shared_ptr<SocketFace>& socket,
             boost::asio::mutable_buffer buffers, ReadSomeHandler completion)
         {
-            switch (self->m_type)
-            {
-            case TCP_ONLY:
-                socket->ref().async_read_some(buffers, std::move(completion));
-                break;
-            case SSL:
-                socket->sslref().async_read_some(buffers, std::move(completion));
-                break;
-            default:
-                // total completion: an unexpected type must still answer the read, or the
-                // awaiting read-loop coroutine pins forever. Post the completion so it runs on
-                // the socket's io thread like every other asio completion.
-                boost::asio::post(
-                    socket->ioService(), [completion = std::move(completion)]() mutable {
-                        completion(boost::asio::error::operation_not_supported, std::size_t{0});
-                    });
-                break;
-            }
+            auto type = self->m_type;
+            // Serialize initiation onto the socket's own io_context (FIB-184): readLoop can be
+            // resumed from channel backpressure, and dispatch runs inline when already on the
+            // socket's io_context thread (zero extra post on the steady-state read path).
+            boost::asio::dispatch(socket->ioService().get_executor(),
+                [type, socket, buffers, completion = std::move(completion)]() mutable {
+                    // When dispatch posts this lambda instead of running inline on the bridge
+                    // stack, FireAwaitable's try/catch has already exited. Contain initiation
+                    // throws here: a moved-from/disarmed FireCompletion no-ops on operator(), an
+                    // unclaimed one resumes the awaiting coroutine exactly once.
+                    try
+                    {
+                        switch (type)
+                        {
+                        case TCP_ONLY:
+                            socket->ref().async_read_some(buffers, std::move(completion));
+                            break;
+                        case SSL:
+                            socket->sslref().async_read_some(buffers, std::move(completion));
+                            break;
+                        default:
+                            completion(boost::asio::error::operation_not_supported, std::size_t{0});
+                            break;
+                        }
+                    }
+                    catch (...)
+                    {
+                        completion(boost::asio::error::operation_aborted, std::size_t{0});
+                    }
+                });
         }
     };
 
@@ -154,26 +184,36 @@ public:
                 {
                     boost::asio::post(ioService, [type, socket, buffers = std::move(buffers),
                                                      handler = std::move(handler)]() mutable {
-                        switch (type)
+                        // Runs after the bridge's try/catch exited: contain deferred initiation
+                        // throws here so they never escape io_context::run(), and settle the
+                        // awaiting coroutine once (moved-from/disarmed handler is a no-op).
+                        try
                         {
-                        case TCP_ONLY:
-                        {
-                            ba::async_write(socket->ref(), buffers, std::move(handler));
-                            break;
+                            switch (type)
+                            {
+                            case TCP_ONLY:
+                            {
+                                ba::async_write(socket->ref(), buffers, std::move(handler));
+                                break;
+                            }
+                            case SSL:
+                            {
+                                ba::async_write(socket->sslref(), buffers, std::move(handler));
+                                break;
+                            }
+                            default:
+                                // total completion: an unexpected type must still answer the
+                                // awaiting coroutine — dropping the handler would pin its frame
+                                // forever. (FireAwaitable's completion-or-cancel rescue would
+                                // eventually release the frame, but failing loudly here keeps the
+                                // error explicit.)
+                                handler(boost::asio::error::operation_not_supported, 0);
+                                break;
+                            }
                         }
-                        case SSL:
+                        catch (...)
                         {
-                            ba::async_write(socket->sslref(), buffers, std::move(handler));
-                            break;
-                        }
-                        default:
-                            // total completion: an unexpected type must still answer the
-                            // awaiting coroutine — dropping the handler would pin its frame
-                            // forever. (FireAwaitable's completion-or-cancel rescue would
-                            // eventually release the frame, but failing loudly here keeps the
-                            // error explicit.)
-                            handler(boost::asio::error::operation_not_supported, 0);
-                            break;
+                            handler(boost::asio::error::operation_aborted, std::size_t{0});
                         }
                     });
                 }

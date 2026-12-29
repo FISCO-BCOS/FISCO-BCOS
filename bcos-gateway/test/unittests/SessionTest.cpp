@@ -39,6 +39,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <list>
 #include <mutex>
 #include <optional>
@@ -286,7 +287,13 @@ public:
         std::shared_ptr<SessionFactory> _sessionFactory)
       : Host(_hash, _asioInterface, _sessionFactory)
     {
-        m_run = true;
+        m_state.store(State::Running, std::memory_order_release);
+    }
+
+    std::shared_ptr<SessionFace> startSessionForTest(
+        P2PInfo const& info, std::shared_ptr<SocketFace> const& socket)
+    {
+        return startPeerSession(info, socket);
     }
 };
 
@@ -321,8 +328,8 @@ public:
             m_worker.join();
         }
     }
-    bool isConnected() const override { return m_connected; }
-    void close() override { m_connected = false; }
+    bool isConnected() const override { return m_connected.load(); }
+    void close() override { m_connected.store(false); }
     boost::asio::ip::tcp::endpoint remoteEndpoint(boost::system::error_code ec) override
     {
         return {};
@@ -346,8 +353,34 @@ private:
     boost::asio::executor_work_guard<ba::io_context::executor_type> m_workGuard;
     std::thread m_worker;
     NodeIPEndpoint m_nodeIPEndpoint;
-    bool m_connected{true};
+    std::atomic<bool> m_connected{true};
 };
+
+namespace
+{
+// Drain fake reads AND socket-executor closeSocket completion before touching Session::m_socket
+// or FakeSocket connection state. drop() posts closeSocket to FakeSocket's own io_service thread,
+// which is independent of both FakeASIO's read pool and Host's teardown pool.
+void drainReadsAndSocketClose(
+    const std::shared_ptr<Session>& session, const std::shared_ptr<FakeASIO>& fakeAsio)
+{
+    fakeAsio->stopReads();
+    for (int i = 0; i < 200 && fakeAsio->readsInFlight() != 0; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    BOOST_REQUIRE_EQUAL(fakeAsio->readsInFlight(), 0);
+    if (session && session->socket())
+    {
+        // Drain FakeSocket's own io_service FIFO after drop's posted closeSocket via a test-local
+        // barrier; production Session needs no promise/future member for test teardown.
+        auto barrier = std::make_shared<std::promise<void>>();
+        auto future = barrier->get_future();
+        boost::asio::post(session->socket()->ioService(), [barrier]() { barrier->set_value(); });
+        BOOST_REQUIRE(future.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    }
+}
+}  // namespace
 
 BOOST_AUTO_TEST_CASE(fakeClassTest)
 {
@@ -373,6 +406,38 @@ BOOST_AUTO_TEST_CASE(fakeClassTest)
     BOOST_CHECK(messageBuilder.isSameSendBuffer(ref(recvBuffer)));
 }
 
+namespace
+{
+struct PullReadStats
+{
+    std::atomic<size_t> packets{0};
+    std::atomic<size_t> bytes{0};
+};
+
+task::Task<void> collectExpectedPullMessages(InboundChannel::Ptr channel,
+    std::shared_ptr<PullReadStats> stats, std::shared_ptr<std::promise<void>> done,
+    std::size_t expected)
+{
+    try
+    {
+        while (stats->packets.load() < expected)
+        {
+            auto item = co_await channel->recv();
+            auto payload = item.message.payload();
+            BOOST_CHECK(item.message.lengthDirect() > 0);
+            BOOST_CHECK(
+                std::all_of(payload.begin(), payload.end(), [](auto b) { return b == 0xff; }));
+            stats->bytes.fetch_add(item.message.lengthDirect());
+            stats->packets.fetch_add(1);
+        }
+    }
+    catch (...)
+    {}
+    done->set_value();
+    co_return;
+}
+}  // namespace
+
 BOOST_AUTO_TEST_CASE(doReadTest)
 {
     auto totalPacketNum = 500;
@@ -392,29 +457,15 @@ BOOST_AUTO_TEST_CASE(doReadTest)
         // exercised from header-size upward (frames run up to 254 bytes)
         auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 16, true);
 
-        session->setMessageHandler(
-            [&recvPacketCnt, &recvBufferSize, &lastReadTime](
-                NetworkException e, SessionFace::Ptr sessionFace, Message message) {
-                // the read loop calls this function after reading a message
-                lastReadTime = utcSteadyTime();
-                if (e.errorCode() != P2PExceptionType::Success)
-                {
-                    std::cout << "error: " << e.errorCode() << " " << e.what() << std::endl;
-                }
-                {
-                    static bcos::SharedMutex x_mutex;
-                    bcos::WriteGuard guard(x_mutex);
-                    BOOST_CHECK_EQUAL(e.errorCode(), P2PExceptionType::Success);
-                    BOOST_CHECK(message.lengthDirect() > 0);
-                    // every payload byte of the reassembled frame must be 0xff
-                    auto payload = message.payload();
-                    BOOST_CHECK(std::all_of(
-                        payload.begin(), payload.end(), [](auto b) { return b == 0xff; }));
-                }
+        // Bounded pull channel: readLoop pushes into it and a single pull consumer drains it.
+        auto channel = std::make_shared<InboundChannel>([](std::function<void()> f) { f(); }, 64);
+        session->m_inboundChannel = channel;
+        session->setCloseHandler([](NetworkException, SessionFace::Ptr) {});
 
-                recvBufferSize += message.lengthDirect();
-                recvPacketCnt++;
-            });
+        auto counters = std::make_shared<PullReadStats>();
+        auto done = std::make_shared<std::promise<void>>();
+        auto doneFuture = done->get_future();
+        bcos::task::wait(collectExpectedPullMessages(channel, counters, done, totalPacketNum));
 
         session->startWithPolicy<FakeASIO::ReadPolicy>();
 
@@ -425,32 +476,15 @@ BOOST_AUTO_TEST_CASE(doReadTest)
                 ->asyncAppendRecvPacket(packet);
         }
 
-        size_t retryTimes = 0;
-        while (auto restPacket = totalPacketNum - recvPacketCnt)
-        {
-            std::cout << "waiting " << restPacket << " packets" << std::endl;
-            retryTimes++;
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            BOOST_CHECK(retryTimes < 100);
-        }
+        BOOST_REQUIRE(doneFuture.wait_for(std::chrono::seconds(15)) == std::future_status::ready);
+        BOOST_CHECK_EQUAL(counters->packets.load(), totalPacketNum);
+        BOOST_CHECK_EQUAL(counters->bytes.load(), messageBuilder.sendBufferSize());
 
-        BOOST_CHECK_EQUAL(recvPacketCnt, totalPacketNum);
-        BOOST_CHECK_EQUAL(recvBufferSize, messageBuilder.sendBufferSize());
-
-        // Teardown: a read is still parked in the fake. Swap in a tolerant message handler
-        // first — failing the parked read drops the session, and the teardown notification
-        // would otherwise reach the strict handler above with a Disconnect error — then let the
-        // fake fail the read and wait for the read loop to unwind completely before nulling
-        // the socket.
-        session->setMessageHandler([](NetworkException, SessionFace::Ptr, Message) {});
-        fakeAsio->stopReads();
-        size_t drainRetry = 0;
-        while (fakeAsio->readsInFlight() != 0 && drainRetry < 200)
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            drainRetry++;
-        }
-        BOOST_REQUIRE_EQUAL(fakeAsio->readsInFlight(), 0);
+        // Teardown: a read is still parked in the fake. Stop the consumer channel and let
+        // the fake fail the read, then drain both read-loop unwind and socket closeSocket.
+        channel->cancel();
+        session->drop(ClientQuit);
+        drainReadsAndSocketClose(session, fakeAsio);
         session->setSocket(nullptr);
     }
 
@@ -475,7 +509,7 @@ BOOST_AUTO_TEST_CASE(startUsesDefaultReadPolicy)
 
         auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 2, true);
         // Tolerant handler: the read error drops the session, and the drop notifies.
-        session->setMessageHandler([](NetworkException, SessionFace::Ptr, Message) {});
+        session->setCloseHandler([](NetworkException, SessionFace::Ptr) {});
 
         session->start();  // virtual production entry — NOT startWithPolicy<>
 
@@ -486,7 +520,7 @@ BOOST_AUTO_TEST_CASE(startUsesDefaultReadPolicy)
             retryTimes++;
         }
         BOOST_CHECK(!session->active());
-        // drop() captured the socket into a local shared_ptr before clearing m_active, so the
+        // drop() captured the socket into a local shared_ptr before publishing Closed, so the
         // socket can be nulled as soon as the session is inactive (same teardown as doReadTest).
         session->setSocket(nullptr);
     }
@@ -802,7 +836,7 @@ BOOST_AUTO_TEST_CASE(fastSendBroadcastFanoutMixedVersion)
         peerInfo.rawP2pID = _nodeID;
         peerInfo.p2pID = _nodeID;
         p2pSession->setP2PInfo(peerInfo);
-        // marks the session active (m_run) and sends an initial heartbeat (discarded by the peer)
+        // starts the p2p session (active state) and sends an initial heartbeat (discarded by peer)
         p2pSession->start();
         service->addSession(_nodeID, std::move(p2pSession));
     };
@@ -1239,6 +1273,483 @@ BOOST_AUTO_TEST_CASE(SessionRecvBufferTest)
         BOOST_CHECK_EQUAL(recvBuffer.asWriteBuffer().size(),
             recvBufferSize - (writeDataSize1 + writeDataSize3 - readDataSize1));
     }
+}
+
+BOOST_AUTO_TEST_CASE(pullReceiveDeliversMessageAndDropNotifiesCloseHandler)
+{
+    FakeMessagesBuilder messageBuilder(1);
+    auto fakeSocket = std::make_shared<FakeSocket>();
+    auto fakeAsio = std::make_shared<FakeASIO>();
+    auto fakeHost = std::make_shared<FakeHost>(std::make_shared<Keccak256>(), fakeAsio, nullptr);
+    auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 1024, true);
+    auto channel = std::make_shared<InboundChannel>([](std::function<void()> f) { f(); }, 16);
+    session->m_inboundChannel = channel;
+    auto closeError = std::make_shared<std::promise<int>>();
+    session->setCloseHandler([closeError](NetworkException e, SessionFace::Ptr) {
+        closeError->set_value(e.errorCode());
+    });
+    session->startWithPolicy<FakeASIO::ReadPolicy>();
+    while (auto packet = messageBuilder.nextPacket())
+    {
+        fakeAsio->asyncAppendRecvPacket(packet);
+    }
+
+    auto item = bcos::task::syncWait(channel->recv());
+    BOOST_CHECK_EQUAL(item.message.lengthDirect(),
+        Message::MESSAGE_HEADER_LENGTH + item.message.payload().size());
+    BOOST_CHECK(std::all_of(item.message.payload().begin(), item.message.payload().end(),
+        [](auto byte) { return byte == 0xff; }));
+
+    session->drop(TCPError);
+    BOOST_CHECK_EQUAL(closeError->get_future().get(), P2PExceptionType::Disconnect);
+
+    drainReadsAndSocketClose(session, fakeAsio);
+    session->setSocket(nullptr);
+    fakeSocket->close();
+}
+
+namespace
+{
+bool waitForPredicate(const std::function<bool()>& pred, std::chrono::milliseconds timeout)
+{
+    auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (pred())
+        {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return pred();
+}
+
+std::shared_ptr<std::vector<uint8_t>> buildContiguousWire(FakeMessagesBuilder& builder)
+{
+    auto wire = std::make_shared<std::vector<uint8_t>>();
+    while (auto packet = builder.nextPacket())
+    {
+        wire->insert(wire->end(), packet->begin(), packet->end());
+    }
+    return wire;
+}
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(droppedSessionCancelsParkedSendAndReleasesSlotWhileQueueFull)
+{
+    FakeMessagesBuilder messageBuilder(4);
+    auto wire = buildContiguousWire(messageBuilder);
+    BOOST_REQUIRE(wire->size() < 4096);
+
+    auto fakeSocket = std::make_shared<FakeSocket>();
+    auto fakeAsio = std::make_shared<FakeASIO>();
+    auto factory = std::make_shared<SessionFactory>(
+        P2PInfo("selfHash", "selfRaw"), 4096, 65536, 4096, 65536, false);
+    auto fakeHost = std::make_shared<FakeHost>(std::make_shared<Keccak256>(), fakeAsio, factory);
+
+    // maxCount=1 with NO consumer attached: ring stays full for the entire scenario.
+    auto channel = std::make_shared<InboundChannel>([](std::function<void()> f) { f(); }, 1);
+    InboundMessage filler{std::weak_ptr<P2PSession>{}, Message{}};
+    BOOST_REQUIRE(channel->push(filler));
+    BOOST_REQUIRE_EQUAL(channel->stats().count, 1U);
+
+    auto sessionFace = fakeHost->startSessionForTest(P2PInfo("selfHash", "selfRaw"), fakeSocket);
+    BOOST_REQUIRE(sessionFace != nullptr);
+    BOOST_REQUIRE_EQUAL(fakeHost->currentSessionCount(), 1U);
+    auto session = std::dynamic_pointer_cast<Session>(sessionFace);
+    BOOST_REQUIRE(session != nullptr);
+    session->m_inboundChannel = channel;
+    std::weak_ptr<Session> weakSession = session;
+
+    session->startWithPolicy<FakeASIO::ReadPolicy>();
+    fakeAsio->asyncAppendRecvPacket(wire);
+
+    BOOST_REQUIRE(waitForPredicate(
+        [&]() { return channel->stats().producerWaiters == 1 && fakeAsio->readsInFlight() == 0; },
+        std::chrono::seconds(2)));
+
+    // Drop the session while its readLoop is parked in channel.send() and ring stays full.
+    session->drop(ClientQuit);
+    session.reset();
+    sessionFace.reset();
+
+    BOOST_CHECK(waitForPredicate(
+        [&]() { return weakSession.expired() && fakeHost->currentSessionCount() == 0; },
+        std::chrono::seconds(2)));
+    // Only the original filler remains in the ring; buffered frames 2..4 were never enqueued.
+    BOOST_CHECK_EQUAL(channel->stats().count, 1U);
+    BOOST_CHECK_EQUAL(channel->stats().producerWaiters, 0U);
+
+    channel->cancel();
+    fakeAsio->stopReads();
+    fakeSocket->close();
+}
+
+BOOST_AUTO_TEST_CASE(readLoopKeepsHostAliveAcrossBackpressureAndOwnerRelease)
+{
+    FakeMessagesBuilder messageBuilder(3);
+    auto wire = buildContiguousWire(messageBuilder);
+
+    auto fakeSocket = std::make_shared<FakeSocket>();
+    auto fakeAsio = std::make_shared<FakeASIO>();
+    auto factory = std::make_shared<SessionFactory>(
+        P2PInfo("selfHash", "selfRaw"), 4096, 65536, 4096, 65536, false);
+    auto fakeHost = std::make_shared<FakeHost>(std::make_shared<Keccak256>(), fakeAsio, factory);
+    std::weak_ptr<Host> weakHost = fakeHost;
+
+    auto channel = std::make_shared<InboundChannel>([](std::function<void()> f) { f(); }, 1);
+    InboundMessage filler{std::weak_ptr<P2PSession>{}, Message{}};
+    BOOST_REQUIRE(channel->push(filler));
+
+    auto sessionFace = fakeHost->startSessionForTest(P2PInfo("selfHash", "selfRaw"), fakeSocket);
+    BOOST_REQUIRE(sessionFace != nullptr);
+    auto session = std::dynamic_pointer_cast<Session>(sessionFace);
+    BOOST_REQUIRE(session != nullptr);
+    session->m_inboundChannel = channel;
+    std::weak_ptr<Session> weakSession = session;
+
+    session->startWithPolicy<FakeASIO::ReadPolicy>();
+    fakeAsio->asyncAppendRecvPacket(wire);
+    BOOST_REQUIRE(waitForPredicate(
+        [&]() { return channel->stats().producerWaiters == 1 && fakeAsio->readsInFlight() == 0; },
+        std::chrono::seconds(2)));
+
+    // Stop Host and drop external Host owners while readLoop is still parked in send().
+    fakeHost->stop();
+    fakeHost.reset();
+    auto hostRef = weakHost.lock();
+    BOOST_REQUIRE(hostRef != nullptr);
+    BOOST_CHECK(!hostRef->haveNetwork());
+
+    // Cancelling the channel wakes readLoop; Host must still be alive for readLoop/drop paths,
+    // and Session must release its Host slot before Host is destroyed.
+    channel->cancel();
+    session.reset();
+    sessionFace.reset();
+    BOOST_CHECK(waitForPredicate([&]() { return weakSession.expired(); }, std::chrono::seconds(2)));
+    BOOST_CHECK_EQUAL(hostRef->currentSessionCount(), 0U);
+    hostRef.reset();
+    BOOST_CHECK(waitForPredicate([&]() { return weakHost.expired(); }, std::chrono::seconds(2)));
+
+    fakeAsio->stopReads();
+    fakeSocket->close();
+}
+
+BOOST_AUTO_TEST_CASE(sessionKeepsHostAndAsioStateAliveUntilSessionReleased)
+{
+    auto fakeSocket = std::make_shared<FakeSocket>();
+    auto fakeAsio = std::make_shared<FakeASIO>();
+    auto fakeHost = std::make_shared<FakeHost>(std::make_shared<Keccak256>(), fakeAsio, nullptr);
+    std::weak_ptr<Host> weakHost = fakeHost;
+    std::weak_ptr<ASIOInterface> weakAsio = fakeAsio;
+
+    auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 1024, true);
+
+    // Drop every external Host/ASIOInterface owner without readLoop running: retained Session's
+    // Host keepalive must keep Host, m_server, m_sessionCallbackManager and ASIOInterface alive
+    // for outstanding write/callback/postCallback operations.
+    fakeHost.reset();
+    fakeAsio.reset();
+    auto hostRef = weakHost.lock();
+    BOOST_REQUIRE(hostRef != nullptr);
+    BOOST_REQUIRE(weakAsio.lock() != nullptr);
+    BOOST_CHECK(&session->host() == hostRef.get());
+    BOOST_CHECK(session->host().asioInterface() != nullptr);
+
+    auto callbackRan = std::make_shared<std::atomic<int>>(0);
+    session->postCallback(
+        [callbackRan](boost::system::error_code ec) { callbackRan->store(ec ? -1 : 1); },
+        "lifetime test callback", boost::system::error_code{});
+    BOOST_CHECK(
+        waitForPredicate([&]() { return callbackRan->load() == 1; }, std::chrono::seconds(2)));
+
+    hostRef.reset();
+    session.reset();
+    BOOST_CHECK(waitForPredicate([&]() { return weakHost.expired(); }, std::chrono::seconds(2)));
+    fakeSocket->close();
+}
+
+namespace
+{
+class ThrowOnRefSocket : public SocketFace
+{
+public:
+    ThrowOnRefSocket()
+      : m_sslSocket(m_ioService, m_sslContext),
+        m_workGuard(boost::asio::make_work_guard(m_ioService)),
+        m_worker([this]() { m_ioService.run(); })
+    {}
+
+    ~ThrowOnRefSocket() override
+    {
+        m_workGuard.reset();
+        m_ioService.stop();
+        if (m_worker.joinable())
+        {
+            m_worker.join();
+        }
+    }
+
+    bool isConnected() const override { return true; }
+    void close() override {}
+    bi::tcp::endpoint remoteEndpoint(boost::system::error_code) override { return {}; }
+    bi::tcp::endpoint localEndpoint(boost::system::error_code) override { return {}; }
+    bi::tcp::socket& ref() override { throw std::runtime_error("injected socket ref failure"); }
+    ba::ssl::stream<bi::tcp::socket>& sslref() override { return m_sslSocket; }
+    const NodeIPEndpoint& nodeIPEndpoint() const override { return m_nodeEndpoint; }
+    void setNodeIPEndpoint(NodeIPEndpoint endpoint) override { m_nodeEndpoint = endpoint; }
+    ba::io_context& ioService() override { return m_ioService; }
+
+private:
+    ba::io_context m_ioService;
+    ba::ssl::context m_sslContext{ba::ssl::context::tlsv12};
+    ba::ssl::stream<bi::tcp::socket> m_sslSocket;
+    boost::asio::executor_work_guard<ba::io_context::executor_type> m_workGuard;
+    std::thread m_worker;
+    NodeIPEndpoint m_nodeEndpoint;
+};
+
+class PoolContextRecordingSocket : public SocketFace
+{
+public:
+    explicit PoolContextRecordingSocket(std::shared_ptr<ba::io_context> ioService)
+      : m_ioService(std::move(ioService)), m_sslSocket(*m_ioService, m_sslContext)
+    {}
+
+    bool isConnected() const override { return m_connected.load(); }
+    void close() override
+    {
+        closeThreadId = std::this_thread::get_id();
+        closeRan.store(true);
+        m_connected.store(false);
+        boost::system::error_code ec;
+        m_sslSocket.lowest_layer().close(ec);
+    }
+    bi::tcp::endpoint remoteEndpoint(boost::system::error_code) override { return {}; }
+    bi::tcp::endpoint localEndpoint(boost::system::error_code) override { return {}; }
+    bi::tcp::socket& ref() override { return m_sslSocket.next_layer(); }
+    ba::ssl::stream<bi::tcp::socket>& sslref() override { return m_sslSocket; }
+    const NodeIPEndpoint& nodeIPEndpoint() const override { return m_nodeEndpoint; }
+    void setNodeIPEndpoint(NodeIPEndpoint endpoint) override { m_nodeEndpoint = endpoint; }
+    ba::io_context& ioService() override { return *m_ioService; }
+
+    std::atomic<bool> closeRan{false};
+    std::thread::id closeThreadId{};  // read only after closeDone future is ready
+
+private:
+    std::shared_ptr<ba::io_context> m_ioService;
+    ba::ssl::context m_sslContext{ba::ssl::context::tlsv12};
+    ba::ssl::stream<bi::tcp::socket> m_sslSocket;
+    NodeIPEndpoint m_nodeEndpoint;
+    std::atomic<bool> m_connected{true};
+};
+
+class ServiceSessionInjectProbe : public Service
+{
+public:
+    using Service::Service;
+
+    void injectSessionForTest(const std::string& key, P2PSession::Ptr session)
+    {
+        std::unique_lock lock(x_sessions);
+        m_sessions[key] = std::move(session);
+    }
+};
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(deferredReadAndWriteInitiationThrowCompletesOnceAndKeepsExecutorRunning)
+{
+    auto pool = std::make_shared<IOServicePool>(1, "DeferInitPool");
+    auto asio = std::make_shared<ASIOInterface>(pool, "0.0.0.0", 0);
+    asio->setType(ASIOInterface::TCP_ONLY);
+    auto sock = std::make_shared<ThrowOnRefSocket>();
+    auto storage = std::make_shared<bytes>(256, 0);
+
+    auto readPromise = std::make_shared<std::promise<boost::system::error_code>>();
+    auto readFuture = readPromise->get_future();
+    auto readCount = std::make_shared<std::atomic<int>>(0);
+    bcos::task::wait([asio, sock, storage, readPromise, readCount]() -> task::Task<void> {
+        auto [ec, n] = co_await asio->awaitableReadSome<>(sock, boost::asio::buffer(*storage));
+        (void)n;
+        readCount->fetch_add(1);
+        readPromise->set_value(ec);
+        co_return;
+    }());
+    BOOST_REQUIRE(readFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    BOOST_CHECK(readFuture.get() == boost::asio::error::operation_aborted);
+    BOOST_CHECK_EQUAL(readCount->load(), 1);
+
+    auto writePromise = std::make_shared<std::promise<boost::system::error_code>>();
+    auto writeFuture = writePromise->get_future();
+    auto writeCount = std::make_shared<std::atomic<int>>(0);
+    bcos::task::wait([asio, sock, storage, writePromise, writeCount]() -> task::Task<void> {
+        std::vector<boost::asio::const_buffer> buffers{boost::asio::buffer(*storage)};
+        auto [ec, n] = co_await asio->awaitableWrite(sock, std::move(buffers));
+        (void)n;
+        writeCount->fetch_add(1);
+        writePromise->set_value(ec);
+        co_return;
+    }());
+    BOOST_REQUIRE(writeFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    BOOST_CHECK(writeFuture.get() == boost::asio::error::operation_aborted);
+    BOOST_CHECK_EQUAL(writeCount->load(), 1);
+
+    // Socket executor survived both initiation throws and continues processing handlers.
+    auto barrierPromise = std::make_shared<std::promise<void>>();
+    auto barrierFuture = barrierPromise->get_future();
+    boost::asio::post(sock->ioService(), [barrierPromise]() { barrierPromise->set_value(); });
+    BOOST_CHECK(barrierFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+
+    // Socket closure before deferred initiation: closed real socket completes with error once.
+    auto closedSock = std::make_shared<FakeSocket>();
+    boost::system::error_code closeEc;
+    closedSock->ref().close(closeEc);
+    auto closedPromise = std::make_shared<std::promise<boost::system::error_code>>();
+    auto closedFuture = closedPromise->get_future();
+    auto closedCount = std::make_shared<std::atomic<int>>(0);
+    bcos::task::wait([asio, closedSock, storage, closedPromise, closedCount]() -> task::Task<void> {
+        auto [ec, n] =
+            co_await asio->awaitableReadSome<>(closedSock, boost::asio::buffer(*storage));
+        (void)n;
+        closedCount->fetch_add(1);
+        closedPromise->set_value(ec);
+        co_return;
+    }());
+    BOOST_REQUIRE(closedFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    BOOST_CHECK(closedFuture.get().failed());
+    BOOST_CHECK_EQUAL(closedCount->load(), 1);
+}
+
+BOOST_AUTO_TEST_CASE(serviceStopPostsSocketCloseToExecutorSerializedAfterInFlightIO)
+{
+    auto pool = std::make_shared<IOServicePool>(2, "StopAffinityPool");
+    auto sockIo = pool->getIOService();
+    auto asio = std::make_shared<ASIOInterface>(pool, "0.0.0.0", 0);
+    asio->setSrvContext(boost::asio::ssl::context(boost::asio::ssl::context::tlsv12));
+    asio->setType(ASIOInterface::SSL);
+    auto factory = std::make_shared<SessionFactory>(
+        P2PInfo("selfHash", "selfRaw"), 4096, 65536, 4096, 65536, false);
+    auto host = std::make_shared<Host>(std::make_shared<Keccak256>(), asio, factory);
+    auto service = std::make_shared<ServiceSessionInjectProbe>(P2PInfo("selfHash", "selfRaw"));
+    service->setHost(host);
+
+    auto recordingSock = std::make_shared<PoolContextRecordingSocket>(sockIo);
+    auto session = std::make_shared<Session>(recordingSock, *host, 4096, true);
+    session->m_state.store(Session::State::Running);
+    session->m_inboundChannel = service->inboundChannel();
+
+    auto p2pSession = std::make_shared<P2PSession>();
+    p2pSession->setSession(session);
+    p2pSession->setP2PInfo(P2PInfo("peerHash", "peerRaw"));
+    p2pSession->setService(service);
+
+    service->start();
+    service->injectSessionForTest("peerRaw", p2pSession);
+
+    // Occupy the socket's own io_context (single pool thread per context) for 120ms while
+    // Service::stop runs concurrently on the main thread. Inline close on stop's thread would
+    // finish immediately while busy handler still running; serialized post must run after it.
+    auto busyStarted = std::make_shared<std::promise<void>>();
+    auto busyStartedFuture = busyStarted->get_future();
+    auto busyFinished = std::make_shared<std::atomic<bool>>(false);
+    boost::asio::post(*sockIo, [busyStarted, busyFinished]() {
+        busyStarted->set_value();
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        busyFinished->store(true, std::memory_order_release);
+    });
+    BOOST_REQUIRE(busyStartedFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+
+    auto const callerThreadId = std::this_thread::get_id();
+    service->stop();
+
+    // F1's drain barrier lives in ~IOServicePool before pool destruction; after drop posted
+    // closeSocket, an explicit test barrier on the same executor proves closeSocket finished
+    // on the socket executor AFTER the outstanding handler, never inline on the stop caller.
+    auto barrierPromise = std::make_shared<std::promise<void>>();
+    auto barrierFuture = barrierPromise->get_future();
+    boost::asio::post(*sockIo, [barrierPromise]() { barrierPromise->set_value(); });
+    BOOST_REQUIRE(barrierFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+
+    BOOST_CHECK(busyFinished->load(std::memory_order_acquire));
+    BOOST_CHECK(recordingSock->closeRan.load());
+    BOOST_CHECK(recordingSock->closeThreadId != callerThreadId);
+    BOOST_CHECK(!session->active());
+
+    session->setSocket(nullptr);
+    host->stop();
+}
+
+BOOST_AUTO_TEST_CASE(dropBeforeStartPreventsLaterStart)
+{
+    auto fakeAsio = std::make_shared<FakeASIO>();
+    auto fakeSocket = std::make_shared<FakeSocket>();
+    auto closeCalls = std::make_shared<std::atomic<int>>(0);
+    {
+        auto fakeHost =
+            std::make_shared<FakeHost>(std::make_shared<Keccak256>(), fakeAsio, nullptr);
+        auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 1024, true);
+        session->setCloseHandler(
+            [closeCalls](NetworkException, SessionFace::Ptr) { closeCalls->fetch_add(1); });
+
+        // Drop while still in Created, with Host network up (haveNetwork() stays true).
+        session->drop(DisconnectReason::ClientQuit);
+        BOOST_CHECK(!session->active());
+
+        // Later start() must not leave Closed: no readLoop armed, session stays inactive.
+        session->startWithPolicy<FakeASIO::ReadPolicy>();
+        BOOST_CHECK(!session->active());
+        BOOST_CHECK_EQUAL(fakeAsio->readsInFlight(), 0);
+
+        // Repeated drop() after start() is also a no-op; drain teardown and assert single notify.
+        session->drop(DisconnectReason::TCPError);
+        drainReadsAndSocketClose(session, fakeAsio);
+        for (int i = 0; i < 200 && closeCalls->load() == 0; ++i)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        BOOST_CHECK_EQUAL(closeCalls->load(), 1);
+    }
+    fakeSocket->close();
+}
+
+BOOST_AUTO_TEST_CASE(concurrentStartLaunchesSingleReadLoop)
+{
+    auto fakeAsio = std::make_shared<FakeASIO>();
+    auto fakeSocket = std::make_shared<FakeSocket>();
+    {
+        auto fakeHost =
+            std::make_shared<FakeHost>(std::make_shared<Keccak256>(), fakeAsio, nullptr);
+        auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 1024, true);
+        session->setCloseHandler([](NetworkException, SessionFace::Ptr) {});
+
+        constexpr int kThreads = 8;
+        std::atomic<bool> go{false};
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int i = 0; i < kThreads; ++i)
+        {
+            threads.emplace_back([&] {
+                while (!go.load(std::memory_order_acquire))
+                {
+                    std::this_thread::yield();
+                }
+                session->startWithPolicy<FakeASIO::ReadPolicy>();
+            });
+        }
+        go.store(true, std::memory_order_release);
+        for (auto& thread : threads)
+        {
+            thread.join();
+        }
+
+        BOOST_CHECK(session->active());
+        BOOST_CHECK_EQUAL(fakeAsio->readsInFlight(), 1);
+
+        session->drop(DisconnectReason::ClientQuit);
+        drainReadsAndSocketClose(session, fakeAsio);
+        session->setSocket(nullptr);
+    }
+    fakeSocket->close();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

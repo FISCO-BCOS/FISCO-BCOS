@@ -12,6 +12,7 @@
 #include "bcos-gateway/libnetwork/Message.h"
 #include "bcos-gateway/libnetwork/SessionCallback.h"
 #include "bcos-gateway/libnetwork/SessionFace.h"
+#include "bcos-task/Channel.h"
 #include "bcos-utilities/Common.h"
 #include "bcos-utilities/Error.h"
 #include "bcos-utilities/Overloaded.h"
@@ -24,6 +25,7 @@
 #include <boost/heap/priority_queue.hpp>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <tuple>
@@ -118,6 +120,16 @@ public:
 
     using Ptr = std::shared_ptr<Session>;
 
+    // One-shot session lifecycle: Created -> Running (start() CAS) or Created/Running -> Closed
+    // (first drop() exchange). Closed has no outgoing edge: start() after drop() is a no-op and
+    // drop() runs its teardown body at most once.
+    enum class State : uint8_t
+    {
+        Created,
+        Running,
+        Closed
+    };
+
     void start() override;
 
     // Read-policy seam (compile-time): identical lifecycle to start(), but the read loop is
@@ -128,6 +140,9 @@ public:
     template <typename ReadPolicy>
     void startWithPolicy();
     void disconnect(DisconnectReason _reason) override;
+
+    void setCloseHandler(std::function<void(NetworkException, SessionFace::Ptr)> _handler) override;
+    void setP2PSession(std::weak_ptr<P2PSession> _p2pSession) override;
 
     task::Task<std::optional<Message>> fastSendMessage(const Message& message,
         ::ranges::any_view<bytesConstRef> payloads, Options options) override;
@@ -146,11 +161,6 @@ public:
     virtual void setSocket(const std::shared_ptr<SocketFace>& socket);
 
     SessionCallbackManager& sessionCallbackManager() const;
-
-    virtual const std::function<void(NetworkException, SessionFace::Ptr, Message)>&
-    messageHandler();
-    void setMessageHandler(
-        std::function<void(NetworkException, SessionFace::Ptr, Message)> messageHandler) override;
 
     // handle before sending message: if the check fails (returns an error), the message is not
     // sent and a NetworkException surfaces so coroutine retry loops can stop. The handler receives
@@ -239,13 +249,14 @@ private:
     // across each co_await.
     task::Task<void> writeLoop();
 
-    // FIB-184: perform the actual SSL/socket teardown (close + graceful async_shutdown). It has a
-    // strict threading contract — it must run on the socket's io_context (or, on the shutdown path,
-    // with the io_context threads already joined) so it never touches the ssl::stream concurrently
-    // with an in-flight async_read_some/async_write. It is therefore private and reachable only via
-    // drop(), which enforces that contract (post to the io_context, or inline once the network is
-    // down); calling it directly from an arbitrary thread would reintroduce the original race.
-    void closeSocket(DisconnectReason _reason);
+    // FIB-184: perform the actual SSL/socket teardown (close + graceful async_shutdown). Runs on
+    // the socket's io_context (posted by drop(), drained by ~IOServicePool before pool stop).
+    // Takes the socket shared_ptr by value and never touches Session or Host state.
+    static void closeSocket(
+        std::shared_ptr<SocketFace> socket, DisconnectReason _reason, uint64_t _shutDownTimeThres);
+    bool running() const { return m_state.load(std::memory_order_acquire) == State::Running; }
+    bool isLocalResponse(const Message& _message) const;
+    void deliverLocalResponse(Message message);
 
 public:
     /// Check error code after reading and drop peer if error code.
@@ -259,25 +270,16 @@ public:
     /// single exit) to drain the queue.
     void write();
 
-    /// called by the read loop to deal with a decoded message
-    void onMessage(NetworkException const& e, Message message);
-
     /// Settle one queued callback that resumes a suspended waiter, delivering `args...` to it.
     /// The settle error is chosen at the call site, per callback signature: a payload callback
     /// takes a boost::system::error_code, whereas a response callback
     /// (ResponseCallback::callback) takes (NetworkException, std::optional<Message>).
     ///
-    /// Run it on the shared io pool while the host is alive, inline once it is gone, containing any
-    /// exception either way. Three reasons for that shape, all of them load-bearing:
-    ///  - A resumed waiter may throw (fastSendMessageWithoutResponse throws NetworkException on a
-    ///    failed write) and a posted callback runs inside io_context::run(), so an escaping
-    ///    exception would unwind the reactor.
-    ///  - Once the host is gone a posted task would never run at all, which would hang every
-    ///    waiter forever.
-    ///  - The caller may itself be sitting on another waiter's await_suspend stack, so it must not
-    ///    nest that waiter's whole continuation either.
-    /// This is the single place that policy lives for write-queue settlement; the
-    /// response-callback paths in onMessage / onTimeout settle inline under their own containment.
+    /// Deliver a write/response callback on the shared pool with exception containment so a
+    /// throwing resumed waiter never unwinds io_context::run(). m_hostKeepAlive keeps Host, pool
+    /// and its threads alive for Session's whole lifetime, so posted handlers always execute and
+    /// never resume a waiter inline on an arbitrary caller/drop stack. Inline fallback only on
+    /// post() allocation failure. This is the single place for write-queue settlement policy.
     template <class Callback, class... Args>
     inline void postCallback(Callback&& callback, const char* description, Args... args)
     {
@@ -296,18 +298,31 @@ public:
                     << LOG_DESC(description) << LOG_KV("what", boost::diagnostic_information(e));
             }
         };
-        if (m_server.get().haveNetwork())
+        try
         {
-            m_server.get().asioInterface()->post(std::move(deliver));
+            m_server.get().asioInterface()->post(deliver);
         }
-        else
+        catch (...)
         {
-            deliver();  // no live executor: a posted task would never run
+            deliver();
         }
     }
 
-    std::reference_wrapper<Host> m_server;  ///< The host that owns us. Never null.
+    // Strong Host owner for the whole Session lifetime (restores the lifetime invariant that the
+    // removed strong-Service message callback used to provide): m_server, m_sessionCallbackManager,
+    // ASIOInterface and the socket pool stay alive until every Session reference is released.
+    // Declared before m_server / timers so those members are destroyed while Host is still alive.
+    // Null only when constructed with a stack-allocated (non-shared_ptr) Host in tests.
+    std::shared_ptr<Host> m_hostKeepAlive;
+    std::reference_wrapper<Host> m_server;  ///< Backed by m_hostKeepAlive when shared-owned.
     std::shared_ptr<SocketFace> m_socket;   ///< Socket of peer's connection.
+    // Global bounded inbound channel shared by all sessions of the owning Service. Set once
+    // before start() via setInboundChannel (or injected by SessionFactory).
+    std::shared_ptr<InboundChannel> m_inboundChannel;
+    // Token used by drop() to cancel this session's send parked on m_inboundChannel.
+    std::shared_ptr<InboundChannel::SendCancelState> m_inboundSendCancel;
+    std::weak_ptr<P2PSession> m_p2pSession;
+    std::function<void(NetworkException, SessionFace::Ptr)> m_closeHandler;
 
     tbb::concurrent_queue<Payload> m_writeQueue;
     // Single-flight flag guarding the write path: write() CASes it to true to claim the writer
@@ -315,15 +330,12 @@ public:
     // write() when the queue is non-empty at exit. Replaces the old try_lock-as-flag std::mutex —
     // it never blocks, so no lock is ever held across a co_await.
     std::atomic<bool> m_writingInFlight{false};
-    // FIB-184 (review): atomic so the active flag is read/written without a data race between the
-    // network worker (set/clear in start/drop) and readers in active(). Note active() is still a
-    // composite read (also m_socket / haveNetwork()), so this narrows but does not by itself make
-    // the whole liveness check atomic.
-    std::atomic<bool> m_active{false};
+    // Single lifecycle state (replaces separate m_active/m_dropped flags): active() still
+    // combines this with Host network state and socket connection state.
+    std::atomic<State> m_state{State::Created};
 
     // Owned by the Host (m_server) that created us. Never null, like m_server.
     std::reference_wrapper<SessionCallbackManager> m_sessionCallbackManager;
-    std::function<void(NetworkException, SessionFace::Ptr, Message)> m_messageHandler;
     std::function<std::optional<bcos::Error>(SessionFace&, const Message&, uint32_t)>
         m_beforeMessageHandler;
 
@@ -346,15 +358,9 @@ public:
     uint64_t m_idleTimeInterval = 60 * 1000;
 
     // timer to check the connection
-    std::atomic<uint64_t> m_lastReadTime;
-    std::atomic<uint64_t> m_lastWriteTime;
+    std::atomic<uint64_t> m_lastReadTime{0};
+    std::atomic<uint64_t> m_lastWriteTime{0};
     std::shared_ptr<bcos::Timer> m_idleCheckTimer;
-
-    // FIB-97-new: idempotency guard. drop() may be invoked concurrently from the
-    // teardown signal, explicit disconnect, or a deferred async callback that the
-    // shared_ptr capture (FIB-97 primary fix) kept alive. CAS to true ensures the
-    // actual teardown body runs exactly once; all subsequent callers no-op.
-    std::atomic_bool m_dropped{false};
     P2PInfo m_hostInfo;
 
     // FIB-184: opaque guard whose destructor releases the Host session-cap slot. Destroyed with
@@ -387,8 +393,21 @@ public:
     virtual std::shared_ptr<SessionFace> createSession(
         Host& _server, std::shared_ptr<SocketFace> const& _socket);
 
+    void setInboundChannel(std::shared_ptr<InboundChannel> _channel)
+    {
+        std::lock_guard lock(m_inboundChannelMutex);
+        m_inboundChannel = std::move(_channel);
+    }
+    std::shared_ptr<InboundChannel> inboundChannel() const
+    {
+        std::lock_guard lock(m_inboundChannelMutex);
+        return m_inboundChannel;
+    }
+
 private:
     P2PInfo m_hostInfo;
+    mutable std::mutex m_inboundChannelMutex;
+    std::shared_ptr<InboundChannel> m_inboundChannel;
     uint32_t m_sessionRecvBufferSize;
     uint32_t m_allowMaxMsgSize{0};
     uint32_t m_maxReadDataSize{0};

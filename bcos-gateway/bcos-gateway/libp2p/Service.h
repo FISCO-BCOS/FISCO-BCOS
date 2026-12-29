@@ -13,9 +13,15 @@
 #include "bcos-framework/protocol/ProtocolInfoCodec.h"
 #include "bcos-gateway/libp2p/P2PInterface.h"
 #include "bcos-gateway/libp2p/P2PSession.h"
+#include <bcos-task/Channel.h>
 #include <boost/asio/steady_timer.hpp>
 #include <array>
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <optional>
 #include <shared_mutex>
+#include <utility>
 
 
 namespace bcos::gateway
@@ -103,6 +109,7 @@ public:
         return getP2PSessionByNodeIdWithoutLock(_nodeID);
     }
 
+
     void setBeforeMessageHandler(
         std::function<std::optional<bcos::Error>(SessionFace&, const Message&, uint32_t)> _handler);
 
@@ -111,6 +118,23 @@ public:
     MessageHandler getMessageHandlerByMsgType(uint16_t _type);
 
     void eraseHandlerByMsgType(uint16_t _type) override;
+
+    // Global bounded inbound ring and its fixed pool of homogeneous pull workers.
+    // DEFAULT_INBOUND_QUEUE_SIZE / _BYTES bound ring occupancy only (stats().bytes). Parked
+    // producers hold at most one decoded message each in their SendAwaitable (observable via
+    // stats().producerWaiters / stats().parkedBytes, count bounded by Host::maxConcurrentSessions),
+    // and a consumer direct handoff holds one item in that consumer's slot; each decoded payload
+    // is capped at 32MiB by MAX_MESSAGE_LENGTH and ZstdCompress::MAX_UNCOMPRESSED_SIZE. Worker
+    // count defaults to IOServicePool size (or hardware_concurrency). One-shot lifecycle: start()
+    // runs at most once and is a no-op after stop(); to restart create a new Service instance.
+    constexpr static std::size_t DEFAULT_INBOUND_QUEUE_SIZE = 16384;
+    constexpr static std::size_t DEFAULT_INBOUND_QUEUE_BYTES = 256ULL * 1024 * 1024;
+
+    std::shared_ptr<InboundChannel> inboundChannel()
+    {
+        std::shared_lock lock(x_inboundChannel);
+        return m_inboundChannel;
+    }
 
     void setOnMessageHandler(
         std::function<std::optional<bcos::Error>(SessionFace::Ptr, const Message&)> _handler);
@@ -141,6 +165,14 @@ protected:
     virtual void callNewSessionHandlers(const P2PSession::Ptr& _session);
     virtual void callDeleteSessionHandlers(const P2PSession::Ptr& _session);
 
+    static task::Task<void> acceptPump(
+        std::shared_ptr<Host> _host, std::weak_ptr<Service> _weakSelf);
+    task::Task<void> workerLoop(
+        std::weak_ptr<Service> _weakSelf, std::shared_ptr<InboundChannel> _channel);
+    void dispatchInbound(InboundMessage&& _inbound);
+    void onSessionClosed(NetworkException _error, P2PSession::Ptr _p2pSession);
+    std::pair<std::shared_ptr<InboundChannel>, std::size_t> ensureInboundChannel();
+
     friend class ServiceV2;
 
     using SessionsType = std::map<std::string, P2PSession::Ptr>;
@@ -159,9 +191,25 @@ protected:
     P2PInfo m_selfInfo;
     P2pID m_nodeID;
     std::optional<boost::asio::steady_timer> m_timer;
-    bool m_run = false;
+    // One-shot lifecycle state: Created -> Running (first start() CAS) or Created/Running ->
+    // Stopped (first stop() exchange). Stopped has no outgoing edge; stop() publishes Stopped
+    // before taking x_sessions so onConnect's locked re-check linearizes admission against stop.
+    // No Service-level future members: Host::stop() and ~IOServicePool provide the barriers.
+    enum class State
+    {
+        Created,
+        Running,
+        Stopped
+    };
+    std::atomic<State> m_state{State::Created};
+    bool running() const { return m_state.load(std::memory_order_acquire) == State::Running; }
+
+    std::shared_ptr<InboundChannel> m_inboundChannel;
+    mutable std::shared_mutex x_inboundChannel;
+    std::size_t m_inboundWorkerCount{0};
 
     std::array<MessageHandler, bcos::gateway::GatewayMessageType::All> m_msgHandlers{};
+    mutable std::shared_mutex x_msgHandlers;
 
     // the local protocol
     bcos::protocol::ProtocolInfo::ConstPtr m_localProtocol;

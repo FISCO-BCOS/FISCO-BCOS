@@ -10,6 +10,7 @@
 #include "bcos-gateway/libnetwork/Message.h"
 #include "bcos-gateway/libnetwork/SessionFace.h"
 #include <boost/asio/steady_timer.hpp>
+#include <atomic>
 #include <memory>
 #include <utility>
 
@@ -58,7 +59,17 @@ private:
     std::shared_ptr<P2PInfo> m_p2pInfo;
     std::weak_ptr<Service> m_service;
     std::optional<boost::asio::steady_timer> m_timer;
-    bool m_run = false;
+    // One-shot lifecycle: Created -> Running (first start() CAS) or Created/Running -> Stopped
+    // (first stop() exchange). Stopped has no outgoing edge, so start() after stop() is a no-op
+    // and P2PSession::active() can never report true for a stopped session.
+    enum class State
+    {
+        Created,
+        Running,
+        Stopped
+    };
+    std::atomic<State> m_state{State::Created};
+    bool running() const { return m_state.load(std::memory_order_acquire) == State::Running; }
     const static uint32_t HEARTBEAT_INTERVEL = 5000;
 
     bcos::protocol::ProtocolInfo::Ptr m_protocolInfo = nullptr;

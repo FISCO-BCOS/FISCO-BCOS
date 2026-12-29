@@ -23,6 +23,7 @@
 #include "bcos-gateway/libratelimit/RateLimiterManager.h"
 #include "bcos-gateway/libratelimit/RateLimiterStat.h"
 #include "bcos-utilities/LogStream.h"
+#include <atomic>
 
 namespace bcos
 {
@@ -62,7 +63,7 @@ public:
         const std::string& _groupID, uint16_t _moduleID, int64_t _msgLength);
 
 private:
-    bool m_running = false;
+    std::atomic_bool m_running{false};
 
     ratelimiter::RateLimiterManager::Ptr m_rateLimiterManager;
     ratelimiter::RateLimiterStat::Ptr m_rateLimiterStat;

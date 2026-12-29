@@ -111,13 +111,12 @@ public:
         std::shared_ptr<SessionFactory> sessionFactory)
       : Host(std::move(hash), std::move(asioInterface), std::move(sessionFactory))
     {
-        m_run = true;
+        m_state.store(State::Running, std::memory_order_release);
     }
 
-    // Simulate Host::stop() having already run (IOServicePool::stop() joins the io_context
-    // threads), so haveNetwork() returns false and no io_context is left to service posted
-    // handlers.
-    void stopNetwork() { m_run = false; }
+    // Simulate Host::stop() having already run, so haveNetwork() returns false and no io_context
+    // is left to service posted handlers.
+    void stopNetwork() { m_state.store(State::Stopped, std::memory_order_release); }
 };
 
 // A socket backed by a real SSL stream so drop()/closeSocket() can call sslref() safely; close()
@@ -164,7 +163,7 @@ BOOST_AUTO_TEST_CASE(InFlightReadKeepsSessionAlive)
     std::weak_ptr<Session> weakSession;
     {
         auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 1024, true);
-        session->setMessageHandler([](NetworkException, SessionFace::Ptr, Message) {});
+        session->setCloseHandler([](NetworkException, SessionFace::Ptr) {});
         weakSession = session;
 
         // startWithPolicy() arms the first read synchronously (the old code used to defer the
@@ -193,7 +192,7 @@ BOOST_AUTO_TEST_CASE(InFlightReadKeepsSessionAlive)
 
     // Piece 2 is why the release cannot be asserted the instant fireReadHandler returns: the
     // notification lambda captures weak_from_this() but calls lock() on the teardown thread, so
-    // while it runs it holds a strong reference (plus the copy it passes to m_messageHandler).
+    // while it runs it holds a strong reference (plus the copy it passes to m_closeHandler).
     // Asserting straight away raced that thread and made this case fail randomly in CI.
     //
     // Drain it instead of sleeping on it. m_teardownPool is a ONE-worker IOServicePool -- a single
@@ -219,12 +218,9 @@ BOOST_AUTO_TEST_CASE(InFlightReadKeepsSessionAlive)
         "be released (no leak / self-reference cycle)");
 }
 
-// Shutdown-path regression: Service::stop() calls Host::stop() -- which stops and JOINS the
-// io_context threads via IOServicePool::stop() -- BEFORE dropping sessions. A drop() that posts its
-// teardown to the now-dead io_context would never close the socket and would pin the session in a
-// dead queue. When the network is already down, drop() must close the socket inline instead. This
-// test deliberately never runs the socket's io_context, mirroring the joined-thread state.
-BOOST_AUTO_TEST_CASE(DropClosesSocketInlineWhenNetworkDown)
+// Network-down close serialization: drop() never closes inline on its caller stack even when
+// network is down; closeSocket runs when the socket's own io_context is serviced.
+BOOST_AUTO_TEST_CASE(DropPostsSocketCloseWhenNetworkDown)
 {
     auto hashImpl = std::make_shared<Keccak256>();
     auto fakeSocket = std::make_shared<FakeSocket_Lifetime>();
@@ -232,23 +228,17 @@ BOOST_AUTO_TEST_CASE(DropClosesSocketInlineWhenNetworkDown)
     auto fakeHost = std::make_shared<FakeHost_Lifetime>(hashImpl, fakeAsio, nullptr);
 
     auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 1024, true);
-    session->setMessageHandler([](NetworkException, SessionFace::Ptr, Message) {});
+    session->setCloseHandler([](NetworkException, SessionFace::Ptr) {});
     BOOST_REQUIRE(fakeSocket->isConnected());
 
-    // Host::stop() has already joined the io_context threads: the socket's io_context will never
-    // run again, so a posted teardown would be dead code.
     fakeHost->stopNetwork();
-
-    // The socket's io_context is deliberately never run in this test.
     session->drop(DisconnectReason::ClientQuit);
+    BOOST_CHECK_MESSAGE(fakeSocket->isConnected(),
+        "drop() must post closeSocket to the socket io_context, never close inline on caller");
 
-    BOOST_CHECK_MESSAGE(!fakeSocket->isConnected(),
-        "FIB-184: with the network down (io_context threads joined), drop() must close the socket "
-        "inline; a teardown posted to the dead io_context would never run");
-
-    // Drain the shutdown handlers closeSocket() queued (they hold the socket, not the session) so
-    // the fake io_context tears down cleanly.
+    // Service the socket io_context to run the posted closeSocket and its shutdown handlers.
     fakeSocket->ioService().poll();
+    BOOST_CHECK(!fakeSocket->isConnected());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

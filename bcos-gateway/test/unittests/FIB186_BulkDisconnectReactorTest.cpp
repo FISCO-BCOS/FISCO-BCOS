@@ -88,7 +88,7 @@ public:
     FakeHost_Reactor(bcos::crypto::Hash::Ptr hash, std::shared_ptr<ASIOInterface> asioInterface)
       : Host(std::move(hash), std::move(asioInterface), nullptr)
     {
-        m_run = true;
+        m_state.store(State::Running, std::memory_order_release);
     }
 };
 
@@ -155,7 +155,7 @@ BOOST_AUTO_TEST_CASE(TeardownFloodMustNotStarveMessageDelivery)
     {
         auto socket = std::make_shared<FakeSocket_Reactor>();
         auto session = std::make_shared<Session>(socket, *fakeHost, 1024, true);
-        session->setMessageHandler([probe](NetworkException, SessionFace::Ptr, Message) {
+        session->setCloseHandler([probe](NetworkException, SessionFace::Ptr) {
             probe->teardownRunning.fetch_add(1);
             while (!probe->release.load())
             {  // hold the reactor worker, as a batch of real teardowns would
@@ -206,7 +206,7 @@ BOOST_AUTO_TEST_CASE(TeardownFloodMustNotStarveMessageDelivery)
 
     BOOST_CHECK_MESSAGE(deliveredDuringFlood,
         "FIB-186 vector D: a PBFT message delivery submitted during a session-teardown flood must "
-        "not be starved. If this fails, Session::drop() and Session::onMessage() are back on the "
+        "not be starved. If this fails, Session::drop() and message delivery are back on the "
         "same reactor -- teardown occupies every worker and delivery never runs, halting "
         "consensus. Teardown must stay on Host::postTeardown's dedicated executor.");
     BOOST_CHECK_EQUAL(probe->done.load(), floodCount + 1);

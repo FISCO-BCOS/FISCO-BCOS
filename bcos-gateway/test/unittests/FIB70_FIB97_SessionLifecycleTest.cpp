@@ -210,7 +210,7 @@ public:
         std::shared_ptr<SessionFactory> _sessionFactory)
       : Host(_hash, _asioInterface, _sessionFactory)
     {
-        m_run = true;
+        m_state.store(State::Running, std::memory_order_release);
     }
 };
 
@@ -270,7 +270,7 @@ private:
 
 // FIB-70: Verify that decode error (negative return from decode()) triggers session drop.
 // Before the fix, the session would remain active as a "zombie" until the idle timeout.
-// After the fix, drop(UserReason) is called immediately, setting m_active = false.
+// After the fix, drop(UserReason) is called immediately, moving state to Closed.
 BOOST_AUTO_TEST_CASE(DecodeErrorTriggersSessionDrop)
 {
     auto hashImpl = std::make_shared<Keccak256>();
@@ -283,8 +283,7 @@ BOOST_AUTO_TEST_CASE(DecodeErrorTriggersSessionDrop)
         // 16-byte initial buffer: the read loop must see the 14-byte fixed header before it can
         // make progress on a real frame
         auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 16, true);
-        session->setMessageHandler(
-            [](NetworkException e, SessionFace::Ptr sessionFace, Message message) {});
+        session->setCloseHandler([](NetworkException, SessionFace::Ptr) {});
 
         session->startWithPolicy<FakeASIO_FIB::ReadPolicy>();
 
@@ -300,7 +299,7 @@ BOOST_AUTO_TEST_CASE(DecodeErrorTriggersSessionDrop)
         }
 
         // FIB-70 fix: session must be inactive after decode error.
-        // drop(UserReason) sets m_active = false as its first action.
+        // drop(UserReason) moves state to Closed as its first action.
         BOOST_CHECK(!session->active());
 
         session->setSocket(nullptr);
@@ -322,8 +321,7 @@ BOOST_AUTO_TEST_CASE(DecodeExceptionTriggersSessionDrop)
         auto fakeHost = std::make_shared<FakeHost_FIB>(hashImpl, fakeAsio, nullptr);
 
         auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 16, true);
-        session->setMessageHandler(
-            [](NetworkException e, SessionFace::Ptr sessionFace, Message message) {});
+        session->setCloseHandler([](NetworkException, SessionFace::Ptr) {});
 
         session->startWithPolicy<FakeASIO_FIB::ReadPolicy>();
 
@@ -364,8 +362,7 @@ BOOST_AUTO_TEST_CASE(SocketSharedPtrCaptureInAsyncHandler)
         auto fakeHost = std::make_shared<FakeHost_FIB>(hashImpl, fakeAsio, nullptr);
 
         auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 2, true);
-        session->setMessageHandler(
-            [](NetworkException e, SessionFace::Ptr sessionFace, Message message) {});
+        session->setCloseHandler([](NetworkException, SessionFace::Ptr) {});
 
         // After session creation, socket should be held by both fakeSocket and session
         BOOST_CHECK(fakeSocket.use_count() > 1);
@@ -468,8 +465,7 @@ BOOST_AUTO_TEST_CASE(WriteFailureFailsWithResponseWaiterExactlyOnce)
         auto& callbackManager = fakeHost->sessionCallbackManager();
 
         auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 2, true);
-        session->setMessageHandler(
-            [](NetworkException e, SessionFace::Ptr sessionFace, Message message) {});
+        session->setCloseHandler([](NetworkException, SessionFace::Ptr) {});
         session->startWithPolicy<FakeASIO_FIB::ReadPolicy>();
 
         // the socket's io_context is never run by the fixture: drive it so the posted

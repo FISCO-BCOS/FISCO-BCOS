@@ -6,8 +6,69 @@
 #include "bcos-utilities/IOServicePool.h"
 #include "bcos-utilities/Common.h"
 #include <algorithm>
+#include <condition_variable>
+#include <future>
+
+// windows.h (via <boost/asio.hpp>) defines ERROR as 0 after BoostLog.h's one-time #undef, which
+// would turn BCOS_LOG(ERROR) into bcos::LogLevel::0. Undo it after all includes (see Worker.cpp).
+#ifdef ERROR
+#undef ERROR
+#endif
 
 using namespace bcos;
+
+namespace
+{
+// Joins worker threads handed over because ~IOServicePool ran on one of those workers itself.
+// One process-lifetime reaper owns these std::thread handles and joins them from a NON-pool thread
+// once the worker exits run(), so ~IOServicePool never self-joins, never detaches a live worker and
+// never destroys joinable std::thread members on its own thread. Static storage root keeps the
+// singleton and its queue alive until process exit (never destructed during static teardown).
+class ThreadJoinReaper
+{
+public:
+    static ThreadJoinReaper& instance()
+    {
+        static auto* reaper = new ThreadJoinReaper();
+        return *reaper;
+    }
+
+    void add(std::thread thread)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_threads.push_back(std::move(thread));
+        }
+        m_cv.notify_one();
+    }
+
+private:
+    ThreadJoinReaper()
+    {
+        m_worker = std::thread([this]() { run(); });
+    }
+
+    void run()
+    {
+        while (true)
+        {
+            std::thread thread;
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                m_cv.wait(lock, [this] { return !m_threads.empty(); });
+                thread = std::move(m_threads.front());
+                m_threads.pop_front();
+            }
+            thread.join();
+        }
+    }
+
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    std::deque<std::thread> m_threads;
+    std::thread m_worker;
+};
+}  // namespace
 
 IOServicePool::IOServicePool(size_t _workerNum, std::string_view _threadName)
   : m_threadName(_threadName.substr(0, 15))
@@ -22,7 +83,22 @@ IOServicePool::IOServicePool(size_t _workerNum, std::string_view _threadName)
     {
         ctx.thread = std::thread([ioService = ctx.ioService, name = m_threadName]() {
             bcos::pthread_setThreadName(name);
-            ioService->run();
+            // Asio allows re-entering run() after a handler throws. Keep the worker alive instead
+            // of letting an unexpected exception escape run() and terminate the process.
+            while (!ioService->stopped())
+            {
+                try
+                {
+                    ioService->run();
+                    break;
+                }
+                catch (...)
+                {
+                    BCOS_LOG(ERROR)
+                        << LOG_DESC("IOServicePool run exception")
+                        << LOG_KV("what", boost::current_exception_diagnostic_information());
+                }
+            }
         });
     }
 
@@ -37,30 +113,82 @@ IOServicePool::IOServicePool(size_t _workerNum, std::string_view _threadName)
 
 IOServicePool::~IOServicePool()
 {
+    // Drain handlers queued before pool destruction (e.g. Session::drop's posted closeSocket)
+    // on every context NOT serviced by this thread, BEFORE calling io_context::stop() (which
+    // would otherwise discard them unexecuted). This is the shutdown barrier that settles posted
+    // teardown work before pool destruction. Bounded deadline, and self context skipped so a
+    // pool worker running ~IOServicePool never waits on its own queue.
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    std::vector<std::shared_future<void>> drains;
+    drains.reserve(m_contexts.size());
+    auto const selfId = std::this_thread::get_id();
+    for (auto& ctx : m_contexts)
+    {
+        if (ctx.thread.get_id() == selfId)
+        {
+            continue;
+        }
+        auto p = std::make_shared<std::promise<void>>();
+        drains.push_back(p->get_future());
+        try
+        {
+            boost::asio::post(ctx.ioService->get_executor(), [p]() { p->set_value(); });
+        }
+        catch (...)
+        {}
+    }
+    for (auto& future : drains)
+    {
+        future.wait_until(deadline);
+    }
+
     for (auto& ctx : m_contexts)
     {
         ctx.ioService->stop();
     }
+    // Move ALL std::thread handles out of m_contexts before joining anything: after this step no
+    // IOServiceContext owns a joinable std::thread, so member teardown is safe even when this
+    // destructor itself runs on one of the pool's own worker threads.
+    std::vector<std::thread> threads;
+    threads.reserve(m_contexts.size());
     for (auto& ctx : m_contexts)
     {
-        if (ctx.thread.joinable())
+        threads.emplace_back(std::move(ctx.thread));
+    }
+
+    for (auto& thread : threads)
+    {
+        if (thread.get_id() == selfId)
         {
-            // Handle the edge case where the pool is destroyed on its own
-            // worker thread (e.g. when FrontService destruction is triggered
-            // by a temporary shared_ptr held by a completion handler).
-            // Joining self would cause pthread_join EDEADLK.
-            if (ctx.thread.get_id() == std::this_thread::get_id())
+            try
             {
-                // The io_context has already been stopped, so run() will
-                // return shortly.  Detach so the thread can exit cleanly.
-                ctx.thread.detach();
+                ThreadJoinReaper::instance().add(std::move(thread));
             }
-            else
+            catch (...)
             {
-                ctx.thread.join();
+                // Only reachable on catastrophic reaper thread creation failure: never leave a
+                // joinable std::thread member to terminate during unwinding.
+                if (thread.joinable())
+                {
+                    thread.detach();
+                }
             }
         }
+        else
+        {
+            try
+            {
+                thread.join();
+            }
+            catch (...)
+            {}
+        }
     }
+}
+
+bool IOServicePool::isPoolThread(std::thread::id id) const noexcept
+{
+    return std::ranges::binary_search(m_threadIds, id);
 }
 
 std::shared_ptr<IOServicePool::IOService>& IOServicePool::getIOService()

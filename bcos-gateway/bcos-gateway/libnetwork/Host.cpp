@@ -21,6 +21,7 @@
 #include "bcos-gateway/libnetwork/Session.h"
 #include "bcos-gateway/libnetwork/SocketFace.h"
 #include "bcos-utilities/IOServicePool.h"
+#include <bcos-task/Deadline.h>
 #include <bcos-task/Wait.h>
 #include <bcos-utilities/BoostLog.h>
 #include <bcos-utilities/LogStream.h>
@@ -33,6 +34,11 @@
 #include <memory>
 #include <set>
 #include <utility>
+
+// windows.h defines ERROR as 0; keep BCOS_LOG(ERROR) valid under Unity builds (see Worker.cpp).
+#ifdef ERROR
+#undef ERROR
+#endif
 
 
 using namespace bcos;
@@ -105,33 +111,45 @@ std::shared_ptr<void> Host::acquireHandshakeSlotGuard()
  * information)
  * @attention: this function is called repeatedly
  */
-void Host::startAccept(boost::system::error_code /*boost_error*/)
+void Host::startAccept()
 {
     /// accept the connection
-    if (m_run)
+    if (running())
     {
         HOST_LOG(INFO) << LOG_DESC("P2P StartAccept") << LOG_KV("Host", m_listenHost) << ":"
                        << m_listenPort;
-        // fire-and-forget: the detached task owns the coroutine chain; acceptLoop() exits when
-        // Host::stop() clears m_run and cancels the acceptor. Arm the exit latch BEFORE launching
-        // so stop() can never miss a started loop (see Host::stop).
+        // fire-and-forget: the detached task owns the coroutine chain. Arm exit latch BEFORE
+        // launching (under x_acceptLifecycle) so stop() cannot miss a started loop.
         m_acceptLoopStarted.store(true, std::memory_order_release);
-        task::wait(acceptLoop());
+        try
+        {
+            task::wait(acceptLoop());
+        }
+        catch (...)
+        {
+            // Launch failed before acceptLoop ran: transition to Stopped (one-shot, never
+            // restartable), cancel accept channel so waiters wake, and satisfy the exit latch
+            // so stop() waiters return immediately instead of timing out.
+            m_state.store(State::Stopped, std::memory_order_release);
+            if (m_acceptChannel)
+            {
+                m_acceptChannel->cancel(std::make_exception_ptr(
+                    NetworkException(P2PExceptionType::Disconnect, "HostAcceptLaunchFailed")));
+            }
+            m_acceptLoopExitPromise.set_value();
+            HOST_LOG(ERROR) << LOG_DESC("accept loop launch failed")
+                            << LOG_KV("what", boost::current_exception_diagnostic_information());
+        }
     }
 }
 
 task::Task<void> Host::acceptLoop()
 {
-    // The frame holds the Host alive for the whole accept loop. This deliberately extends the old
-    // lifetime (the accept handler held a raw this): the loop only exits after Host::stop()
-    // cancels the acceptor, so a pending async_accept can never fire on a destroyed Host.
+    // Frame holds a strong Host reference until stop() cancels the acceptor, so a pending
+    // async_accept can never fire on a destroyed Host. Runs at most once per Host instance.
     auto self = shared_from_this();
-    // The try/catch lives INSIDE the while loop: this loop is the only thing that re-arms
-    // async_accept, so an exception escaping it (newSocket allocation, remoteEndpoint, or the
-    // coroutine-frame allocation inside task::wait(serverHandshake(...))) would permanently stop
-    // inbound connection acceptance while the node keeps running and reports itself healthy. A
-    // failed iteration must be survivable, so each one is guarded and the loop continues.
-    while (m_run)
+    // Per-iteration try/catch: a transient failure must never permanently retire the accept loop.
+    while (running())
     {
         bool iterationFailed = false;
         try
@@ -141,8 +159,8 @@ task::Task<void> Host::acceptLoop()
             /// get the endpoint information of remote client after accept the connections
             auto endpoint = socket->remoteEndpoint();
             HOST_LOG(TRACE) << LOG_DESC("P2P Recv Connect, From=") << endpoint;
-            /// network accept failed
-            if (ec || !m_run)
+            /// network accept failed or Host stopped
+            if (ec || !running())
             {
                 // A REAL accept error (EMFILE/ENFILE — fd exhaustion arrives here as an
                 // error_code, not as a throw) must take the same retry backoff as a thrown
@@ -160,7 +178,7 @@ task::Task<void> Host::acceptLoop()
                 socket->close();
                 // NO continue here: a failed iteration must FALL THROUGH to the retry backoff
                 // below (an early continue would skip it and leave iterationFailed dead).
-                // Shutdown is unaffected — !m_run with no ec leaves iterationFailed false, so
+                // Shutdown is unaffected — !running() with no ec leaves iterationFailed false, so
                 // the while condition exits without the delay.
             }
             else
@@ -221,56 +239,33 @@ task::Task<void> Host::acceptLoop()
             HOST_LOG(ERROR) << LOG_DESC("accept iteration exception")
                             << LOG_KV("what", boost::current_exception_diagnostic_information());
         }
-        // Give a failed iteration a suspension point before retrying. Two failure shapes land
-        // here: a throw (newSocket() allocation — the canonical cause is fd exhaustion —,
-        // remoteEndpoint, or the frame allocation inside task::wait(serverHandshake(...))) never
-        // reached the accept co_await, so falling straight through would spin synchronously; and
-        // a real accept error_code (EMFILE/ENFILE, marked above) would re-fail identically on the
-        // next async_accept because the pending connection stays in the listen backlog. Both
-        // would starve the acceptor's io_context thread — the shared resolver and the session
-        // sockets live on it. A short timer turns a persistent failure into a slow retry loop
-        // instead of a livelock. (co_await is not permitted inside a catch handler, so the delay
-        // lives after the try/catch, reached only on a failed iteration.)
-        // The timer MUST be armed on the acceptor's own executor (newAcceptorTimer), not on a
-        // round-robin pool context: co_await resumes the loop on the timer's thread, and only
-        // the acceptor's single io_context thread serializes the next while (m_run) re-check and
-        // async_accept re-arm against the cancelAcceptor() that Host::stop() posts to that same
-        // context. Resuming on a foreign pool thread would reopen the check-then-act window —
-        // stop()'s cancel could land between the m_run read and the re-arm, be consumed by a
-        // acceptor with nothing pending, and leave a fresh async_accept that never completes,
-        // making the Host immortal (see the m_run contract in Host.h) — and would race the
-        // posted cancel() on the acceptor object itself ("Shared objects: Unsafe").
+        // Back off failed iterations (outside catch handlers since co_await is not allowed in a
+        // catch block) on the ACCEPTOR's own io_context so the next running() re-check and
+        // async_accept re-arm stay on that single executor thread, serialized with stop()'s
+        // cancelAcceptor post.
         if (iterationFailed)
         {
-            // Guard the retry itself: newAcceptorTimer / async_wait run OUTSIDE the iteration's
-            // try above, so a throw here (timer allocation, initiation failure rethrown by
-            // await_resume) would escape acceptLoop entirely and permanently stop inbound
-            // acceptance while m_run stays true. Log and let the while loop retry.
             try
             {
-                auto retryTimer = m_asioInterface->newAcceptorTimer(ACCEPT_RETRY_INTERVAL_MS);
-                co_await task::makeFireAwaitable<boost::system::error_code>(
-                    [&retryTimer](auto handler) { retryTimer.async_wait(std::move(handler)); },
-                    boost::asio::error::operation_aborted);
+                (void)co_await task::awaitableSleep(
+                    m_asioInterface->acceptorIOContext(), ACCEPT_RETRY_INTERVAL_MS);
             }
             catch (...)
             {
-                HOST_LOG(ERROR) << LOG_DESC("accept retry timer exception")
+                HOST_LOG(ERROR) << LOG_DESC("accept retry sleep exception")
                                 << LOG_KV(
                                        "what", boost::current_exception_diagnostic_information());
             }
         }
     }
-    // Satisfy the stop() exit latch (see Host::stop): the loop has returned, so its frame's
-    // strong Host reference is about to go away. The frame-destroy rescue path never reaches
-    // here — that is precisely the case stop()'s bounded wait exists to diagnose.
+    // Satisfy the single exit latch before frame teardown releases its strong Host reference.
     try
     {
-        m_acceptLoopExit.set_value();
+        m_acceptLoopExitPromise.set_value();
     }
     catch (...)
     {
-        // a second acceptLoop after a Host restart finds the promise already satisfied
+        // promise already satisfied (e.g. launch-failure cleanup); nothing left to signal
     }
 }
 
@@ -312,6 +307,11 @@ task::Task<void> Host::serverHandshake(
         auto [handshakeError] =
             co_await m_asioInterface->awaitableHandshake(socket, ba::ssl::stream_base::server);
         handshakeTimer->cancel();
+        if (!running())
+        {
+            socket->close();
+            co_return;
+        }
         handshakeServer(handshakeError, endpointPublicKey, socket);
     }
     catch (...)
@@ -582,7 +582,9 @@ void Host::handshakeServer(const boost::system::error_code& error,
         socket->close();
         return;
     }
-    if (m_run)
+    // Host never restarts: state != Running permanently rejects late handshakes after stop().
+    // m_acceptChannel is immutable for the whole Host lifetime -> lock-free read, no data race.
+    if (running())
     {
         /// node info splitted with #
         /// format: {nodeId}{#}{agencyName}{#}{nodeName}
@@ -597,25 +599,14 @@ void Host::handshakeServer(const boost::system::error_code& error,
         {
             return;
         }
-        // inbound (accepted) connections have no awaiting connect() coroutine to receive the
-        // session, so deliver it to the registered connection handler — posted to the socket's
-        // io_context so the handler runs off the accept path
-        auto weakHost = weak_from_this();
-        boost::asio::post(socket->ioService(), [weakHost, session = std::move(session), info]() {
-            auto host = weakHost.lock();
-            if (!host)
-            {
-                return;
-            }
-            if (host->m_connectionHandler)
-            {
-                host->m_connectionHandler(NetworkException(0, ""), info, session);
-            }
-            else
-            {
-                HOST_LOG(WARNING) << LOG_DESC("No connectionHandler, new connection may lost");
-            }
-        });
+        AcceptedConnection accepted{info, std::move(session)};
+        auto acceptChannel = m_acceptChannel;
+        if (!running() || !acceptChannel || !acceptChannel->push(accepted))
+        {
+            HOST_LOG(WARNING) << LOG_DESC("accept queue full, reject connection")
+                              << LOG_KV("endpoint", socket->nodeIPEndpoint());
+            accepted.session->disconnect(TooManyPeers);
+        }
     }
 }
 
@@ -785,14 +776,18 @@ std::shared_ptr<SessionFace> Host::startPeerSession(
  */
 void Host::start()
 {
-    /// if the p2p network has been stoped, then stop related service
-    if (!haveNetwork())
+    // One-shot lifecycle: Created -> Running once; repeated start or start after stop (or after a
+    // failed startAccept launch) is a permanent no-op. Lock held through startAccept() so stop()
+    // cannot interleave before the first async_accept is armed (acceptLoop never takes the lock).
+    std::lock_guard lifecycleLock(x_acceptLifecycle);
+    State expected = State::Created;
+    if (!m_state.compare_exchange_strong(expected, State::Running, std::memory_order_acq_rel))
     {
-        m_run = true;
-        if (m_asioInterface->acceptor() != nullptr)
-        {
-            startAccept();
-        }
+        return;
+    }
+    if (m_asioInterface->acceptor() != nullptr)
+    {
+        startAccept();
     }
 }
 
@@ -803,7 +798,7 @@ void Host::start()
 task::Task<std::tuple<NetworkException, P2PInfo, std::shared_ptr<SessionFace>>> Host::connect(
     NodeIPEndpoint _nodeIPEndpoint)
 {
-    if (!m_run)
+    if (!running())
     {
         co_return std::make_tuple(
             NetworkException(0, ""), P2PInfo{}, std::shared_ptr<SessionFace>());
@@ -943,7 +938,7 @@ std::tuple<NetworkException, P2PInfo, std::shared_ptr<SessionFace>> Host::handsh
             std::shared_ptr<SessionFace>());
     }
 
-    if (m_run)
+    if (running())
     {
         P2PInfo info;
         obtainNodeInfo(info, nodeInfo);
@@ -964,55 +959,49 @@ std::tuple<NetworkException, P2PInfo, std::shared_ptr<SessionFace>> Host::handsh
 /// stop the network and worker thread
 void Host::stop()
 {
-    // ignore if already stopped/stopping
-    if (!m_run)
+    bool initiated = false;
+    std::shared_ptr<task::Channel<AcceptedConnection>> acceptChannel;
     {
-        return;
+        std::lock_guard lifecycleLock(x_acceptLifecycle);
+        initiated = (m_state.exchange(State::Stopped, std::memory_order_acq_rel) != State::Stopped);
+        if (initiated)
+        {
+            acceptChannel = m_acceptChannel;
+        }
     }
-    // signal run() to prepare for shutdown and reset m_timer
-    m_run = false;
+    if (initiated && acceptChannel)
+    {
+        acceptChannel->cancel(
+            std::make_exception_ptr(NetworkException(P2PExceptionType::Disconnect, "HostStopped")));
+    }
     // Cancel the acceptor so the accept loop's pending async_accept completes with
     // operation_aborted: acceptLoop's coroutine frame holds a strong reference to this Host, and
-    // only the completed accept lets the loop observe m_run == false and exit, releasing it.
+    // only the completed accept lets the loop observe stop and exit, releasing it.
     // Posted to the acceptor's io_context (asio objects are not thread-safe, and stop() runs off
     // the pool thread); the ASIOInterface copy keeps the acceptor alive until the cancel runs.
-    if (auto asioInterface = m_asioInterface; asioInterface && asioInterface->acceptor() != nullptr)
+    if (initiated && m_asioInterface && m_asioInterface->acceptor())
     {
         try
         {
-            // evaluate the executor BEFORE the move below: the evaluation order of post()'s
-            // arguments is unspecified, so moving asioInterface into the lambda first would leave
-            // a null shared_ptr for the acceptor() call
-            auto executor = asioInterface->acceptor()->get_executor();
-            boost::asio::post(executor,
-                [asioInterface = std::move(asioInterface)]() { asioInterface->cancelAcceptor(); });
+            auto asio = m_asioInterface;
+            auto executor = asio->acceptor()->get_executor();
+            boost::asio::post(executor, [asio]() { asio->cancelAcceptor(); });
         }
         catch (...)
         {
-            // stop() also runs from ~Host, which must not throw. A lost cancel is NOT
-            // self-healing: the accept loop's coroutine frame holds this Host (and with it the
-            // ASIOInterface and the acceptor) alive, so "acceptor destruction" can never end the
-            // loop from the outside — only the NEXT completed accept lets the loop observe
-            // m_run == false and exit. With no inbound connection, a Host whose cancel was lost
-            // here stays alive until stop() is retried. The bounded wait below is what makes
-            // this diagnosable instead of silent.
+            // stop() runs from ~Host (noexcept); bounded wait below diagnoses a lost cancel.
             HOST_LOG(WARNING) << LOG_DESC("cancel acceptor on stop failed")
                               << LOG_KV("what", boost::current_exception_diagnostic_information());
         }
     }
-    // Bounded wait for the accept loop to exit (see the latch contract in Host.h): the loop's
-    // frame holds a strong Host reference, so a lost cancel above — or an acceptor io_context
-    // that was already stopped/drained before the post — would otherwise leak the whole Host
-    // graph silently. After a successful cancel the loop exits within one event-loop turn (plus
-    // at most one ACCEPT_RETRY_INTERVAL_MS backoff), so 10s is generous; a timeout means the
-    // cancel never landed and this Host will outlive its teardown. Callers run stop() off the
-    // pool threads (Service::stop / ~Host on the shutdown path), so waiting here cannot block
-    // the acceptor's io_context thread the loop needs to exit.
-    if (m_acceptLoopStarted.load(std::memory_order_acquire))
+    // Bounded wait on the single shared_future (multi-waiter safe). NEVER block on an I/O pool
+    // thread: with 1 worker on the acceptor context, cancelAcceptor is queued behind this thread.
+    if (m_acceptLoopStarted.load(std::memory_order_acquire) &&
+        !(m_asioInterface && m_asioInterface->isIoPoolThread()))
     {
         try
         {
-            if (m_acceptLoopExit.get_future().wait_for(std::chrono::seconds(10)) !=
+            if (m_acceptLoopExitFuture.wait_for(std::chrono::seconds(10)) !=
                 std::future_status::ready)
             {
                 HOST_LOG(ERROR) << LOG_DESC(
@@ -1028,20 +1017,48 @@ void Host::stop()
         }
     }
     // FIB-186 (vector D): the dedicated teardown executor is deliberately NOT stopped here.
-    // Clearing m_run above is what stops work arriving: Session::drop() checks haveNetwork() and
+    // Moving to Stopped above is what stops work arriving: Session::drop() checks haveNetwork() and
     // runs the teardown notification inline once it is false, so nothing new is enqueued after this
     // point. The executor is stopped and joined by ~IOServicePool when the Host is destroyed -- the
     // same io_context::stop() + join that the ThreadPool::stop() this replaces performed, so the
     // "no teardown notification outlives the Host" guarantee is unchanged. Stopping it here instead
-    // would leave a live Host holding a dead executor, and any drop() racing the m_run store would
+    // would leave a live Host holding a dead executor, and any drop() racing the state store would
     // silently lose its disconnect notification.
 }
+std::shared_ptr<task::Channel<bcos::gateway::Host::AcceptedConnection>>
+bcos::gateway::Host::makeAcceptChannel()
+{
+    // Poster schedules consumer wakes on the shared pool while available (inline fallback when
+    // pool is gone), captures only weak ASIOInterface (never raw Host this) and never runs the
+    // consumer coroutine inline on push/cancel.
+    return std::make_shared<task::Channel<AcceptedConnection>>(
+        [weakAsio = std::weak_ptr<ASIOInterface>(m_asioInterface)](std::function<void()> wake) {
+            if (auto asio = weakAsio.lock())
+            {
+                try
+                {
+                    asio->post(std::move(wake));
+                    return;
+                }
+                catch (...)
+                {}
+            }
+            if (wake)
+            {
+                wake();
+            }
+        },
+        MAX_ACCEPT_QUEUE_SIZE);
+}
+
 bcos::gateway::Host::Host(bcos::crypto::Hash::Ptr _hash,
     std::shared_ptr<ASIOInterface> _asioInterface, std::shared_ptr<SessionFactory> _sessionFactory)
   : m_hashImpl(std::move(_hash)),
     m_asioInterface(std::move(_asioInterface)),
     m_sessionFactory(std::move(_sessionFactory))
 {
+    m_acceptChannel = makeAcceptChannel();
+    m_acceptLoopExitFuture = m_acceptLoopExitPromise.get_future().share();
     // FIB-186 (vector D): a single dedicated thread for session-teardown notifications, off the
     // shared IOServicePool that carries inbound-message delivery. See postTeardown / Host.h.
     // A one-worker IOServicePool is the direct replacement for the ThreadPool("p2pTeardown", 1)
@@ -1058,10 +1075,10 @@ void bcos::gateway::Host::postTeardown(std::function<void()> f)
 bcos::gateway::Host::~Host()
 {
     // The accept loop's coroutine frame holds a strong Host reference, so reaching ~Host with
-    // m_run still set means the loop was never started — a started-but-never-stopped Host simply
-    // never gets here (see the stop() contract on the class comment). Flag the missing stop()
-    // rather than letting it pass silently.
-    if (m_run)
+    // Running state still set means the loop was never started — a started-but-never-stopped Host
+    // simply never gets here (see the stop() contract on the class comment). Flag the missing
+    // stop() rather than letting it pass silently.
+    if (running())
     {
         HOST_LOG(WARNING) << LOG_DESC("Host destroyed without stop()");
     }
@@ -1081,7 +1098,7 @@ uint16_t bcos::gateway::Host::listenPort() const
 }
 bool bcos::gateway::Host::haveNetwork() const
 {
-    return m_run;
+    return running();
 }
 std::string bcos::gateway::Host::listenHost() const
 {
@@ -1092,17 +1109,13 @@ void bcos::gateway::Host::setHostPort(std::string host, uint16_t port)
     m_listenHost = std::move(host);
     m_listenPort = port;
 }
-std::function<void(NetworkException, P2PInfo const&, std::shared_ptr<SessionFace>)>
-bcos::gateway::Host::connectionHandler() const
+bcos::task::Task<bcos::gateway::Host::AcceptedConnection> bcos::gateway::Host::acceptSession()
 {
-    return m_connectionHandler;
+    // m_acceptChannel is created once in constructor and never reassigned by Host start/stop.
+    auto acceptChannel = m_acceptChannel;
+    co_return co_await acceptChannel->recv();
 }
-void bcos::gateway::Host::setConnectionHandler(
-    std::function<void(NetworkException, P2PInfo const&, std::shared_ptr<SessionFace>)>
-        connectionHandler)
-{
-    m_connectionHandler = std::move(connectionHandler);
-}
+
 std::function<bool(X509* x509, std::string& pubHex)> bcos::gateway::Host::sslContextPubHandler()
 {
     return m_sslContextPubHandler;

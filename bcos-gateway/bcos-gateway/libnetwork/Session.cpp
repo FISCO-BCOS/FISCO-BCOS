@@ -36,6 +36,11 @@
 #include <utility>
 #include <variant>
 
+// windows.h defines ERROR as 0; keep BCOS_LOG(ERROR) valid under Unity builds (see Worker.cpp).
+#ifdef ERROR
+#undef ERROR
+#endif
+
 using namespace bcos;
 using namespace bcos::gateway;
 
@@ -57,8 +62,10 @@ Session::Session(
     // specific small buffer.
     m_recvBuffer(_forceSize ? _recvBufferSize :
                               std::min<size_t>(_recvBufferSize, INITIAL_SESSION_RECV_BUFFER_SIZE)),
+    m_hostKeepAlive(server.weak_from_this().lock()),
     m_server(server),
     m_socket(std::move(socket)),
+    m_inboundSendCancel(std::make_shared<InboundChannel::SendCancelState>()),
     m_sessionCallbackManager(server.sessionCallbackManager()),
     m_idleCheckTimer(
         std::make_shared<Timer>(m_socket->ioService(), m_idleTimeInterval, "idleChecker"))
@@ -100,7 +107,7 @@ bool Session::active() const
 
 bool Session::active(Host& server) const
 {
-    return m_active && server.haveNetwork() && m_socket && m_socket->isConnected();
+    return running() && server.haveNetwork() && m_socket && m_socket->isConnected();
 }
 
 static task::Task<boost::system::error_code> send(
@@ -200,11 +207,11 @@ void Session::write()
     // Launch the loop on the socket's own io thread, NOT synchronously on the caller's stack.
     // write() is reached from a sender's await_suspend (fastSendMessageWith/WithoutResponse via
     // send()): running writeLoop's first iteration there would let a shutdown race (Host::stop()
-    // clearing m_run between send()'s active() re-check and writeLoop's haveNetwork() check) call
-    // drop(TCPError) on that stack, and drop()'s inline drain would invoke the just-queued
-    // payload's callback — resuming the very coroutine whose await_suspend is still running
-    // (undefined behaviour; await_resume's throw could even destroy the frame await_suspend is
-    // standing on). With the launch posted, every settlement inside writeLoop — including the
+    // moving Host to Stopped between send()'s active() re-check and writeLoop's haveNetwork()
+    // check) call drop(TCPError) on that stack, and drop()'s inline drain would invoke the
+    // just-queued payload's callback — resuming the very coroutine whose await_suspend is still
+    // running (undefined behaviour; await_resume's throw could even destroy the frame await_suspend
+    // is standing on). With the launch posted, every settlement inside writeLoop — including the
     // drop() it may trigger and failBatch's inline branch — runs on an io thread, so no callback
     // can land on a sender's own stack. Cost is one post per write-loop start; the loop already
     // suspends into awaitableWrite, so steady-state cost is unchanged.
@@ -405,40 +412,24 @@ task::Task<void> Session::writeLoop()
 
 void Session::drop(DisconnectReason _reason)
 {
-    // FIB-97-new: idempotency guard — only the first caller (wins the CAS) proceeds
-    // with the actual teardown; all subsequent or concurrent calls are no-ops.
-    bool expected = false;
-    if (!m_dropped.compare_exchange_strong(
-            expected, true, std::memory_order_acq_rel, std::memory_order_acquire))
+    // Keep Session alive across cancellation/teardown callbacks that may inline-resume readLoop.
+    auto selfKeepAlive = weak_from_this().lock();
+    // Capture m_socket BEFORE publishing Closed via exchange: once active() turns false a caller
+    // may invoke setSocket(nullptr), and sequencing this read before the release exchange (with
+    // active()'s acquire load) keeps that non-atomic shared_ptr write ordered after this read.
+    auto socket = m_socket;
+    // One atomic transition replaces the m_dropped CAS + m_active store: only the first drop()
+    // from Created or Running proceeds, and start() can never leave Closed afterwards.
+    if (m_state.exchange(State::Closed, std::memory_order_acq_rel) == State::Closed)
     {
         return;
     }
+    // Wake and unregister any send parked on the shared inbound channel, so a full global queue
+    // cannot pin this dropped session (and its host session-cap slot).
+    m_inboundSendCancel->cancel();
 
-    // Capture m_socket into a local shared_ptr BEFORE setting m_active = false.
-    // The test thread may call setSocket(nullptr) as soon as active() returns false,
-    // which creates a data race on m_socket.  Using a local copy guarantees we
-    // hold a valid reference for the entire teardown sequence.
-    auto socket = m_socket;
-
-    m_active = false;
-
-    // Fail any queued zero-copy sends: their completion callbacks resume suspended coroutine
-    // chains (fastSendMessageWithoutResponse). Without this, a session that disappears before the
-    // write completes would leak the whole task::wait chain — including the strong refs to the
-    // session/socket/service it captured (a broadcast fan-out multiplies this by the peer count).
-    // In-flight writes (the write loop's current batch) are covered by the write loop
-    // (Session::writeLoop), which invokes their callbacks with the error when the socket close
-    // cancels the write.
-    // Also covers Session::write()'s early returns: they call drop(TCPError) right after the
-    // payload has been pushed into m_writeQueue.
-    //
-    // FIB-185 (review): complete these callbacks OFF the caller's stack whenever an executor is
-    // available. writeLoop never runs on a sender's stack anymore (Session::write() posts its
-    // launch), but drop() remains reachable from arbitrary caller stacks — including write()'s
-    // launch-failure catch, which can still sit inside a sender's await_suspend — so calling the
-    // callback inline here could resume a coroutine from inside its own await_suspend. postCallback
-    // posts to the shared pool and falls back to inline only when the host is already gone — the
-    // same shape as the notifyDisconnect / closeSocket branches below.
+    // Fail queued zero-copy sends via postCallback (off caller's stack; pool kept alive by
+    // Session's Host keepalive). In-flight writeLoop batch callbacks are settled by writeLoop.
     Payload payload;
     while (m_writeQueue.try_pop(payload))
     {
@@ -493,7 +484,6 @@ void Session::drop(DisconnectReason _reason)
         errorCode = P2PExceptionType::DuplicateSession;
         errorMsg = "DuplicateSession";
     }
-
     // Guard against null socket (e.g. test sets it to nullptr before destructor)
     if (!socket)
     {
@@ -504,44 +494,31 @@ void Session::drop(DisconnectReason _reason)
                        << LOG_KV("this", this) << LOG_KV("reason", reasonOf(_reason))
                        << LOG_KV("endpoint", socket->nodeIPEndpoint());
 
-    if (m_messageHandler)
+    if (m_closeHandler)
     {
         // FIB-186 (vector D): run the teardown notification on the dedicated teardown executor, NOT
-        // the shared IOServicePool. This handler drives Service::onMessage's error path ->
-        // onDisconnect -> onRemoveNodeIDs -> syncLatestNodeIDList; running it on the same reactor
-        // that carries inbound message delivery let a persistent bulk-disconnect flood starve
-        // inter-validator message delivery and permanently halt consensus. postTeardown keeps it
-        // off the delivery reactor. Ordering vs message delivery is unchanged: onDisconnect already
-        // ran asynchronously and unordered relative to delivery.
-        auto notifyDisconnect = [self = weak_from_this(), errorCode,
-                                    errorMsg = std::move(errorMsg)]() {
+        // the shared IOServicePool. This handler drives session teardown -> onDisconnect ->
+        // onRemoveNodeIDs -> syncLatestNodeIDList; running it on the same reactor that carries
+        // inbound message delivery let a persistent bulk-disconnect flood starve inter-validator
+        // message delivery and permanently halt consensus. postTeardown keeps it off the delivery
+        // reactor.
+        auto notifyDisconnect = [self = weak_from_this(), errorCode, errorMsg = std::move(errorMsg),
+                                    handler = m_closeHandler]() mutable {
             auto session = self.lock();
             if (!session)
             {
                 return;
             }
-            session->m_messageHandler(NetworkException(errorCode, errorMsg), session, Message{});
+            handler(NetworkException(errorCode, errorMsg), session);
         };
-        // Once haveNetwork() is false the Host is on its way out, so run the notification inline
-        // rather than handing it to an executor whose remaining lifetime we do not control here.
+        // Once haveNetwork() is false run the notification inline on the drop caller; Host's
+        // dedicated teardown pool stays alive while m_hostKeepAlive holds Host and is joined in
+        // ~IOServicePool. Service::stop() calls this without holding x_sessions.
         //
-        // NOTE, because the surrounding machinery changed under this fix: the teardown executor is
-        // deliberately NOT stopped by Host::stop() (see Host.cpp) -- it lives until ~Host -- and
-        // Host::stop() no longer stops the ASIO interface either, so the shared pool's threads are
-        // still running at this point. In practice this branch is currently unreachable during
-        // shutdown: Service::stop() calls Host::stop() first, which makes Session::active() false,
-        // and P2PSession::stop() only calls disconnect() on an active session. The reachable
-        // shutdown-time callers are socket error paths, which already run on the socket's own
-        // io_context.
-        //
-        // KNOWN HAZARD of this inline branch (recorded, not a reason to keep it): any caller that
-        // reaches drop() while holding x_sessions would self-deadlock here, because the inline
-        // notifyDisconnect re-enters Service::onDisconnect -> getP2PSessionByNodeId, which takes
-        // that same non-reentrant shared_mutex -- and Service::stop() does iterate sessions under
-        // it exclusively. No such caller exists today (see the reachability note above). Making
-        // this branch unconditionally async would remove the hazard outright, since the teardown
-        // thread never holds x_sessions; that is worth doing on its own, with the shutdown-path
-        // verification it deserves, rather than inside a merge.
+        // Re-entrancy note: notifyDisconnect invokes m_closeHandler -> Service::onSessionClosed ->
+        // onDisconnect, which takes x_sessions in shared and then exclusive mode. Callers must not
+        // hold x_sessions when calling drop() on this branch (Service::stop() collects sessions
+        // under x_sessions and releases it BEFORE stopping sessions).
         if (m_server.get().haveNetwork())
         {
             m_server.get().postTeardown(std::move(notifyDisconnect));
@@ -552,68 +529,34 @@ void Session::drop(DisconnectReason _reason)
         }
     }
 
-    // FIB-184: serialize the SSL/socket teardown onto the socket's own (single-threaded)
-    // io_context. drop() can be invoked from another thread (Service-layer teardown, duplicate-peer
-    // handling) while an async_read_some/async_write is still in flight on the socket's io_context
-    // thread. Running close()/async_shutdown inline on the caller thread would then touch the same
-    // ssl::stream concurrently with those handlers. Posting the teardown to the socket's io_context
-    // makes it run on the same single thread that services every read/write for this session —
-    // i.e. a per-session strand — so socket operations never overlap. The strong self capture keeps
-    // the session (and its socket) alive until the teardown runs.
-    //
-    // Shutdown path exception: Service::stop() calls Host::stop() BEFORE dropping sessions, and the
-    // shared IOServicePool is torn down shortly after by whoever owns it, so once the network is
-    // down a posted handler may never run — the socket would never be closed and the posted task
-    // would pin this session in a dead io_context queue. Close inline instead, matching the old
-    // synchronous teardown behaviour on shutdown.
-    //
-    // Do not read this as "the io_context threads are already joined": Host::stop() only clears
-    // m_run now (it no longer stops the ASIO interface), so the shared pool is still live here.
-    // What makes the inline close safe is the caller, not a quiesced pool — see the note on the
-    // teardown-notification branch above.
-    if (m_server.get().haveNetwork())
+    // Serialize close()+async_shutdown onto socket's own io_context regardless of haveNetwork().
+    // Lambda captures only socket (never Session/Host); ~IOServicePool drains queued jobs pre-stop.
+    try
     {
-        boost::asio::post(socket->ioService(),
-            [self = shared_from_this(), _reason]() { self->closeSocket(_reason); });
+        boost::asio::post(
+            socket->ioService(), [sock = socket, _reason, threshold = m_shutDownTimeThres]() {
+                closeSocket(sock, _reason, threshold);
+            });
     }
-    else
-    {
-        closeSocket(_reason);
-    }
+    catch (...)
+    {}
 }
 
-void Session::closeSocket(DisconnectReason _reason)
+void Session::closeSocket(
+    std::shared_ptr<SocketFace> socket, DisconnectReason _reason, uint64_t _shutDownTimeThres)
 {
-    // Take a local strong reference before touching the socket, for the same reason drop() does:
-    // a concurrent setSocket(nullptr) must not turn this into a null dereference mid-teardown.
-    auto socket = m_socket;
     if (!socket || !socket->isConnected())
     {
         return;
     }
     try
     {
-        if (_reason == DisconnectRequested || _reason == DuplicatePeer || _reason == ClientQuit ||
-            _reason == UserReason)
-        {
-            SESSION_LOG(DEBUG) << "[drop] closing remote " << socket->remoteEndpoint()
-                               << LOG_KV("reason", reasonOf(_reason))
-                               << LOG_KV("endpoint", socket->nodeIPEndpoint());
-        }
-        else
-        {
-            SESSION_LOG(DEBUG) << "[drop] closing remote " << socket->remoteEndpoint()
-                               << LOG_KV("reason", reasonOf(_reason))
-                               << LOG_KV("endpoint", socket->nodeIPEndpoint());
-        }
-
-        /// if get Host object failed, close the socket directly
-        if (socket->isConnected())
-        {
-            socket->close();
-        }
+        SESSION_LOG(DEBUG) << "[drop] closing remote " << socket->remoteEndpoint()
+                           << LOG_KV("reason", reasonOf(_reason))
+                           << LOG_KV("endpoint", socket->nodeIPEndpoint());
+        socket->close();
         auto shutdown_timer = std::make_shared<boost::asio::steady_timer>(
-            socket->ioService(), std::chrono::milliseconds(m_shutDownTimeThres));
+            socket->ioService(), std::chrono::milliseconds(_shutDownTimeThres));
         /// async wait for shutdown
         shutdown_timer->async_wait([socket](const boost::system::error_code& error) {
             /// drop operation has been aborted
@@ -695,75 +638,67 @@ bool Session::checkRead(boost::system::error_code _ec)
 }
 
 
-void Session::onMessage(NetworkException const& e, Message message)
+bool Session::isLocalResponse(const Message& _message) const
 {
-    m_server.get().asioInterface()->post(
-        [self = weak_from_this(), e, message = std::move(message)]() mutable {
-            try
+    return _message.isRespPacket() &&
+           (_message.dstP2PNodeID().empty() || _message.dstP2PNodeID() == m_hostInfo.p2pID ||
+               _message.dstP2PNodeID() == m_hostInfo.rawP2pID);
+}
+
+void Session::deliverLocalResponse(Message message)
+{
+    auto deliver = [self = weak_from_this(), message = std::move(message)]() mutable {
+        try
+        {
+            auto session = self.lock();
+            if (!session || !session->running() || !session->m_server.get().haveNetwork())
             {
-                auto session = self.lock();
-                if (!session)
-                {
-                    return;
-                }
-                // TODO: move the logic to Service for deal with the forwarding message
-                if (!message.dstP2PNodeID().empty() &&
-                    message.dstP2PNodeID() != session->m_hostInfo.p2pID &&
-                    message.dstP2PNodeID() != session->m_hostInfo.rawP2pID)
-                {
-                    session->m_messageHandler(e, session, std::move(message));
-                    return;
-                }
-                // in-activate session
-                if (!session->m_active || !session->m_server.get().haveNetwork())
-                {
-                    return;
-                }
-
-                if (!message.isRespPacket())
-                {
-                    session->m_messageHandler(e, session, std::move(message));
-                    return;
-                }
-
-                auto& callbackManager = session->sessionCallbackManager();
-                auto callbackPtr = callbackManager.getCallback(message.seq(), true);
-                // without callback, call default handler
-                if (!callbackPtr)
-                {
-                    SESSION_LOG(WARNING)
-                        << LOG_BADGE("onMessage")
-                        << LOG_DESC("callback not found, maybe the callback timeout")
-                        << LOG_KV("endpoint", session->nodeIPEndpoint())
-                        << LOG_KV("seq", message.seq()) << LOG_KV("resp", message.isRespPacket());
-                    return;
-                }
-                // erase on the session that REGISTERED the seq: the callback manager is
-                // host-shared, so a routed response can arrive on a different session than the
-                // request went out on — erasing here would miss the owner's bookkeeping
-                if (auto owner = callbackPtr->owner.lock())
-                {
-                    owner->removePendingResponseSeq(message.seq());
-                }
-
-                // with callback
-                if (callbackPtr->timeoutHandler)
-                {
-                    callbackPtr->timeoutHandler->cancel();
-                }
-                auto& callback = callbackPtr->callback;
-                if (!callback)
-                {
-                    return;
-                }
-                callback(e, std::move(message));
+                return;
             }
-            catch (std::exception const& e)
+
+            auto& callbackManager = session->sessionCallbackManager();
+            auto callbackPtr = callbackManager.getCallback(message.seq(), true);
+            if (!callbackPtr)
             {
-                SESSION_LOG(WARNING) << LOG_BADGE("onMessage") << LOG_DESC("onMessage exception")
-                                     << LOG_KV("msg", boost::diagnostic_information(e));
+                SESSION_LOG(WARNING)
+                    << LOG_BADGE("deliverLocalResponse")
+                    << LOG_DESC("callback not found, maybe the callback timeout")
+                    << LOG_KV("endpoint", session->nodeIPEndpoint()) << LOG_KV("seq", message.seq())
+                    << LOG_KV("resp", message.isRespPacket());
+                return;
             }
-        });
+            // erase on the session that REGISTERED the seq: the callback manager is
+            // host-shared, so a routed response can arrive on a different session than the
+            // request went out on — erasing here would miss the owner's bookkeeping
+            if (auto owner = callbackPtr->owner.lock())
+            {
+                owner->removePendingResponseSeq(message.seq());
+            }
+
+            if (callbackPtr->timeoutHandler)
+            {
+                callbackPtr->timeoutHandler->cancel();
+            }
+            auto& callback = callbackPtr->callback;
+            if (!callback)
+            {
+                return;
+            }
+            callback(NetworkException(P2PExceptionType::Success, "Success"), std::move(message));
+        }
+        catch (std::exception const& e)
+        {
+            SESSION_LOG(WARNING) << LOG_BADGE("deliverLocalResponse")
+                                 << LOG_DESC("callback exception")
+                                 << LOG_KV("what", boost::diagnostic_information(e));
+        }
+    };
+    try
+    {
+        m_server.get().asioInterface()->post(std::move(deliver));
+    }
+    catch (...)
+    {}
 }
 
 void Session::onTimeout(const boost::system::error_code& error, uint32_t seq)
@@ -790,7 +725,6 @@ void Session::checkNetworkStatus()
     try
     {
         auto now = utcSteadyTime();
-        // read idle
         if ((m_lastReadTime + m_idleTimeInterval) < now)
         {
             SESSION_LOG(WARNING) << LOG_DESC(
@@ -1137,16 +1071,14 @@ bcos::gateway::SessionCallbackManager& bcos::gateway::Session::sessionCallbackMa
 {
     return m_sessionCallbackManager;
 }
-const std::function<void(NetworkException, SessionFace::Ptr, Message)>&
-bcos::gateway::Session::messageHandler()
+void bcos::gateway::Session::setCloseHandler(
+    std::function<void(NetworkException, SessionFace::Ptr)> _handler)
 {
-    return m_messageHandler;
+    m_closeHandler = std::move(_handler);
 }
-void bcos::gateway::Session::setMessageHandler(
-    std::function<void(NetworkException, SessionFace::Ptr, Message)> messageHandler)
-
+void bcos::gateway::Session::setP2PSession(std::weak_ptr<P2PSession> _p2pSession)
 {
-    m_messageHandler = std::move(messageHandler);
+    m_p2pSession = std::move(_p2pSession);
 }
 void bcos::gateway::Session::setBeforeMessageHandler(
     std::function<std::optional<bcos::Error>(SessionFace&, const Message&, uint32_t)> handler)
@@ -1203,6 +1135,7 @@ std::shared_ptr<SessionFace> bcos::gateway::SessionFactory::createSession(
     std::shared_ptr<Session> session =
         std::make_shared<Session>(_socket, _server, m_sessionRecvBufferSize);
     session->setHostInfo(m_hostInfo);
+    session->m_inboundChannel = inboundChannel();
     session->setAllowMaxMsgSize(m_allowMaxMsgSize);
     session->setMaxReadDataSize(m_maxReadDataSize);
     session->setMaxSendDataSize(m_maxSendDataSize);
