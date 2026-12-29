@@ -45,6 +45,24 @@
 #include <utility>
 #include <vector>
 
+namespace bcos::ledger::mpt
+{
+struct MPTPrunerTestAccess
+{
+    template <class Backend>
+    static size_t bucketCount(MPTPruner<Backend> const& pruner)
+    {
+        return pruner.m_counts.bucket_count();
+    }
+
+    template <class Backend>
+    static size_t countSize(MPTPruner<Backend> const& pruner)
+    {
+        return pruner.m_counts.size();
+    }
+};
+}  // namespace bcos::ledger::mpt
+
 namespace bcos::ledger::mpt::test
 {
 
@@ -413,6 +431,81 @@ BOOST_AUTO_TEST_CASE(EmptyDeltaPassesSilently)
     BOOST_CHECK(!nodeRowExists(backend, h1));
     BOOST_CHECK_EQUAL(pruner.pendingCount(), 0U);
     BOOST_CHECK(!pruner.countOf(h1).has_value());  // entry erased with the deletion
+}
+
+// clang-format off
+BOOST_AUTO_TEST_CASE(ColdStartSingleKeyAndDeadlineChurn)
+// clang-format on
+{
+    // Cold-start without init(): m_counts is default-constructed (empty), exercising the
+    // single-new-key reserve path and subsequent deadline bucket churn / growing table.
+    auto makeWideHash = [](uint64_t seed) {
+        bcos::h256 h{};
+        for (int b = 0; b < 8; ++b)
+        {
+            h.data()[bcos::h256::SIZE - 1 - b] = static_cast<bcos::byte>((seed >> (b * 8)) & 0xFF);
+        }
+        return h;
+    };
+
+    PruneBackend backend;
+    Pruner pruner(backend, /*pruneWindow=*/4);
+
+    auto const h0 = makeWideHash(0x500001);
+    MPTDeltaLayer first;
+    first.refCountDeltas[h0] = 1;
+    first.newNodes[h0] = bcos::bytes{0x11};
+    commitPruneBlock(backend, pruner, 1, first);
+    BOOST_CHECK(pruner.countOf(h0) == std::optional<uint64_t>{1});
+    BOOST_CHECK_EQUAL(pruner.watermark(), 1);
+
+    std::map<bcos::h256, protocol::BlockNumber> liveBlocks;       // count 1
+    std::map<bcos::h256, protocol::BlockNumber> obsoletedBlocks;  // count 0, value = obs block
+    liveBlocks[h0] = 1;
+
+    for (bcos::protocol::BlockNumber block = 2; block <= 80; ++block)
+    {
+        MPTDeltaLayer delta;
+        int const newCount = 1 + static_cast<int>(block % 3);
+        for (int i = 0; i < newCount; ++i)
+        {
+            auto const h = makeWideHash(0x100000 + static_cast<uint64_t>(block) * 32 + i);
+            delta.refCountDeltas[h] = 1;
+            delta.newNodes[h] = bcos::bytes{0x22};
+            liveBlocks[h] = block;
+        }
+        int obsoletedNow = 0;
+        for (auto it = liveBlocks.begin(); it != liveBlocks.end() && obsoletedNow < newCount;)
+        {
+            auto const h = it->first;
+            delta.refCountDeltas[h] = -1;
+            delta.obsoletedNodes.insert(h);
+            obsoletedBlocks[h] = block;
+            it = liveBlocks.erase(it);
+            ++obsoletedNow;
+        }
+
+        commitPruneBlock(backend, pruner, block, delta);
+        BOOST_CHECK_EQUAL(pruner.watermark(), block);
+
+        for (auto const& [h, created] : liveBlocks)
+        {
+            (void)created;
+            BOOST_CHECK(pruner.countOf(h) == std::optional<uint64_t>{1});
+        }
+        for (auto const& [h, obsBlock] : obsoletedBlocks)
+        {
+            if (block >= obsBlock + 4)
+            {
+                BOOST_CHECK(!pruner.countOf(h).has_value());
+            }
+            else
+            {
+                BOOST_CHECK(pruner.countOf(h) == std::optional<uint64_t>{0});
+                BOOST_CHECK(pruner.deadlineOf(h) == std::optional<uint64_t>{obsBlock + 4});
+            }
+        }
+    }
 }
 
 BOOST_AUTO_TEST_CASE(SummaryLogIntervalFloorsAtHundred)
@@ -1790,6 +1883,98 @@ BOOST_AUTO_TEST_CASE(NewNodesGuardKeepsQueueEntryForRecheck)
     BOOST_CHECK_EQUAL(pruner.pendingCount(), 0U);
 }
 
+BOOST_AUTO_TEST_CASE(GeometricReserveMultiDoublingGrowthAndRebuildKeepsOnCommitStable)
+{
+    auto makeHashSeed = [](uint64_t seed) {
+        bcos::h256 h{};
+        for (int b = 0; b < 8; ++b)
+        {
+            h.data()[bcos::h256::SIZE - 1 - b] = static_cast<bcos::byte>((seed >> (b * 8)) & 0xFF);
+        }
+        return h;
+    };
+    auto runGrowthBlocks = [makeHashSeed](PruneBackend& backend, Pruner& pruner,
+                               protocol::BlockNumber from, protocol::BlockNumber to,
+                               uint64_t perBlock, uint64_t& keyCursor, int& prepareBucketChanges) {
+        for (protocol::BlockNumber block = from; block <= to; ++block)
+        {
+            MPTDeltaLayer delta;
+            for (uint64_t i = 0; i < perBlock; ++i)
+            {
+                auto const h = makeHashSeed(++keyCursor);
+                delta.refCountDeltas[h] = 1;
+                delta.newNodes[h] = bcos::bytes{0x33};
+            }
+            auto bucketsBefore = MPTPrunerTestAccess::bucketCount(pruner);
+            auto batch = bcos::task::syncWait(pruner.coPreparePruneRows(block, delta));
+            if (!batch.deletions.empty())
+            {
+                bcos::task::syncWait(
+                    bcos::storage2::removeSome(backend, std::move(batch.deletions)));
+            }
+            auto bucketsAfterPrepare = MPTPrunerTestAccess::bucketCount(pruner);
+            if (bucketsAfterPrepare != bucketsBefore)
+            {
+                ++prepareBucketChanges;
+            }
+            pruner.onCommit(block, delta);
+            // Every commit's onCommit must leave m_counts bucket count unchanged (no rehash).
+            BOOST_CHECK_EQUAL(MPTPrunerTestAccess::bucketCount(pruner), bucketsAfterPrepare);
+        }
+    };
+
+    // Part 1: sustained net growth past 9,000 entries (crosses initial 1024 and multiple
+    // doublings 2048/4096/8192): onCommit never rehashes and total prepare bucket changes stay
+    // logarithmic (geometric reserve) rather than one per block.
+    PruneBackend backend;
+    Pruner pruner(backend, /*pruneWindow=*/4);
+    uint64_t keyCursor = 0x10000000;
+    int prepareBucketChanges = 0;
+    runGrowthBlocks(backend, pruner, 1, 120, 80, keyCursor, prepareBucketChanges);
+    BOOST_CHECK_EQUAL(MPTPrunerTestAccess::countSize(pruner), 9600U);
+    BOOST_CHECK(prepareBucketChanges <= 20);
+
+    // Part 2: real account trie chain (>1,024 nodes) rebuilt via init() after rollback/restart,
+    // followed by continued growth commits that also never rehash inside onCommit.
+    PruneBackend trieBackend;
+    BackendNodeStorage nodes(trieBackend);
+    writeMptActivation(trieBackend, /*activation=*/0);
+    Pruner livePruner(trieBackend, /*pruneWindow=*/4);
+    std::map<bcos::Address, Account> accounts;
+    std::map<bcos::protocol::BlockNumber, bcos::h256> roots;
+    bcos::h256 root = emptyRootHash();
+    uint64_t addressSeed = 1;
+    for (protocol::BlockNumber block = 1; block <= 24; ++block)
+    {
+        std::map<bcos::Address, std::optional<Account>> changes;
+        for (int i = 0; i < 80; ++i)
+        {
+            bcos::Address addr{};
+            addr.data()[0] = 0x5A;
+            addr.data()[17] = static_cast<bcos::byte>((addressSeed >> 16) & 0xFF);
+            addr.data()[18] = static_cast<bcos::byte>((addressSeed >> 8) & 0xFF);
+            addr.data()[19] = static_cast<bcos::byte>(addressSeed & 0xFF);
+            ++addressSeed;
+            changes[addr] = makePruneAccount(0, 100);
+        }
+        auto const delta =
+            commitAccountBlock(trieBackend, nodes, livePruner, accounts, root, changes, block);
+        root = delta.stateRoot;
+        roots[block] = root;
+    }
+
+    Pruner rebuilt(trieBackend, /*pruneWindow=*/4);
+    bcos::task::syncWait(rebuilt.init(24, /*executorVersion=*/0, rootLookupOf(roots),
+        /*sweepGarbage=*/false));
+    BOOST_CHECK_GT(MPTPrunerTestAccess::countSize(rebuilt), 1024U);
+    BOOST_CHECK(MPTPrunerTestAccess::bucketCount(rebuilt) > 0U);
+
+    int rebuildBucketChanges = 0;
+    uint64_t rebuildCursor = 0x20000000;
+    runGrowthBlocks(trieBackend, rebuilt, 25, 44, 60, rebuildCursor, rebuildBucketChanges);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
+
 
 }  // namespace bcos::ledger::mpt::test

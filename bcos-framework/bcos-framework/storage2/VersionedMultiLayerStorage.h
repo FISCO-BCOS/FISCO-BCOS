@@ -16,6 +16,7 @@
 #pragma once
 
 #include "MultiLayerStorage.h"
+#include "StorageTreeErrors.h"
 #include <algorithm>
 #include <concepts>
 #include <cstdint>
@@ -23,6 +24,7 @@
 #include <mutex>
 #include <optional>
 #include <semaphore>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -30,12 +32,6 @@
 
 namespace bcos::storage2
 {
-DERIVE_BCOS_EXCEPTION(UnknownStorageNodeError);
-DERIVE_BCOS_EXCEPTION(StorageNodeConflictError);
-DERIVE_BCOS_EXCEPTION(StaleStorageParentError);
-DERIVE_BCOS_EXCEPTION(InvalidStorageFinalizationError);
-DERIVE_BCOS_EXCEPTION(StorageTreeInitializedError);
-
 template <class MutableStorageType, class CachedStorage, class BackendStorage>
     requires MutableStorageType::withLogicalDeletion &&
              CheckpointStorage<std::remove_reference_t<BackendStorage>,
@@ -58,6 +54,16 @@ public:
         NodeId parent;
         uint64_t parentGeneration;
         ViewType view;
+    };
+
+    struct ViewSnapshot
+    {
+        ViewType view;
+        NodeId root;
+        uint64_t generation;
+        // False before one-time root bootstrap/rollback: root holds the placeholder m_finalized
+        // and callers must not compare it against a backend block hash.
+        bool rootInitialized;
     };
 
     struct FinalizationReport
@@ -107,6 +113,8 @@ private:
     };
 
     NodeId m_finalized{};
+    // Once true, the finalized root is never re-bootstrapped by initializeFinalized().
+    bool m_rootEstablished = false;
     uint64_t m_generation = 0;
     NodeMap m_nodes;
     ChildrenMap m_children;
@@ -131,24 +139,86 @@ public:
         m_preFinalizeView.reset();
     }
 
-    void initializeFinalized(const NodeId& id)
+    /// One-time bootstrap: publishes the root only when none has been established yet and no
+    /// candidates are attached. Returns the new generation on success, or nullopt when a root
+    /// was already established. Never replaces an existing root.
+    std::optional<uint64_t> tryInitializeFinalized(const NodeId& id)
     {
         FinalizationGuard finalizeGuard(m_finalizeSemaphore);
         std::unique_lock treeLock(m_treeMutex);
-        if (m_finalized == id)
+        if (m_rootEstablished)
         {
-            return;
+            return std::nullopt;
         }
         if (!m_nodes.empty())
         {
             BOOST_THROW_EXCEPTION(StorageTreeInitializedError{});
         }
         m_finalized = id;
+        m_rootEstablished = true;
         m_children.clear();
         m_retiredNodes.clear();
         m_retiredAncestors.clear();
         m_retiredView.reset();
         ++m_generation;
+        return m_generation;
+    }
+
+    void initializeFinalized(const NodeId& id)
+    {
+        if (tryInitializeFinalized(id))
+        {
+            return;
+        }
+        std::unique_lock treeLock(m_treeMutex);
+        if (m_finalized == id)
+        {
+            return;
+        }
+        BOOST_THROW_EXCEPTION(StorageTreeInitializedError{});
+    }
+
+    /// Atomically merge a physical rollback batch and publish its target as the finalized root.
+    /// Rejects stale callers whose expected root/generation no longer match, or when candidate
+    /// nodes are still attached. Parameters are owned by the coroutine frame.
+    task::Task<void> rollbackFinalized(MutableStorageType& rollbackBatch, NodeId target,
+        NodeId expectedFinalized, uint64_t expectedGeneration)
+    {
+        FinalizationGuard finalizeGuard(m_finalizeSemaphore);
+        auto snapshot = this->forkCommittedSnapshot();
+        {
+            std::unique_lock treeLock(m_treeMutex);
+            if (m_finalized != expectedFinalized || m_generation != expectedGeneration)
+            {
+                BOOST_THROW_EXCEPTION(StaleStorageParentError{});
+            }
+            if (!m_nodes.empty())
+            {
+                BOOST_THROW_EXCEPTION(StorageTreeInitializedError{});
+            }
+            m_preFinalizeView.emplace(std::move(snapshot));
+        }
+        try
+        {
+            co_await this->mergeFinalized(rollbackBatch);
+        }
+        catch (...)
+        {
+            std::unique_lock treeLock(m_treeMutex);
+            m_preFinalizeView.reset();
+            throw;
+        }
+        {
+            std::unique_lock treeLock(m_treeMutex);
+            m_finalized = target;
+            m_rootEstablished = true;
+            m_children.clear();
+            m_retiredNodes.clear();
+            m_retiredAncestors.clear();
+            m_retiredView.reset();
+            m_preFinalizeView.reset();
+            ++m_generation;
+        }
     }
 
     NodeId finalizedTip()
@@ -200,16 +270,37 @@ public:
         return viewAtLocked(id);
     }
 
-    std::optional<std::vector<LayerPtr>> layersAt(const NodeId& id)
+    std::optional<ViewSnapshot> activeViewSnapshot(const NodeId& id)
     {
         std::unique_lock treeLock(m_treeMutex);
+        if (!containsLocked(id))
+        {
+            return std::nullopt;
+        }
+        auto view = viewAtLocked(id);
+        if (!view)
+        {
+            return std::nullopt;
+        }
+        return ViewSnapshot{std::move(*view), m_finalized, m_generation, m_rootEstablished};
+    }
+
+    std::optional<ViewSnapshot> finalizedViewSnapshot() { return activeViewSnapshot(m_finalized); }
+
+    std::optional<std::vector<std::shared_ptr<const MutableStorageType>>> layersAt(const NodeId& id)
+    {
+        std::unique_lock treeLock(m_treeMutex);
+        auto toConst = [](std::vector<LayerPtr> const& layers)
+            -> std::vector<std::shared_ptr<const MutableStorageType>> {
+            return {layers.begin(), layers.end()};
+        };
         if (auto it = m_nodes.find(id); it != m_nodes.end())
         {
-            return it->second.layers;
+            return toConst(it->second.layers);
         }
         if (auto it = m_retiredNodes.find(id); it != m_retiredNodes.end())
         {
-            return it->second.layers;
+            return toConst(it->second.layers);
         }
         return std::nullopt;
     }
@@ -250,8 +341,24 @@ public:
             }
             return;
         }
-        m_nodes.emplace(id, TreeNode{parent, std::move(layers)});
-        m_children[parent].insert(id);
+        auto nodeIt = m_nodes.emplace(id, TreeNode{parent, std::move(layers)}).first;
+        auto childIt = m_children.end();
+        try
+        {
+            childIt = m_children.try_emplace(parent).first;
+            childIt->second.insert(id);
+        }
+        catch (...)
+        {
+            // Roll back the node entry and any now-empty child bucket with non-hashing
+            // iterator erases so neither index retains a partial attachment.
+            m_nodes.erase(nodeIt);
+            if (childIt != m_children.end() && childIt->second.empty())
+            {
+                m_children.erase(childIt);
+            }
+            throw;
+        }
     }
 
     std::vector<NodeId> pathTo(const NodeId& target)
@@ -290,6 +397,82 @@ public:
     // the argument. Otherwise awaiting a stored Task after the original temporary is gone dangles.
     task::Task<FinalizationReport> finalizeUpTo(NodeId target)
     {
+        co_return co_await finalizeUpToWithHooks(
+            std::move(target),
+            [](NodeId const&) -> task::Task<std::vector<LayerPtr>> { co_return {}; },
+            [](NodeId const&, std::vector<NodeId> const&) noexcept {});
+    }
+
+    /// Finalize all path nodes from the current finalized root up to target in one call.
+    /// prepare(id) runs without m_treeMutex and returns transient layers merged only into this
+    /// attempt's batch (never attached to the tree, so retries pass freshly prepared layers).
+    /// done(id, pruned) runs synchronously after backend merge and tree publication without
+    /// m_treeMutex, and must be noexcept. All path nodes share one retirement snapshot window
+    /// so pruned branches remain readable across the whole path. Both hooks run while the
+    /// finalization semaphore is held and must not call back into finalization.
+    template <class Prepare, class Done>
+    task::Task<FinalizationReport> finalizeUpToWithHooks(NodeId target, Prepare prepare, Done done)
+    {
+        static_assert(std::is_nothrow_invocable_v<Done&, NodeId const&, std::vector<NodeId> const&>,
+            "finalizeUpToWithHooks completion hook must be noexcept");
+        co_return co_await finalizeUpToWithHooksImpl(
+            std::move(target), std::move(prepare), std::move(done));
+    }
+
+    std::vector<NodeId> discardLeaf(const NodeId& id)
+    {
+        FinalizationGuard finalizeGuard(m_finalizeSemaphore);
+        std::unique_lock treeLock(m_treeMutex);
+        auto it = m_nodes.find(id);
+        if (it == m_nodes.end())
+        {
+            BOOST_THROW_EXCEPTION(UnknownStorageNodeError{});
+        }
+        if (auto children = m_children.find(id);
+            children != m_children.end() && !children->second.empty())
+        {
+            BOOST_THROW_EXCEPTION(StorageNodeConflictError{});
+        }
+        auto parent = it->second.parent;
+        std::vector<NodeId> result{id};
+        m_nodes.erase(it);
+        eraseChildLocked(parent, id);
+        ++m_generation;
+        return result;
+    }
+
+    std::vector<NodeId> discardBranch(const NodeId& id)
+    {
+        FinalizationGuard finalizeGuard(m_finalizeSemaphore);
+        std::unique_lock treeLock(m_treeMutex);
+        auto it = m_nodes.find(id);
+        if (it == m_nodes.end())
+        {
+            BOOST_THROW_EXCEPTION(UnknownStorageNodeError{});
+        }
+        auto discarded = descendantsLocked(id);
+        auto parent = it->second.parent;
+        std::vector<NodeId> result;
+        result.reserve(discarded.size());
+        for (auto const& nodeId : discarded)
+        {
+            result.push_back(nodeId);
+        }
+        for (auto const& nodeId : result)
+        {
+            m_nodes.erase(nodeId);
+            m_children.erase(nodeId);
+        }
+        eraseChildLocked(parent, id);
+        ++m_generation;
+        return result;
+    }
+
+private:
+    template <class Prepare, class Done>
+    task::Task<FinalizationReport> finalizeUpToWithHooksImpl(
+        NodeId target, Prepare prepare, Done done)
+    {
         FinalizationGuard finalizeGuard(m_finalizeSemaphore);
         FinalizationReport report;
         std::vector<NodeId> path;
@@ -319,6 +502,7 @@ public:
 
         for (auto const& id : path)
         {
+            auto extraLayers = co_await prepare(id);
             std::vector<LayerPtr> layers;
             PublicationPlan plan;
             {
@@ -329,6 +513,13 @@ public:
                     BOOST_THROW_EXCEPTION(InvalidStorageFinalizationError{});
                 }
                 layers = it->second.layers;
+                for (auto& extraLayer : extraLayers)
+                {
+                    if (extraLayer)
+                    {
+                        layers.push_back(std::move(extraLayer));
+                    }
+                }
 
                 auto survivors = descendantsLocked(id);
                 survivors.erase(id);
@@ -446,87 +637,45 @@ public:
                 throw;
             }
 
-            std::unique_lock treeLock(m_treeMutex);
-            m_finalized = id;
-            // Every container and report entry is prepared before mergeFinalized(). Publishing
-            // below performs only noexcept erases, swaps and moves.
-            for (auto nodeIt : plan.eraseNodes)
             {
-                m_nodes.erase(nodeIt);
-            }
-            m_children.swap(plan.children);
+                std::unique_lock treeLock(m_treeMutex);
+                m_finalized = id;
+                m_rootEstablished = true;
+                // Every container and report entry is prepared before mergeFinalized(). Publishing
+                // below performs only noexcept erases, swaps and moves.
+                for (auto nodeIt : plan.eraseNodes)
+                {
+                    m_nodes.erase(nodeIt);
+                }
+                m_children.swap(plan.children);
 
-            if (!finalizationView && !retirementStarted)
-            {
-                finalizationView.emplace(std::move(*m_preFinalizeView));
-            }
-            m_preFinalizeView.reset();
+                if (!finalizationView && !retirementStarted)
+                {
+                    finalizationView.emplace(std::move(*m_preFinalizeView));
+                }
+                m_preFinalizeView.reset();
 
-            if (plan.startsRetirement)
-            {
-                m_retiredRoot = finalizationRoot;
-                m_retiredNodes.swap(plan.retiredNodes);
-                m_retiredAncestors.swap(plan.retiredAncestors);
-                m_retiredView.emplace(std::move(*finalizationView));
-                finalizationView.reset();
-                retirementStarted = true;
+                if (plan.startsRetirement)
+                {
+                    m_retiredRoot = finalizationRoot;
+                    m_retiredNodes.swap(plan.retiredNodes);
+                    m_retiredAncestors.swap(plan.retiredAncestors);
+                    m_retiredView.emplace(std::move(*finalizationView));
+                    finalizationView.reset();
+                    retirementStarted = true;
+                }
+                else if (!plan.pruned.empty())
+                {
+                    m_retiredNodes.swap(plan.retiredNodes);
+                    m_retiredAncestors.swap(plan.retiredAncestors);
+                }
+                ++m_generation;
             }
-            else if (!plan.pruned.empty())
-            {
-                m_retiredNodes.swap(plan.retiredNodes);
-                m_retiredAncestors.swap(plan.retiredAncestors);
-            }
-            ++m_generation;
+            done(id, std::as_const(plan.pruned));
         }
         co_return report;
     }
 
-    std::vector<NodeId> discardLeaf(const NodeId& id)
-    {
-        FinalizationGuard finalizeGuard(m_finalizeSemaphore);
-        std::unique_lock treeLock(m_treeMutex);
-        auto it = m_nodes.find(id);
-        if (it == m_nodes.end())
-        {
-            BOOST_THROW_EXCEPTION(UnknownStorageNodeError{});
-        }
-        if (auto children = m_children.find(id);
-            children != m_children.end() && !children->second.empty())
-        {
-            BOOST_THROW_EXCEPTION(StorageNodeConflictError{});
-        }
-        auto parent = it->second.parent;
-        m_nodes.erase(it);
-        eraseChildLocked(parent, id);
-        ++m_generation;
-        return {id};
-    }
-
-    std::vector<NodeId> discardBranch(const NodeId& id)
-    {
-        FinalizationGuard finalizeGuard(m_finalizeSemaphore);
-        std::unique_lock treeLock(m_treeMutex);
-        auto it = m_nodes.find(id);
-        if (it == m_nodes.end())
-        {
-            BOOST_THROW_EXCEPTION(UnknownStorageNodeError{});
-        }
-        auto discarded = descendantsLocked(id);
-        auto parent = it->second.parent;
-        std::vector<NodeId> result;
-        result.reserve(discarded.size());
-        for (auto const& nodeId : discarded)
-        {
-            m_nodes.erase(nodeId);
-            m_children.erase(nodeId);
-            result.push_back(nodeId);
-        }
-        eraseChildLocked(parent, id);
-        ++m_generation;
-        return result;
-    }
-
-private:
     bool containsLocked(const NodeId& id) const
     {
         return id == m_finalized || m_nodes.contains(id);

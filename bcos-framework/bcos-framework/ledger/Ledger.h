@@ -71,7 +71,9 @@ inline constexpr struct PrewriteBlockToBuffer
     task::Task<void> operator()(LedgerInterface& ledger,
         bcos::protocol::ConstTransactionsPtr transactions, bcos::protocol::Block::ConstPtr block,
         Storage& storage, std::optional<bcos::crypto::HashType> blockHashOverride = std::nullopt,
-        bool writeNonces = true) const;
+        bool writeNonces = true,
+        std::optional<std::pair<int64_t, int64_t>> parentTotals = std::nullopt,
+        bool writeAllTransactions = false) const;
 } prewriteBlockToBuffer{};
 
 inline constexpr struct StoreTransactionsAndReceipts

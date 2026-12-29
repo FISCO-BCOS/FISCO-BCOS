@@ -33,8 +33,8 @@
  *    to r needs journals r+1..head, so the deepest supported target is head - reorgWindow.
  *  - Rollback: a read-only preflight (depth within the window, every journal present —
  *    refusing LOUDLY otherwise, never a partial rewind) then ONE MutableStorage batch
- *    merged straight into the backends via mergeToBackends: restore the oldest journaled
- *    value of every touched row (lowest block first wins), restore the counters, set
+ *    merged via mergeToBackends (FIFO) or rollbackFinalized (versioned): restore the oldest
+ * journaled value of every touched row (lowest block first wins), restore the counters, set
  *    current_number = r, and delete the rolled-back blocks' number-keyed ledger rows
  *    (number->hash, hash->number, header, txs metadata, nonces, withdrawals, journal).
  *    The hash->number rows MUST go: the Engine API newPayload idempotence check resolves
@@ -54,6 +54,7 @@
  */
 #pragma once
 
+#include "StorageChainViews.h"
 #include "bcos-codec/rlp/RLPDecode.h"
 #include "bcos-codec/rlp/RLPEncode.h"
 #include "bcos-framework/ledger/LedgerTypeDef.h"
@@ -126,9 +127,8 @@ inline RollbackJournal decodeRollbackJournal(bcos::bytesConstRef encoded)
 /// @p view: every dirty row of the view's top mutable layer OUTSIDE the content-addressed
 /// "/mpt/" node table, plus the two ledger counters the commit's prewrite bumps outside
 /// the view. Pre-block values are batch-read from @p committed — a COMMITTED-plane view
-/// (MultiLayerStorage::forkCommitted), so in-flight layers of other blocks can never leak
-/// into the journal. The caller runs on the commit path under the commit mutex, so the
-/// committed plane is exactly the parent block's state.
+/// Read the pre-block values from the selected parent's view, which may itself include
+/// unfinalized ancestors. The caller supplies that view without the block's mutable layer.
 template <class ViewType, class CommittedStorage>
 task::Task<RollbackJournal> captureRollbackJournal(ViewType& view, CommittedStorage& committed)
 {
@@ -211,19 +211,92 @@ struct RollbackResult
 /// rolled-back range [targetNumber+1, head]).
 ///
 /// Preflight is fully read-only and refuses LOUDLY (RollbackRefused) before any write;
-/// the apply is ONE MutableStorage batch merged via mergeToBackends (no interaction with
-/// the pending-layer deque — the caller guarantees it is empty, which the serialized
-/// commit path under the verifier's commit mutex provides).
+/// the apply is ONE MutableStorage batch. FIFO merges via mergeToBackends() as before;
+/// versioned storage merges via rollbackFinalized() and publishes the new finalized root.
 ///
+/// Read hash->number on @p view during rollback preflight, translating only numeric
+/// conversion failures into RollbackRefused while letting backend I/O errors propagate.
+inline task::Task<std::optional<protocol::BlockNumber>> getRollbackReverseNumberChecked(
+    auto& view, bcos::crypto::HashType const& hash, protocol::BlockNumber contextHeight)
+{
+    std::optional<protocol::BlockNumber> number;
+    try
+    {
+        number = co_await ledger::getBlockNumber(view, hash, ledger::fromStorage);
+    }
+    catch (boost::bad_lexical_cast const&)
+    {
+        BOOST_THROW_EXCEPTION(
+            RollbackRefused{"malformed hash->number value in rollback metadata for block " +
+                            std::to_string(contextHeight)});
+    }
+    co_return number;
+}
+
 /// @tparam GlobalStateStorage MultiLayerStorage-like: forkCommitted()/mergeToBackends()/
-///         MutableStorage
+///         MutableStorage (or versioned equivalents finalizedViewSnapshot/rollbackFinalized)
 template <class GlobalStateStorage>
 task::Task<RollbackResult> rollbackCommittedChain(
     GlobalStateStorage& globalStateStorage, protocol::BlockNumber targetNumber, int64_t reorgWindow)
 {
-    auto committed = globalStateStorage.forkCommitted();
+    // Validate before any storage lookup: getBlockHash rejects negative heights with
+    // LedgerError::ErrorArgument, which must not bypass the RollbackRefused contract.
+    if (targetNumber < 0)
+    {
+        BOOST_THROW_EXCEPTION(RollbackRefused{
+            "rollback target " + std::to_string(targetNumber) + " must be non-negative"});
+    }
+    std::optional<typename GlobalStateStorage::ViewType> committedOwned;
+    std::optional<bcos::crypto::HashType> preflightFinalized;
+    std::optional<uint64_t> preflightGeneration;
+    bool preflightRootInitialized = false;
+    std::optional<bcos::crypto::HashType> targetHash;
+    if constexpr (VersionedStorage<GlobalStateStorage>)
+    {
+        if (!globalStateStorage.empty())
+        {
+            BOOST_THROW_EXCEPTION(RollbackRefused{
+                "physical rollback is unavailable while candidate nodes are present; "
+                "discard or finalize the candidates before rollback"});
+        }
+        auto snapshot = globalStateStorage.finalizedViewSnapshot();
+        if (!snapshot)
+        {
+            BOOST_THROW_EXCEPTION(
+                RollbackRefused{"finalized view is unavailable for rollback preflight"});
+        }
+        targetHash =
+            co_await ledger::getBlockHash(snapshot->view, targetNumber, ledger::fromStorage);
+        if (!targetHash)
+        {
+            BOOST_THROW_EXCEPTION(
+                RollbackRefused{"rollback target " + std::to_string(targetNumber) +
+                                " has no canonical block hash"});
+        }
+        // The rollback publishes targetHash as the new tree root and leaves target's own
+        // hash rows untouched: require hash->number to round-trip to targetNumber on the
+        // same snapshot so a fresh tree can bootstrap from this root after restart.
+        auto const reverseNumber =
+            co_await getRollbackReverseNumberChecked(snapshot->view, *targetHash, targetNumber);
+        if (!reverseNumber || *reverseNumber != targetNumber)
+        {
+            BOOST_THROW_EXCEPTION(RollbackRefused{
+                "rollback target hash reverse mapping is missing or inconsistent for target " +
+                std::to_string(targetNumber)});
+        }
+        preflightFinalized = snapshot->root;
+        preflightGeneration = snapshot->generation;
+        preflightRootInitialized = snapshot->rootInitialized;
+        committedOwned.emplace(std::move(snapshot->view));
+    }
+    else
+    {
+        committedOwned.emplace(globalStateStorage.forkCommitted());
+    }
+    auto& committed = *committedOwned;
+
     auto const head = co_await ledger::getCurrentBlockNumber(committed, ledger::fromStorage);
-    if (targetNumber < 0 || targetNumber >= head)
+    if (targetNumber >= head)
     {
         BOOST_THROW_EXCEPTION(RollbackRefused{"rollback target " + std::to_string(targetNumber) +
                                               " is not behind the head " + std::to_string(head)});
@@ -235,6 +308,47 @@ task::Task<RollbackResult> rollbackCommittedChain(
             RollbackRefused{"rollback depth " + std::to_string(depth) + " (head " +
                             std::to_string(head) + " -> target " + std::to_string(targetNumber) +
                             ") exceeds the reorg window " + std::to_string(reorgWindow)});
+    }
+
+    // Versioned cleanup below deletes hash->number rows keyed by each removed height's
+    // forward hash. Validate forward and reverse mappings for every height in
+    // (targetNumber, head] on the same `committed` snapshot before building any batch:
+    // once every removed H_h maps back to h != targetNumber, none can equal targetHash, so
+    // cleanup can never delete the target's already-validated reverse mapping (e.g. a stale
+    // forward row 2 -> H1 would otherwise delete H1 -> 1 while publishing H1 as root).
+    if constexpr (VersionedStorage<GlobalStateStorage>)
+    {
+        // The rollback range comes from current_number: on an established tree it must point
+        // to the tree's finalized root, otherwise a stale current_number row would leave
+        // blocks above `head` unrestored while publishing an older root.
+        if (preflightRootInitialized)
+        {
+            auto const headHash =
+                co_await ledger::getBlockHash(committed, head, ledger::fromStorage);
+            if (!headHash || *headHash != *preflightFinalized)
+            {
+                BOOST_THROW_EXCEPTION(RollbackRefused{
+                    "rollback head hash does not match established finalized root"});
+            }
+        }
+        for (auto block = targetNumber + 1; block <= head; ++block)
+        {
+            auto const blockHash =
+                co_await ledger::getBlockHash(committed, block, ledger::fromStorage);
+            if (!blockHash)
+            {
+                BOOST_THROW_EXCEPTION(RollbackRefused{
+                    "rollback cleanup forward hash missing for block " + std::to_string(block)});
+            }
+            auto const reverseNumber =
+                co_await getRollbackReverseNumberChecked(committed, *blockHash, block);
+            if (!reverseNumber || *reverseNumber != block)
+            {
+                BOOST_THROW_EXCEPTION(RollbackRefused{
+                    "rollback cleanup hash reverse mapping inconsistent for block " +
+                    std::to_string(block)});
+            }
+        }
     }
 
     // Preflight + load: journals targetNumber+1 .. head, every row must be present.
@@ -324,7 +438,15 @@ task::Task<RollbackResult> rollbackCommittedChain(
         executor_v1::StateKey{ledger::SYS_CURRENT_STATE, ledger::SYS_KEY_CURRENT_NUMBER},
         std::move(numberEntry));
 
-    co_await globalStateStorage.mergeToBackends(batch);
+    if constexpr (VersionedStorage<GlobalStateStorage>)
+    {
+        co_await globalStateStorage.rollbackFinalized(
+            batch, *targetHash, *preflightFinalized, *preflightGeneration);
+    }
+    else
+    {
+        co_await globalStateStorage.mergeToBackends(batch);
+    }
     co_return RollbackResult{.oldHead = head, .newHead = targetNumber};
 }
 

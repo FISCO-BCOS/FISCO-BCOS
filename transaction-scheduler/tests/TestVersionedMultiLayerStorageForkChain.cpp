@@ -24,6 +24,7 @@
 #include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-task/Wait.h"
+#include "bcos-transaction-scheduler/StorageChainViews.h"
 #include <boost/test/unit_test.hpp>
 #include <cstdint>
 #include <memory>
@@ -630,6 +631,183 @@ BOOST_FIXTURE_TEST_CASE(treeFinalizeResumesAfterSuccessfulPrefix, VersionedFaili
     BOOST_CHECK_EQUAL(report.finalizedTip, a2);
     BOOST_CHECK_EQUAL(readRow(multiLayerStorage.latestBackend(), "shared").value(), "a2");
     BOOST_CHECK(!multiLayerStorage.contains(b));
+}
+
+
+using TreeTestLayerPtr = std::shared_ptr<VersionedForkChainFixture::MutableStorage>;
+
+BOOST_AUTO_TEST_CASE(treeBootstrapOnlyInitializesOnce)
+{
+    auto const root = h256(700);
+    auto const other = h256(701);
+    auto const first = multiLayerStorage.tryInitializeFinalized(root);
+    BOOST_REQUIRE(first.has_value());
+    BOOST_CHECK(!multiLayerStorage.tryInitializeFinalized(other).has_value());
+    BOOST_CHECK_NO_THROW(multiLayerStorage.initializeFinalized(root));
+    BOOST_CHECK_THROW(multiLayerStorage.initializeFinalized(other), StorageTreeInitializedError);
+    BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), root);
+
+    VersionedForkChainFixture fresh;
+    fresh.multiLayerStorage.attach(h256(702), fresh.multiLayerStorage.finalizedTip(), {});
+    BOOST_CHECK_THROW(
+        fresh.multiLayerStorage.tryInitializeFinalized(root), StorageTreeInitializedError);
+    BOOST_CHECK(fresh.multiLayerStorage.finalizedTip() != root);
+}
+
+BOOST_AUTO_TEST_CASE(treeHooksFinalizeMergesExtraLayersAndKeepsAllPrunedBranches)
+{
+    auto const root = h256(500);
+    auto const a = h256(501);
+    auto const a2 = h256(502);
+    auto const b = h256(503);
+    auto const c = h256(504);
+    multiLayerStorage.initializeFinalized(root);
+    multiLayerStorage.attach(a, root, {layerWith("ka", "a")});
+    multiLayerStorage.attach(a2, a, {layerWith("ka2", "a2")});
+    multiLayerStorage.attach(b, root, {layerWith("kb", "b")});
+    multiLayerStorage.attach(c, a, {layerWith("kc", "c")});
+
+    auto extraLayer = layerWith("extraA", "extra");
+    std::vector<h256> prepared;
+    std::vector<h256> doneIds;
+    std::vector<h256> doneTips;
+    prepared.reserve(4);
+    doneIds.reserve(4);
+    doneTips.reserve(4);
+    auto prepare = [&](h256 const& id) -> task::Task<std::vector<TreeTestLayerPtr>> {
+        prepared.push_back(id);
+        if (id == a)
+        {
+            co_return std::vector<TreeTestLayerPtr>{extraLayer};
+        }
+        co_return std::vector<TreeTestLayerPtr>{};
+    };
+    auto done = [&](h256 const& id, std::vector<h256> const&) noexcept {
+        doneIds.push_back(id);
+        doneTips.push_back(multiLayerStorage.finalizedTip());
+    };
+
+    auto report = task::syncWait(multiLayerStorage.finalizeUpToWithHooks(a2, prepare, done));
+    BOOST_REQUIRE_EQUAL(report.finalized.size(), 2U);
+    BOOST_REQUIRE_EQUAL(doneIds.size(), 2U);
+    BOOST_CHECK(doneIds[0] == a);
+    BOOST_CHECK(doneIds[1] == a2);
+    BOOST_CHECK(doneTips[0] == a);
+    BOOST_CHECK(doneTips[1] == a2);
+    BOOST_CHECK(prepared.size() == 2U);
+
+    BOOST_CHECK_EQUAL(readRow(multiLayerStorage.latestBackend(), "ka").value_or("<none>"), "a");
+    BOOST_CHECK_EQUAL(readRow(multiLayerStorage.latestBackend(), "ka2").value_or("<none>"), "a2");
+    BOOST_CHECK_EQUAL(
+        readRow(multiLayerStorage.latestBackend(), "extraA").value_or("<none>"), "extra");
+    BOOST_CHECK(!readRow(multiLayerStorage.latestBackend(), "kb").has_value());
+    BOOST_CHECK(!readRow(multiLayerStorage.latestBackend(), "kc").has_value());
+
+    // Both branches pruned along the path stay readable through one retirement window.
+    BOOST_REQUIRE(multiLayerStorage.viewAt(b).has_value());
+    BOOST_REQUIRE(multiLayerStorage.viewAt(c).has_value());
+    BOOST_CHECK(!multiLayerStorage.activeViewSnapshot(b).has_value());
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 0U);
+}
+
+BOOST_FIXTURE_TEST_CASE(treeHookExtrasStayOffTreeOnFailure, VersionedFailingFinalizeFixture)
+{
+    auto const finalized = h256(170);
+    auto const target = h256(171);
+    multiLayerStorage.initializeFinalized(finalized);
+    multiLayerStorage.attach(target, finalized, {layerWith("base", "base")});
+    auto extra = layerWith("prune", "pruned");
+
+    int prepareCalls = 0;
+    int doneCalls = 0;
+    auto prepare = [&](h256 const&) -> task::Task<std::vector<TreeTestLayerPtr>> {
+        ++prepareCalls;
+        co_return std::vector<TreeTestLayerPtr>{extra};
+    };
+    auto done = [&](h256 const&, std::vector<h256> const&) noexcept { ++doneCalls; };
+
+    backendStorage.failOnMergeCall = 1;
+    BOOST_CHECK_THROW(
+        task::syncWait(multiLayerStorage.finalizeUpToWithHooks(target, prepare, done)),
+        std::runtime_error);
+    BOOST_CHECK_EQUAL(doneCalls, 0);
+    BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), finalized);
+    BOOST_REQUIRE(multiLayerStorage.contains(target));
+    auto attached = multiLayerStorage.layersAt(target);
+    BOOST_REQUIRE(attached.has_value());
+    BOOST_CHECK_EQUAL(attached->size(), 1U);
+    BOOST_CHECK(!readRow(multiLayerStorage.latestBackend(), "prune").has_value());
+    BOOST_CHECK(!readRow(multiLayerStorage.latestBackend(), "base").has_value());
+
+    auto retried = task::syncWait(multiLayerStorage.finalizeUpToWithHooks(target, prepare, done));
+    BOOST_REQUIRE_EQUAL(retried.finalized.size(), 1U);
+    BOOST_CHECK_EQUAL(prepareCalls, 2);
+    BOOST_CHECK_EQUAL(doneCalls, 1);
+    BOOST_CHECK_EQUAL(
+        readRow(multiLayerStorage.latestBackend(), "base").value_or("<none>"), "base");
+    BOOST_CHECK_EQUAL(
+        readRow(multiLayerStorage.latestBackend(), "prune").value_or("<none>"), "pruned");
+    BOOST_CHECK_EQUAL(multiLayerStorage.size(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(treeRollbackFinalizedPublishesRootAndRejectsStale)
+{
+    auto const root = h256(810);
+    auto const target = h256(809);
+    multiLayerStorage.initializeFinalized(root);
+    auto stale = multiLayerStorage.finalizedViewSnapshot();
+    BOOST_REQUIRE(stale.has_value());
+
+    auto candidate = h256(812);
+    multiLayerStorage.attach(candidate, root, {layerWith("cand", "1")});
+    auto batch = layerWith("rollback", "landed");
+    BOOST_CHECK_THROW(task::syncWait(multiLayerStorage.rollbackFinalized(
+                          *batch, target, stale->root, stale->generation)),
+        StorageTreeInitializedError);
+    BOOST_CHECK_EQUAL(multiLayerStorage.discardBranch(candidate).size(), 1U);
+
+    // discardBranch bumped the generation, so the earlier snapshot can no longer roll back.
+    BOOST_CHECK_THROW(task::syncWait(multiLayerStorage.rollbackFinalized(
+                          *batch, target, stale->root, stale->generation)),
+        StaleStorageParentError);
+    BOOST_CHECK(!readRow(multiLayerStorage.latestBackend(), "rollback").has_value());
+
+    auto current = multiLayerStorage.finalizedViewSnapshot();
+    BOOST_REQUIRE(current.has_value());
+    auto op =
+        multiLayerStorage.rollbackFinalized(*batch, target, current->root, current->generation);
+    task::syncWait(std::move(op));
+    BOOST_CHECK_EQUAL(multiLayerStorage.finalizedTip(), target);
+    BOOST_CHECK_EQUAL(readRow(multiLayerStorage.latestBackend(), "rollback").value(), "landed");
+    auto after = multiLayerStorage.finalizedViewSnapshot();
+    BOOST_REQUIRE(after.has_value());
+    BOOST_CHECK(after->root == target);
+}
+
+BOOST_AUTO_TEST_CASE(treeActiveParentLookupExcludesRetiredBranches)
+{
+    auto const root = h256(770);
+    auto const a = h256(771);
+    auto const b = h256(773);
+    multiLayerStorage.initializeFinalized(root);
+    auto layerA = layerWith("shared", "a");
+    task::syncWait(storage2::writeOne(*layerA,
+        StateKey{ledger::SYS_CURRENT_STATE, ledger::SYS_KEY_CURRENT_NUMBER}, storage::Entry{"1"}));
+    multiLayerStorage.attach(a, root, {layerA});
+    multiLayerStorage.attach(b, root, {layerWith("shared", "b")});
+
+    auto parent = task::syncWait(scheduler_v1::viewAtParentSnapshot(multiLayerStorage, a, 1));
+    BOOST_REQUIRE(parent.has_value());
+    BOOST_CHECK_EQUAL(readRow(parent->view, "shared").value(), "a");
+    // Active view current_number mismatch with supplied parent height is also rejected.
+    BOOST_CHECK(
+        !task::syncWait(scheduler_v1::viewAtParentSnapshot(multiLayerStorage, a, 2)).has_value());
+
+    task::syncWait(multiLayerStorage.finalizeUpTo(b));
+    BOOST_CHECK(multiLayerStorage.viewAt(a).has_value());
+    BOOST_CHECK(!multiLayerStorage.activeViewSnapshot(a).has_value());
+    BOOST_CHECK(
+        !task::syncWait(scheduler_v1::viewAtParentSnapshot(multiLayerStorage, a, 1)).has_value());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -195,6 +195,8 @@ struct SweepInlineCompletionCheck<Backend, true>
 /// @tparam Backend a storage2 ReadWriteStorage over (executor_v1::StateKey → storage::Entry)
 ///         readable through StateKeyView as well (Features::readFromStorage), with ordered
 ///         RANGE_SEEK support — RocksDBStorage2 and an ORDERED MemoryStorage both qualify.
+struct MPTPrunerTestAccess;
+
 template <class Backend>
 class MPTPruner : public CommitObserver
 {
@@ -255,6 +257,9 @@ public:
     {
         m_watermark.store(currentBlock, std::memory_order_relaxed);
         m_executorVersion = executorVersion;
+        // init() populates m_counts directly (and coOnRollback cleared it first); force the
+        // next coPreparePruneRows to establish a fresh reserve(n) high-water guarantee.
+        m_countsReservedCapacity = 0;
 
         bcos::ledger::Features features;
         co_await features.readFromStorage(*m_backend, currentBlock);
@@ -719,6 +724,40 @@ public:
                                                                std::to_string(*nextDeadline) :
                                                                std::string{"-"});
         }
+        // Reserve every bucket that onCommit may grow. The completion hook only assigns existing
+        // entries or moves node handles, so allocation failure remains on this pre-merge path.
+        // Count only keys NOT already in m_counts and grow a geometric high-water target
+        // (never shrink): exact-fit reserve(size() + newKeyCount) would raise n on every
+        // net-growth block and force full-table rehashes on sustained trie growth, while
+        // geometric doubling keeps rehashes amortized O(log N). After reserve(target) the
+        // standard reserve(n) guarantee ensures no rehash while total size() <= target; each
+        // commit adds at most newKeyCount keys, so onCommit insertions never rehash. Tracking
+        // m_countsReservedCapacity avoids relying on bucket_count() * max_load_factor() (whose
+        // default cold-start bucket_count is 1 without a guaranteed threshold). init() resets
+        // the marker because countWalk populates m_counts outside this reserve path.
+        size_t newKeyCount = 0;
+        for (auto const& staged : m_stagedCounts)
+        {
+            if (m_counts.find(staged.first) == m_counts.end())
+            {
+                ++newKeyCount;
+            }
+        }
+        auto const neededCapacity = m_counts.size() + newKeyCount;
+        if (newKeyCount > 0 && neededCapacity > m_countsReservedCapacity)
+        {
+            auto const reserveTarget =
+                std::max({neededCapacity, m_countsReservedCapacity * 2, size_t{1024}});
+            m_counts.reserve(reserveTarget);
+            m_countsReservedCapacity = reserveTarget;
+        }
+        for (auto const& [deadline, hashes] : m_stagedDeadlineInserts)
+        {
+            if (auto const bucket = m_pending.find(deadline); bucket != m_pending.end())
+            {
+                bucket->second.reserve(bucket->second.size() + hashes.size());
+            }
+        }
         co_return out;
     }
 
@@ -753,7 +792,8 @@ public:
     /// commit retry reproduces the identical batch. Deletions already landed with the batch —
     /// there is nothing to hand off. The CommitObserver contract forbids throwing and blocking
     /// here.
-    void onCommit(bcos::protocol::BlockNumber blockNumber, MPTDeltaLayer const& /*delta*/) override
+    void onCommit(
+        bcos::protocol::BlockNumber blockNumber, MPTDeltaLayer const& /*delta*/) noexcept override
     {
         for (auto const& [deadline, hashes] : m_stagedDeadlineErases)
         {
@@ -769,21 +809,40 @@ public:
                 }
             }
         }
-        for (auto const& [deadline, hashes] : m_stagedDeadlineInserts)
+        for (auto inserts = m_stagedDeadlineInserts.begin();
+            inserts != m_stagedDeadlineInserts.end();)
         {
-            auto& bucket = m_pending[deadline];
-            bucket.insert(hashes.begin(), hashes.end());
+            auto bucket = m_pending.find(inserts->first);
+            if (bucket == m_pending.end())
+            {
+                auto node = m_stagedDeadlineInserts.extract(inserts++);
+                m_pending.insert(std::move(node));
+                continue;
+            }
+            auto& stagedHashes = inserts->second;
+            for (auto hash = stagedHashes.begin(); hash != stagedHashes.end();)
+            {
+                auto node = stagedHashes.extract(hash++);
+                bucket->second.insert(std::move(node));
+            }
+            inserts = m_stagedDeadlineInserts.erase(inserts);
         }
-        for (auto const& [hash, staged] : m_stagedCounts)
+        for (auto staged = m_stagedCounts.begin(); staged != m_stagedCounts.end();)
         {
-            if (staged.count == 0 && !staged.deadline)
+            if (staged->second.count == 0 && !staged->second.deadline)
             {
-                m_counts.erase(hash);  // confirmed-deleted, or never tracked
+                m_counts.erase(staged->first);
+                ++staged;
+                continue;
             }
-            else
+            if (auto count = m_counts.find(staged->first); count != m_counts.end())
             {
-                m_counts[hash] = staged;
+                count->second = staged->second;
+                ++staged;
+                continue;
             }
+            auto node = m_stagedCounts.extract(staged++);
+            m_counts.insert(std::move(node));
         }
         m_stagedCounts.clear();
         m_stagedDeadlineErases.clear();
@@ -1161,7 +1220,12 @@ private:
     int64_t m_executorVersion = 0;
     std::atomic<int64_t> m_watermark{-1};
     uint64_t m_lastSweepDeleted = 0;
+    friend struct MPTPrunerTestAccess;
     std::unordered_map<bcos::h256, Entry> m_counts;
+    // High-water n of the last successful m_counts.reserve(n) in coPreparePruneRows; reset by
+    // init() which rebuilds m_counts outside that reserve path. Standard reserve(n) guarantees
+    // no rehash for insertions keeping size() <= n.
+    size_t m_countsReservedCapacity = 0;
     std::map<uint64_t, std::unordered_set<bcos::h256>> m_pending;
 
     /// The per-block scratch overlay (see the class comment): populated by coPreparePruneRows,
