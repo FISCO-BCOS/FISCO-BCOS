@@ -1,3 +1,9 @@
+### v3.17.2（待发布）
+
+**Web3 RPC**
+
+* 修复 `eth_getLogs` 和 `eth_getFilterLogs` 在查询范围超限时仅返回前一部分区块日志的问题（#5860）。超限时节点会返回错误并提示单次可查询的区块数。原生 JSON-RPC 的 `getLogs` 和 `getFilterLogs` 同步修复。轮询 `eth_getFilterChanges` 仍按游标分页。
+* 升级前请按节点的 `web3_rpc.filter_max_process_block` 分段查询（默认每段 10 块，含首尾）。曾用更大范围查询并按请求结束高度推进游标的应用，请分段补查受影响的历史区间并去重。
 
 ### v3.17.0
 

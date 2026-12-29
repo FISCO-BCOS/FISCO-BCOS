@@ -342,9 +342,16 @@ task::Task<Json::Value> FilterSystem::getLogsImpl(
         {
             co_return Json::Value(Json::arrayValue);
         }
-        auto processBlockNum = std::min(toBlock - fromBlock + 1, m_maxBlockProcessPerReq);
+        // Only getFilterChanges has a cursor. One-shot queries must cover the full range.
+        // Compare the inclusive span without adding one to a potentially maximal height.
+        if (toBlock - fromBlock >= m_maxBlockProcessPerReq)
+        {
+            BOOST_THROW_EXCEPTION(JsonRpcException(
+                InvalidParamsCode(), "block range exceeds filter_max_process_block (" +
+                                         std::to_string(m_maxBlockProcessPerReq) + " blocks)"));
+        }
         params->setFromBlock(fromBlock);
-        params->setToBlock(fromBlock + processBlockNum - 1);
+        params->setToBlock(toBlock);
         co_return co_await getLogsInternal(*ledger, std::move(params));
     }
 }

@@ -1,5 +1,6 @@
 #include "bcos-rpc/jsonrpc/JsonRpcInterface.h"
 #include "unittests/common/RPCFixture.h"
+#include <bcos-framework/testutils/faker/FakeTransactionReceipt.h>
 #include <bcos-rpc/filter/FilterRequest.h>
 #include <bcos-rpc/filter/FilterSystem.h>
 #include <bcos-utilities/Common.h>
@@ -58,6 +59,46 @@ public:
 };
 
 BOOST_FIXTURE_TEST_SUITE(FilterSystemTest, FilterTestFixture)
+
+BOOST_AUTO_TEST_CASE(getLogsRejectsPartialResults)
+{
+    BOOST_REQUIRE_GE(m_ledger->blockNumber(), 11);
+    // The fixture's default receipts all failed. Put one matching event in block 11.
+    auto logs = fakeLogEntries(hashImpl, 1);
+    bytes output;
+    m_ledger->ledgerData().at(11)->setReceipt(
+        0, m_blockFactory->receiptFactory()->createReceipt(
+               u256(21000), "", *logs, /*status=*/0, ref(output), 11));
+
+    // Hold the end fixed. Moving the start back one block exceeds the inclusive limit.
+    auto const atLimit = onRPCRequestWrapper(
+        R"({"jsonrpc":"2.0","id":1,"method":"eth_getLogs",)"
+        R"("params":[{"fromBlock":"0x2","toBlock":"0xb","address":[],"topics":[]}]})");
+    validRespCheck(atLimit);
+    BOOST_REQUIRE_EQUAL(atLimit["result"].size(), 1U);
+    BOOST_CHECK_EQUAL(atLimit["result"][0U]["blockNumber"].asString(), "0xb");
+
+    auto const overLimit = onRPCRequestWrapper(
+        R"({"jsonrpc":"2.0","id":2,"method":"eth_getLogs",)"
+        R"("params":[{"fromBlock":"0x1","toBlock":"0xb","address":[],"topics":[]}]})");
+    BOOST_CHECK(!overLimit.isMember("result"));
+    BOOST_CHECK_EQUAL(overLimit["error"]["code"].asInt(), Web3JsonRpcError::Web3DefaultError);
+    BOOST_CHECK_NE(overLimit["error"]["message"].asString().find("10 blocks"), std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(getFilterLogsRejectsPartialResults)
+{
+    Json::Value params;
+    params["fromBlock"] = "0x0";
+    params["toBlock"] = "latest";
+    params["address"] = Json::arrayValue;
+    params["topics"] = Json::arrayValue;
+    auto request = std::make_shared<Web3FilterRequest>();
+    request->fromJson(params);
+    auto const id = u256(task::syncWait(filterSystem->newFilter(request)));
+    BOOST_CHECK_THROW(task::syncWait(filterSystem->getFilterLogs(id)), JsonRpcException);
+    BOOST_CHECK(task::syncWait(filterSystem->getFilterChanges(id)).empty());
+}
 
 BOOST_AUTO_TEST_CASE(test_new_block_filter)
 {
