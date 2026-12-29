@@ -96,8 +96,7 @@ struct MemoryStorageFixture
     }
 
     // Create a Web3 transaction with specific nonce and sender
-    bcostars::protocol::TransactionImpl::Ptr makeWeb3Tx(
-        std::string nonce, std::string senderHex, bool sealed)
+    auto makeWeb3Tx(std::string nonce, std::string senderHex, bool sealed)
     {
         auto tx = std::make_shared<bcostars::protocol::TransactionImpl>();
         tx->setNonce(std::move(nonce));
@@ -512,20 +511,21 @@ BOOST_AUTO_TEST_CASE(VerifyAndSubmitTransactionValidationChain)
         BOOST_CHECK(result == TransactionStatus::OverFlowValue);
     }
 
-    // Test 5: Step 3 - MaxInitCodeSizeExceeded (for Web3Transaction)
+    // Creation accepts exactly MAX_INITCODE_SIZE bytes and rejects one more.
     {
         storageNoSig.clear();
         const std::string senderHex = "0x1234567890123456789012345678901234567890";
         auto tx5 = makeWeb3Tx("0x1", senderHex, false);
-        // Set input size larger than MAX_INITCODE_SIZE - need to cast to TransactionImpl
-        auto tx5Impl = std::dynamic_pointer_cast<bcostars::protocol::TransactionImpl>(tx5);
-        if (tx5Impl)
-        {
-            std::string largeInput(MAX_INITCODE_SIZE + 1, '1');
-            tx5Impl->mutableInner().data.input.assign(largeInput.begin(), largeInput.end());
-        }
+        BOOST_REQUIRE(tx5->to().empty());
+        tx5->mutableInner().data.input.resize(MAX_INITCODE_SIZE, '1');
+        BOOST_CHECK(txValidator->validateTransaction(*tx5) == TransactionStatus::None);
+        tx5->mutableInner().data.input.push_back('1');
         auto result = storageNoSig.verifyAndSubmitTransaction(tx5, nullptr, false, false);
         BOOST_CHECK(result == TransactionStatus::MaxInitCodeSizeExceeded);
+
+        // The same bytes are calldata when a destination is present.
+        tx5->mutableInner().data.to = senderHex.substr(2);
+        BOOST_CHECK(txValidator->validateTransaction(*tx5) == TransactionStatus::None);
     }
 
     // // Test 6: Step 4 - InsufficientFunds
@@ -611,8 +611,12 @@ BOOST_AUTO_TEST_CASE(VerifyAndSubmitTransactionValidationChain)
 
         auto result = storageNoSig.verifyAndSubmitTransaction(tx8, nullptr, false, false);
         BOOST_CHECK(result == TransactionStatus::None);
-        // Note: Result may vary depending on balance validation and other checks
-        // The test verifies the validation chain executes without crashing
+        auto call = makeWeb3Tx("0x5", senderHex, false);
+        call->mutableInner().data.to = senderHex.substr(2);
+        call->mutableInner().data.input.resize(MAX_INITCODE_SIZE + 1, '1');
+        BOOST_CHECK(storageNoSig.verifyAndSubmitTransaction(call, nullptr, false, false) ==
+                    TransactionStatus::None);
+        BOOST_CHECK(storageNoSig.exists(call->hash()));
     }
 
     // Test 9: Validation chain stops at first failure

@@ -172,18 +172,14 @@ TransactionStatus TxValidator::validateTransaction(const bcos::protocol::Transac
     {
         return TransactionStatus::OverFlowValue;
     }
-    // EIP-3860: Limit and meter initcode
-    if (_tx.type() == TransactionType::Web3Transaction)
+    // EIP-3860 limits initcode. A Web3 transaction with a recipient carries calldata.
+    if (_tx.type() == TransactionType::Web3Transaction && _tx.to().empty() &&
+        _tx.input().size() > MAX_INITCODE_SIZE)
     {
-        if (_tx.input().size() > MAX_INITCODE_SIZE)
-        {
-            TX_VALIDATOR_CHECKER_LOG(TRACE) << LOG_BADGE("ValidateTransaction")
-                                            << LOG_DESC("RejectTransactionWithLargeInitCode")
-                                            << LOG_KV("txSize", _tx.input().size())
-                                            << LOG_KV("maxInitCodeSize", MAX_INITCODE_SIZE);
-            // Reject transactions with initcode larger than MAX_INITCODE_SIZE
-            return TransactionStatus::MaxInitCodeSizeExceeded;
-        }
+        TX_VALIDATOR_CHECKER_LOG(TRACE)
+            << LOG_BADGE("ValidateTransaction") << LOG_DESC("RejectTransactionWithLargeInitCode")
+            << LOG_KV("txSize", _tx.input().size()) << LOG_KV("maxInitCodeSize", MAX_INITCODE_SIZE);
+        return TransactionStatus::MaxInitCodeSizeExceeded;
     }
 
     return TransactionStatus::None;
