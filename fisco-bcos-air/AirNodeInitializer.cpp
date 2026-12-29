@@ -47,28 +47,55 @@ using namespace bcos::tool;
 
 void AirNodeInitializer::init(std::string const& _configFilePath, std::string const& _genesisFile)
 {
-    bcos::protocol::g_BCOSConfig.setCodec(
-        std::make_shared<bcostars::protocol::ProtocolInfoCodecImpl>());
+    initCore(_configFilePath, _genesisFile, nullptr);
+}
 
-    boost::property_tree::ptree ptree;
-    boost::property_tree::read_ini(_configFilePath, ptree);
-
-    m_logInitializer = std::make_shared<BoostLogInitializer>();
-    m_logInitializer->initLog(_configFilePath);
-    INITIALIZER_LOG(INFO) << LOG_DESC("initGlobalConfig");
-
-    // load nodeConfig
-    // Note: this NodeConfig is used to create Gateway which not init the nodeName
+void AirNodeInitializer::initCore(std::string const& _configFilePath,
+    std::string const& _genesisFile, bcos::initializer::Params const* _params)
+{
     auto keyFactory = std::make_shared<bcos::crypto::KeyFactoryImpl>();
     auto nodeConfig = std::make_shared<NodeConfig>(keyFactory);
-    nodeConfig->loadGenesisConfig(_genesisFile);
-    nodeConfig->loadConfig(_configFilePath);
-    // Cross-file invariants (config.ini settings whose legality depends on the genesis
-    // lane) — checkable only after BOTH files are loaded.
-    nodeConfig->validateELModeInvariants();
+    boost::property_tree::ptree config;
+    auto loadAndValidateConfig = [&] {
+        nodeConfig->loadGenesisConfig(_genesisFile);
+        boost::property_tree::read_ini(_configFilePath, config);
+        nodeConfig->loadConfig(config);
+        if (_params)
+        {
+            validateEthereumELParams(*_params, *nodeConfig);
+            if (nodeConfig->ethereumELModeEnabled())
+            {
+                EthereumSyncInitializer::validateNodeConfig(*nodeConfig);
+            }
+            if (nodeConfig->blockDriver() == BlockDriver::DebugFollowDevp2p)
+            {
+                OpStackSyncInitializer::validateNodeConfig(*nodeConfig);
+            }
+        }
+    };
+
+    m_logInitializer = std::make_shared<BoostLogInitializer>();
+    try
+    {
+        m_logInitializer->initLog(_configFilePath);
+    }
+    catch (...)
+    {
+        // Startup and offline import historically reported invalid node/driver settings first.
+        // Maintenance commands reported the logging error immediately.
+        if (_params)
+        {
+            loadAndValidateConfig();
+        }
+        throw;
+    }
+    bcos::protocol::g_BCOSConfig.setCodec(
+        std::make_shared<bcostars::protocol::ProtocolInfoCodecImpl>());
+    INITIALIZER_LOG(INFO) << LOG_DESC("initGlobalConfig");
+    loadAndValidateConfig();
 
     m_nodeInitializer = std::make_shared<bcos::initializer::Initializer>();
-    m_nodeInitializer->initConfig(_configFilePath, _genesisFile, "", true);
+    m_nodeInitializer->initConfig(nodeConfig, config, "", true);
 
     auto ioServicePool = std::make_shared<bcos::IOServicePool>(nodeConfig->ioThreadCount(), "io");
     m_nodeInitializer->setIOServicePool(ioServicePool);
@@ -232,33 +259,8 @@ void AirNodeInitializer::init(std::string const& _configFilePath, std::string co
 
 void AirNodeInitializer::init(bcos::initializer::Params const& _params)
 {
-    // The config file is the source of truth for the devp2p network; the command-line
-    // --bootnodes only mirrors it and any conflict is a hard error (fail fast, never silently
-    // prefer one side).
-    auto keyFactory = std::make_shared<bcos::crypto::KeyFactoryImpl>();
-    auto nodeConfig = std::make_shared<NodeConfig>(keyFactory);
-    nodeConfig->loadGenesisConfig(_params.genesisFilePath);
-    nodeConfig->loadConfig(_params.configFilePath);
-    validateEthereumELParams(_params, *nodeConfig);
-    auto const followDevp2p =
-        nodeConfig->blockDriver() == bcos::tool::BlockDriver::DebugFollowDevp2p;
-
-    // EL mode's NodeConfig-only checks run BEFORE the core node init below: init performs
-    // the MPT pruner's boot-time window walk and, with storage.mpt_prune_sweep_garbage, a
-    // whole-keyspace garbage sweep, so a config error (mis-edited bootnode file, drifting
-    // genesis anchor hash) must fail fast instead of after that side effect — the same
-    // placement rule as the OP-mode mpt_prune_window refusal. The full object-level
-    // validateConfig() still runs after construction below.
-    if (nodeConfig->ethereumELModeEnabled())
-    {
-        bcos::initializer::EthereumSyncInitializer::validateNodeConfig(*nodeConfig);
-    }
-    if (followDevp2p)
-    {
-        bcos::initializer::OpStackSyncInitializer::validateNodeConfig(*nodeConfig);
-    }
-
-    init(_params.configFilePath, _params.genesisFilePath);
+    initCore(_params.configFilePath, _params.genesisFilePath, &_params);
+    auto nodeConfig = m_nodeInitializer->nodeConfig();
 
     // Ethereum L1 EL mode: after the core node is initialized, build the self-sync driver
     // over the SAME v2 scheduler + EthereumExecutor + global state storage the rest of the
@@ -285,8 +287,8 @@ void AirNodeInitializer::init(bcos::initializer::Params const& _params)
             &initializer->memPoolInitializer()->memPool(), initializer->memPoolValidator());
         m_ethereumSync->validateConfig();
         // The RPC side of gossip: eth_sendRawTransaction announces each admitted
-        // transaction through this hook. The NodeService was built in init(config,
-        // genesis) above; the gossip service itself starts with m_ethereumSync->start().
+        // transaction through this hook. The NodeService was built in initCore
+        // above; the gossip service itself starts with m_ethereumSync->start().
         if (auto const& gossip = m_ethereumSync->txGossip())
         {
             if (auto nodeService = m_nodeService.lock())
@@ -303,7 +305,7 @@ void AirNodeInitializer::init(bcos::initializer::Params const& _params)
     // [debug] follow_devp2p: same shape, one lane up. The verifier (OpBlockVerifier) builds
     // its own OpScheduler + OpEthExecutor internally, so the driver needs only the
     // shared ledger / block factory / global state storage / commit observer.
-    if (followDevp2p)
+    if (nodeConfig->blockDriver() == BlockDriver::DebugFollowDevp2p)
     {
         auto initializer = m_nodeInitializer;
         m_opStackSync = std::make_shared<bcos::initializer::OpStackSyncInitializer>(nodeConfig,

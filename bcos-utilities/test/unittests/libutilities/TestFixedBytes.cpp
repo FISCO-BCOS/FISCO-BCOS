@@ -1,6 +1,7 @@
 #include "../../../bcos-utilities/FixedBytes.h"
 #include <boost/algorithm/hex.hpp>
 #include <boost/test/unit_test.hpp>
+#include <cstring>
 #include <iterator>
 #include <stdexcept>
 
@@ -79,5 +80,22 @@ BOOST_AUTO_TEST_CASE(fromBinaryKeepsLeading0xBytes)
     BOOST_CHECK_EQUAL(bytes[3], 0xb5);
     BOOST_CHECK_EQUAL(bytes[4], 0x11);
     BOOST_CHECK_EQUAL(bytes[31], 0x11);
+}
+BOOST_AUTO_TEST_CASE(compareAndHashByteAlignedHashes)
+{
+    struct alignas(uint64_t) TaggedHash
+    {
+        uint8_t tag{};
+        bcos::h256 hash;
+    } row;
+
+    const std::array<uint64_t, 4> words{0x12345678, 0xabcd, 0x42, 0xfedcba98};
+    std::memcpy(row.hash.data(), words.data(), sizeof(words));
+    auto copy = row;
+    BOOST_CHECK(row.hash == copy.hash);
+    BOOST_CHECK_EQUAL(
+        std::hash<bcos::h256>{}(row.hash), boost::hash_range(words.begin(), words.end()));
+    copy.hash[31] ^= 1;
+    BOOST_CHECK(!(row.hash == copy.hash));
 }
 BOOST_AUTO_TEST_SUITE_END()
