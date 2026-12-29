@@ -17,6 +17,7 @@
 #pragma once
 
 #include "bcos-task/Task.h"
+#include <boost/intrusive/list.hpp>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
@@ -122,18 +123,18 @@ public:
             {
                 return false;
             }
-            if (m_state->consHead != nullptr)
+            if (!m_state->consumerWaiters.empty())
             {
-                auto* consumer = m_state->consHead;
+                auto* consumer = std::addressof(m_state->consumerWaiters.front());
                 consumer->value->emplace(std::move(value));
-                m_state->unlinkSlot(*consumer, m_state->consHead, m_state->consTail);
+                m_state->consumerWaiters.pop_front();
                 consumer->record->phase = WaitRecord::Phase::Queued;
                 consumerWake = consumer->record;
             }
             else
             {
                 auto bytes = m_state->measure(value);
-                if (!m_state->hasSpaceFor(bytes) || m_state->prodCount != 0)
+                if (!m_state->hasSpaceFor(bytes) || !m_state->producerWaiters.empty())
                 {
                     return false;
                 }
@@ -163,7 +164,8 @@ public:
     {
         std::lock_guard lock(m_state->mutex);
         return Stats{
-            m_state->m_count, m_state->queuedBytes, m_state->prodCount, m_state->parkedBytes};
+            m_state->m_count, m_state->queuedBytes, m_state->producerWaiters.size(),
+            m_state->parkedBytes};
     }
 
     auto recv() { return RecvAwaitable{m_state}; }
@@ -245,22 +247,19 @@ private:
         std::shared_ptr<WaitRecord> tail;
     };
 
-    struct ProducerSlot
+    using SlotHook = boost::intrusive::list_base_hook<
+        boost::intrusive::link_mode<boost::intrusive::safe_link>>;
+
+    struct ProducerSlot : SlotHook
     {
-        ProducerSlot* prev = nullptr;
-        ProducerSlot* next = nullptr;
-        bool linked = false;
         std::size_t bytes = 0;
         std::optional<T>* value = nullptr;
         bool* ok = nullptr;
         std::shared_ptr<WaitRecord> record;
     };
 
-    struct ConsumerSlot
+    struct ConsumerSlot : SlotHook
     {
-        ConsumerSlot* prev = nullptr;
-        ConsumerSlot* next = nullptr;
-        bool linked = false;
         std::optional<T>* value = nullptr;
         std::exception_ptr* error = nullptr;
         std::shared_ptr<WaitRecord> record;
@@ -311,66 +310,23 @@ private:
             --m_count;
         }
 
-        template <typename Slot>
-        static void linkBack(Slot& slot, Slot*& head, Slot*& tail)
-        {
-            slot.prev = tail;
-            slot.next = nullptr;
-            slot.linked = true;
-            if (tail)
-            {
-                tail->next = &slot;
-            }
-            else
-            {
-                head = &slot;
-            }
-            tail = &slot;
-        }
+        using ProducerList = boost::intrusive::list<ProducerSlot>;
+        using ConsumerList =
+            boost::intrusive::list<ConsumerSlot, boost::intrusive::constant_time_size<false>>;
 
-        template <typename Slot>
-        static bool unlinkSlot(Slot& slot, Slot*& head, Slot*& tail)
+        void linkProd(ProducerSlot& slot) noexcept
         {
-            if (!slot.linked)
-            {
-                return false;
-            }
-            if (slot.prev)
-            {
-                slot.prev->next = slot.next;
-            }
-            else
-            {
-                head = slot.next;
-            }
-            if (slot.next)
-            {
-                slot.next->prev = slot.prev;
-            }
-            else
-            {
-                tail = slot.prev;
-            }
-            slot.prev = nullptr;
-            slot.next = nullptr;
-            slot.linked = false;
-            return true;
-        }
-
-        void linkProd(ProducerSlot& slot)
-        {
-            linkBack(slot, prodHead, prodTail);
-            ++prodCount;
+            producerWaiters.push_back(slot);
             parkedBytes += slot.bytes;
         }
 
-        void unlinkProd(ProducerSlot& slot)
+        void unlinkProd(ProducerSlot& slot) noexcept
         {
-            if (!unlinkSlot(slot, prodHead, prodTail))
+            if (!slot.is_linked())
             {
                 return;
             }
-            --prodCount;
+            producerWaiters.erase(ProducerList::s_iterator_to(slot));
             parkedBytes -= slot.bytes;
             slot.record->prodSlot = nullptr;
         }
@@ -385,7 +341,7 @@ private:
         // rejects only that producer (still linked until rejected) without losing earlier wakes.
         void fulfillProducersLocked(WakeChain& wakes) noexcept
         {
-            if (prodHead == nullptr)
+            if (producerWaiters.empty())
             {
                 return;
             }
@@ -394,9 +350,9 @@ private:
             {
                 return;
             }
-            while (prodHead && hasSpaceFor(prodHead->bytes))
+            while (!producerWaiters.empty() && hasSpaceFor(producerWaiters.front().bytes))
             {
-                auto* producer = prodHead;
+                auto* producer = std::addressof(producerWaiters.front());
                 bool ok = true;
                 try
                 {
@@ -430,12 +386,9 @@ private:
         bool closed = false;
         std::exception_ptr closeError;
 
-        ProducerSlot* prodHead = nullptr;
-        ProducerSlot* prodTail = nullptr;
-        std::size_t prodCount = 0;
+        ProducerList producerWaiters;
+        ConsumerList consumerWaiters;
         std::size_t parkedBytes = 0;
-        ConsumerSlot* consHead = nullptr;
-        ConsumerSlot* consTail = nullptr;
 
         mutable std::mutex mutex;
     };
@@ -529,7 +482,7 @@ public:
             {
                 std::lock_guard stateLock(st->mutex);
                 if (rec->phase != WaitRecord::Phase::Parked || !rec->prodSlot ||
-                    !rec->prodSlot->linked)
+                    !rec->prodSlot->is_linked())
                 {
                     return;
                 }
@@ -587,9 +540,9 @@ private:
                 auto phase = m_node.record->phase;
                 if (phase == WaitRecord::Phase::Parked || phase == WaitRecord::Phase::Queued)
                 {
-                    if (m_node.linked)
+                    if (m_node.is_linked())
                     {
-                        m_state->unlinkSlot(m_node, m_state->consHead, m_state->consTail);
+                        m_state->consumerWaiters.erase(State::ConsumerList::s_iterator_to(m_node));
                     }
                     m_node.record->phase = WaitRecord::Phase::Cancelled;
                 }
@@ -619,7 +572,7 @@ private:
                     m_node.value = &m_value;
                     m_node.error = &m_error;
                     m_node.record = std::make_shared<WaitRecord>(m_state, handle, m_state->poster);
-                    m_state->linkBack(m_node, m_state->consHead, m_state->consTail);
+                    m_state->consumerWaiters.push_back(m_node);
                     return true;
                 }
             }
@@ -689,7 +642,7 @@ private:
                 auto phase = m_node.record->phase;
                 if (phase == WaitRecord::Phase::Parked || phase == WaitRecord::Phase::Queued)
                 {
-                    if (m_node.linked)
+                    if (m_node.is_linked())
                     {
                         m_state->unlinkProd(m_node);
                         m_state->fulfillProducersLocked(wakes);
@@ -715,17 +668,17 @@ private:
                     m_value.reset();
                     return false;
                 }
-                if (m_state->consHead != nullptr)
+                if (!m_state->consumerWaiters.empty())
                 {
-                    auto* consumer = m_state->consHead;
+                    auto* consumer = std::addressof(m_state->consumerWaiters.front());
                     consumer->value->emplace(std::move(*m_value));
-                    m_state->unlinkSlot(*consumer, m_state->consHead, m_state->consTail);
+                    m_state->consumerWaiters.pop_front();
                     m_value.reset();
                     m_ok = true;
                     consumer->record->phase = WaitRecord::Phase::Queued;
                     consumerWake = consumer->record;
                 }
-                else if (m_state->prodCount == 0 && m_state->hasSpaceFor(m_node.bytes))
+                else if (m_state->producerWaiters.empty() && m_state->hasSpaceFor(m_node.bytes))
                 {
                     m_state->slots[m_state->tail].emplace(std::move(*m_value));
                     m_state->recordEnqueue(m_node.bytes);
@@ -793,18 +746,18 @@ private:
             m_state->tail = m_state->head = 0;
             m_state->m_count = m_state->queuedBytes = 0;
 
-            while (m_state->consHead)
+            while (!m_state->consumerWaiters.empty())
             {
-                auto* consumer = m_state->consHead;
+                auto* consumer = std::addressof(m_state->consumerWaiters.front());
                 *consumer->error = m_state->closeError;
-                m_state->unlinkSlot(*consumer, m_state->consHead, m_state->consTail);
+                m_state->consumerWaiters.pop_front();
                 consumer->record->phase = WaitRecord::Phase::Queued;
                 wakes.push(consumer->record);
             }
 
-            while (m_state->prodHead)
+            while (!m_state->producerWaiters.empty())
             {
-                auto* producer = m_state->prodHead;
+                auto* producer = std::addressof(m_state->producerWaiters.front());
                 m_state->unlinkProd(*producer);
                 *producer->ok = false;
                 producer->value->reset();
