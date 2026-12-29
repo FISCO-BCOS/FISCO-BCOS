@@ -17,11 +17,9 @@
 #pragma once
 
 #include "bcos-task/Task.h"
-#include <atomic>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -33,63 +31,78 @@
 
 namespace bcos::task
 {
-// Single-consumer, multi-producer async channel: producers push() from any thread, the single
-// consumer pulls with co_await recv(). The consumer picks its own execution context: a parked
-// recv() is always resumed through the Poster handed to the constructor, never inline on a
-// producer's stack — a producer (e.g. a socket read loop) can never be stalled by consumer code.
+namespace detail
+{
+inline void resumeChannelNoThrow(std::coroutine_handle<> handle) noexcept
+{
+    if (!handle)
+    {
+        return;
+    }
+    try
+    {
+        detail::resumeDetached(handle);
+    }
+    catch (...)
+    {
+        detail::reclaimEscapedFrames();
+    }
+}
+}  // namespace detail
+
+// Bounded MPMC channel backed by a preallocated ring (zero container allocation per push/pop).
+// Fast paths never suspend: await_suspend completes inline and returns false, so send()/recv() as
+// non-coroutine factories allocate zero coroutine frames and zero per-wait records on the hot path.
+// Only idle/full waiters allocate a shared WaitRecord and park.
 //
-// Backpressure: push() returns false when the channel is full (count or byte budget) or closed —
-// leaving the value INTACT, so a producer can park and retry the same item: a coroutine producer
-// co_awaits waitWritable(bytes) until a push of `bytes` (same measure as sizeOf) fits, turning
-// "full" into producer-side backpressure rather than a drop. Producers park in a FIFO queue and
-// their wakes are also delivered through the poster. A pop wakes only the FIFO head when its item
-// fits; recv() remains single-waiter, with a second recv() displacing the first. A producer wake
-// does not reserve the space — another producer may
-// consume it first — so multi-producer users must loop push/waitWritable (safe because a failed
-// push keeps the value). close() is idempotent (the FIRST close's exception sticks), wakes a parked
-// recv() with that exception and every parked waitWritable() with false, and rejects later pushes;
-// values already queued remain drainable — recv() throws only once the queue is empty, so teardown
-// loses nothing that was accepted.
+// Invariants maintained under mutex:
+//  - Non-empty consumer wait list implies ring is empty and producer wait list is empty.
+//  - producerWaiters non-empty implies its head does not currently fit in remaining space (or
+//    low-watermark hysteresis is holding the burst threshold).
+//  - A producer woken by space availability is enqueued into the ring BEFORE its resume is
+//    dispatched, so co_await send() returning true means the item is already accepted.
+//  - Wake batches use an intrusive shared_ptr chain (no heap allocation) and are dispatched outside
+//    State::mutex, so allocation/move failure cannot strand already-unlinked Queued records.
 //
-// Cancellation: `cancel(error)` is the same operation named for the case a caller actually has —
-// an external teardown waking a parked pump so it does not have to wait out a socket timeout. It is
-// thread-safe and idempotent, and queued values stay drainable ahead of the error.
-//
-// Lifetime: the queue, the close state and all waiter state live in a shared State owned by
-// the channel AND by every awaitable it handed out, so either side may be destroyed first.
-// A coroutine frame destroyed while still parked (e.g. a dropped Task pump — teardown, not
-// misuse) unregisters its slot or queue entry from the awaitable's destructor: a later
-// push()/close()/pop then just enqueues or closes instead of writing into or resuming the dead
-// frame, and the abandoned wait is simply forgotten. The channel itself may also be destroyed while
-// waiters are parked — the State is kept alive by the parked awaitables, but with the channel gone
-// nothing will ever wake them, so they stay parked until their own frames are destroyed;
-// callers that want parked pumps to FINISH must still close() first. The wakes touch only the
-// waiting coroutines' frames (await_resume reads only its own slots, never the channel), so
-// once close() has run the channel may be freed while the resumes are still in flight.
+// Wake lifetime protocol (shared WaitRecord, phase guarded by State::mutex):
+//  - Parked: slot is linked in a wait list. Destroying the frame unlinks the slot and marks
+//  Cancelled.
+//  - Queued: slot was unlinked and a wake was handed to poster (or queued in a local WakeChain).
+//    Destroying the frame while phase is still Queued marks Cancelled, so the queued wake no-ops.
+//  - Resuming: a dispatcher claimed the wake under the mutex and is about to call (or is inside)
+//    handle.resume(). Destroying the frame concurrently with an in-flight resume from ANOTHER
+//    thread is outside the contract (same rule as task::Mutex / OneShot). A frame's own resumption
+//    destroys its awaitable on the resuming stack and takes the lock-free/early-return path for
+//    Resuming.
+// Posted lambdas hold a WakeJob whose destructor calls resumeRecord idempotently: if an executor
+// drops an unexecuted handler during teardown, the wake is still delivered once to a waiter that is
+// still parked/queued; if the waiter already ran or was destroyed, phase != Queued makes it a
+// no-op.
 template <typename T>
 class Channel
 {
 public:
-    // Wake delivery for parked waiters. Must be callable CONCURRENTLY from any thread —
-    // push(), close() and RecvAwaitable::await_suspend() all post, from producer and consumer
-    // threads alike — and RE-ENTRANT from inside a running wake: an inline poster resumes the
-    // woken coroutine on the caller's stack, and that coroutine may immediately re-enter the
-    // channel and post another wake.
     using Poster = std::function<void(std::function<void()>)>;
     using Ptr = std::shared_ptr<Channel>;
 
     struct Stats
     {
         std::size_t count = 0;
-        std::size_t bytes = 0;
+        std::size_t bytes = 0;  // ring queuedBytes only (excludes parked producers/handoffs)
         std::size_t producerWaiters = 0;
-        std::uint64_t producerParks = 0;
+        // Bytes held in parked producers' SendAwaitable slots (outside ring bytes above).
+        std::size_t parkedBytes = 0;
     };
 
-    // maxBytes == 0 disables the byte budget; sizeOf defaults to 1-per-item (pure count cap).
-    Channel(Poster poster, std::size_t maxCount, std::size_t maxBytes = 0,
+    // Per-sender cancellation for one channel's send(): cancel() aborts the currently parked send
+    // (if any) without closing or cancelling the shared channel, and prevents any subsequent send
+    // on this token from parking. Safe to trigger from any thread; exactly-once settled.
+    struct SendCancelState;
+
+    Channel(Poster consumerPoster, std::size_t maxCount, std::size_t maxBytes = 0,
         std::function<std::size_t(const T&)> sizeOf = nullptr)
-      : m_state(std::make_shared<State>(std::move(poster), maxCount, maxBytes, std::move(sizeOf)))
+      : m_state(std::make_shared<State>(
+            std::move(consumerPoster), maxCount, maxBytes, std::move(sizeOf)))
     {}
 
     Channel(const Channel&) = delete;
@@ -98,105 +111,47 @@ public:
     Channel& operator=(Channel&&) = delete;
     ~Channel() = default;
 
-    // On false (full or closed) `value` is left intact: only a successful push moves from it, so
-    // a producer that lost the waitWritable race can retry the same item after parking again.
+    // Non-blocking. On failure returns false and leaves value intact. Directly hands the item to a
+    // parked consumer when one is waiting (into that consumer's own slot, bypassing the ring).
     bool push(T& value)
     {
-        std::function<void()> wake;
+        std::shared_ptr<WaitRecord> consumerWake;
         {
             std::lock_guard lock(m_state->mutex);
             if (m_state->closed)
             {
                 return false;
             }
-            if (m_state->waiter)
+            if (m_state->consHead != nullptr)
             {
-                // Direct handoff: a parked waiter implies an empty queue, so FIFO holds.
-                *m_state->waiter->value = std::move(value);
-                wake = m_state->takeWaiterLocked();
+                auto* consumer = m_state->consHead;
+                consumer->value->emplace(std::move(value));
+                m_state->unlinkSlot(*consumer, m_state->consHead, m_state->consTail);
+                consumer->record->phase = WaitRecord::Phase::Queued;
+                consumerWake = consumer->record;
             }
             else
             {
                 auto bytes = m_state->measure(value);
-                if (m_state->queue.size() >= m_state->maxCount ||
-                    (m_state->maxBytes != 0 && m_state->queuedBytes + bytes > m_state->maxBytes))
+                if (!m_state->hasSpaceFor(bytes) || m_state->prodCount != 0)
                 {
                     return false;
                 }
-                m_state->queuedBytes += bytes;
-                m_state->queue.push_back(std::move(value));
+                m_state->slots[m_state->tail].emplace(std::move(value));
+                m_state->recordEnqueue(bytes);
             }
         }
-        if (wake)
+        if (consumerWake)
         {
-            m_state->poster(std::move(wake));
+            dispatchWake(consumerWake);
         }
         return true;
     }
 
-    // Rvalue convenience: same semantics — on false the argument is NOT consumed.
     bool push(T&& value) { return push(value); }
 
-    void close(std::exception_ptr error = nullptr)
-    {
-        std::vector<std::function<void()>> wakes;
-        std::vector<std::function<void()>> producerWakes;
-        {
-            std::lock_guard lock(m_state->mutex);
-            if (m_state->closed)
-            {
-                return;
-            }
-            m_state->closed = true;
-            m_state->closeError =
-                error ? error : std::make_exception_ptr(std::runtime_error("channel closed"));
-            if (m_state->waiter)
-            {
-                *m_state->waiter->error = m_state->closeError;
-                wakes.emplace_back(m_state->takeWaiterLocked());
-            }
-            // Results stay false: no space is coming for any parked producer.
-            producerWakes = m_state->takeAllWritableWaitersLocked();
-        }
-        for (auto& wake : producerWakes)
-        {
-            wakes.emplace_back(std::move(wake));
-        }
-        if (wakes.empty())
-        {
-            return;
-        }
-
-        // One idempotent delivery ensures a poster failure cannot strand the remaining waiters or
-        // resume one twice when the fallback runs. A waiter exception must not block the others.
-        auto sharedWakes = std::make_shared<std::vector<std::function<void()>>>(std::move(wakes));
-        auto started = std::make_shared<std::atomic_bool>(false);
-        std::function<void()> wakeAll = [sharedWakes, started] {
-            if (started->exchange(true))
-            {
-                return;
-            }
-            for (auto& wake : *sharedWakes)
-            {
-                try
-                {
-                    wake();
-                }
-                catch (...)
-                {
-                    detail::reclaimEscapedFrames();
-                }
-            }
-        };
-        try
-        {
-            m_state->poster(wakeAll);
-        }
-        catch (...)
-        {
-            wakeAll();
-        }
-    }
+    // Terminal close: drops queued items immediately, resets byte usage and wakes everyone now.
+    void cancel(std::exception_ptr error = nullptr) noexcept { closeImpl(std::move(error)); }
 
     bool closed() const
     {
@@ -204,178 +159,402 @@ public:
         return m_state->closed;
     }
 
-    // CANCEL a parked consumer / producer from any thread, waking it with `error` (or the generic
-    // "channel closed" exception). This is `close()` under the name that says what a caller
-    // actually wants: an EXTERNAL cancellation — a shutdown path, a session teardown, or a peer
-    // thread that must not let a parked pump wait out a socket timeout. It exists as its own name
-    // because the tree has repeatedly hand-rolled that wake-up (PostingWorker, teardown executors,
-    // an "abort" timer racing a read) and the resulting code read as if a reader/writer was closing
-    // its own channel.
-    //
-    // Semantics are exactly close()'s, which are already thread-safe (the State mutex) and
-    // idempotent (the FIRST error sticks): parked recv() rethrows `error`, parked waitWritable()
-    // returns false, and values already queued stay drainable ahead of the error — cancellation
-    // never loses work that was already accepted. Calling cancel() twice, or after a close(), is
-    // a no-op.
-    void cancel(std::exception_ptr error) { close(std::move(error)); }
-
-    std::size_t size() const
-    {
-        std::lock_guard lock(m_state->mutex);
-        return m_state->queue.size();
-    }
-
     Stats stats() const
     {
         std::lock_guard lock(m_state->mutex);
-        return Stats{m_state->queue.size(), m_state->queuedBytes, m_state->writableWaiters.size(),
-            m_state->producerParks};
+        return Stats{
+            m_state->m_count, m_state->queuedBytes, m_state->prodCount, m_state->parkedBytes};
     }
 
-    // recv() and waitWritable() return the bare awaitable, not a Task: awaiting one allocates
-    // nothing beyond the State the channel already owns (a Task wrapper would cost one coroutine
-    // frame per message — the promise has no custom operator new, and the poster round-trip rules
-    // HALO out). The awaitable is self-contained — it holds a shared_ptr to the channel's State
-    // plus its own result slots — so any coroutine may co_await it directly, and it stays valid
-    // even if the channel itself is destroyed first (see the lifetime contract above).
     auto recv() { return RecvAwaitable{m_state}; }
-
-    // Producer side: suspends until a push of `bytes` (the same measure sizeOf reports for the
-    // item about to be pushed; irrelevant when the channel has no byte budget) can succeed, then
-    // returns true. Returns false once the channel is closed, or immediately when such a push
-    // can never fit (a zero maxCount, or `bytes` larger than the whole byte budget) — parking
-    // there could never be woken. Any number of producers may park; they wait in FIFO order and
-    // are woken through the poster as consumer pops make room.
-    auto waitWritable(std::size_t bytes = 1) { return WritableAwaitable{m_state, bytes}; }
+    auto send(
+        T value, Poster producerPoster = {}, std::shared_ptr<SendCancelState> cancelState = nullptr)
+    {
+        return SendAwaitable{
+            m_state, std::move(value), std::move(producerPoster), std::move(cancelState)};
+    }
 
 private:
-    // Everything a parked waiter can still touch after the Channel itself is gone: the
-    // configuration, the queue, the close state and all waiter state, behind one mutex. The
-    // shared ownership (channel + every live awaitable) is what makes "either side may be
-    // destroyed first" safe — see the lifetime contract at the top of the file.
-    struct State
+    struct State;
+    struct ProducerSlot;
+    struct ConsumerSlot;
+
+    struct WaitRecord
     {
-        State(Poster poster, std::size_t maxCount, std::size_t maxBytes,
-            std::function<std::size_t(const T&)> sizeOf)
-          : poster(std::move(poster)),
-            maxCount(maxCount),
-            maxBytes(maxBytes),
-            sizeOf(std::move(sizeOf))
+        enum class Phase
+        {
+            Parked,
+            Queued,
+            Resuming,
+            Cancelled,
+        };
+
+        WaitRecord(std::shared_ptr<State> _state, std::coroutine_handle<> _handle, Poster _poster,
+            ProducerSlot* _prodSlot = nullptr)
+          : state(std::move(_state)),
+            handle(_handle),
+            poster(std::move(_poster)),
+            prodSlot(_prodSlot)
         {}
 
-        // The value/error slots point into the awaiting coroutine's frame: the producer fills
-        // them under the mutex, and await_resume reads ONLY the frame — never the channel — so
-        // a close()ed channel may be destroyed while the posted resume is still in flight. The
-        // awaitable unregisters its slot from its destructor, so a slot never outlives the
-        // frame it points into.
-        struct WaiterSlot
-        {
-            std::coroutine_handle<> handle;
-            std::optional<T>* value;
-            std::exception_ptr* error;
-        };
+        std::shared_ptr<State> state;
+        std::coroutine_handle<> handle{};
+        Poster poster;
+        Phase phase = Phase::Parked;  // guarded by state->mutex
+        ProducerSlot* prodSlot =
+            nullptr;  // non-null only while linked/parked; guarded by state->mutex
+        // Next node in a local WakeChain. Owned solely by that chain once record is Queued.
+        std::shared_ptr<WaitRecord> next;
+    };
 
-        // Producer-side counterpart of WaiterSlot: `bytes` is the size of the pending push (the
-        // wake condition), `result` points into the producer's coroutine frame.
-        struct WritableWaiterSlot
+    // Allocation-free intrusive list of records whose wakes are about to be dispatched. Moving or
+    // sharing shared_ptr never allocates, so collecting a batch after ring mutation is
+    // non-throwing.
+    struct WakeChain
+    {
+        void push(const std::shared_ptr<WaitRecord>& record) noexcept
         {
-            std::coroutine_handle<> handle;
-            std::size_t bytes;
-            bool* result;
-        };
+            if (!record)
+            {
+                return;
+            }
+            if (tail)
+            {
+                tail->next = record;
+            }
+            else
+            {
+                head = record;
+            }
+            tail = record;
+        }
 
-        // sizeOf defaults to 1-per-item (see the constructor): both the push() accounting and
-        // the pop-side release must go through this so the two can never disagree.
+        std::shared_ptr<WaitRecord> pop() noexcept
+        {
+            auto current = std::move(head);
+            head = current ? std::move(current->next) : nullptr;
+            if (!head)
+            {
+                tail.reset();
+            }
+            return current;
+        }
+
+    private:
+        std::shared_ptr<WaitRecord> head;
+        std::shared_ptr<WaitRecord> tail;
+    };
+
+    struct ProducerSlot
+    {
+        ProducerSlot* prev = nullptr;
+        ProducerSlot* next = nullptr;
+        bool linked = false;
+        std::size_t bytes = 0;
+        std::optional<T>* value = nullptr;
+        bool* ok = nullptr;
+        std::shared_ptr<WaitRecord> record;
+    };
+
+    struct ConsumerSlot
+    {
+        ConsumerSlot* prev = nullptr;
+        ConsumerSlot* next = nullptr;
+        bool linked = false;
+        std::optional<T>* value = nullptr;
+        std::exception_ptr* error = nullptr;
+        std::shared_ptr<WaitRecord> record;
+    };
+
+    struct State
+    {
+        State(Poster consumerPoster, std::size_t maxCount, std::size_t maxBytes,
+            std::function<std::size_t(const T&)> sizeOfFn)
+          : poster(std::move(consumerPoster)),
+            maxBytes(maxBytes),
+            sizeOf(std::move(sizeOfFn)),
+            slots(maxCount),
+            slotBytes(maxCount, 0)
+        {
+            if (maxCount == 0)
+            {
+                throw std::invalid_argument("Channel maxCount must be greater than zero");
+            }
+        }
+
         std::size_t measure(const T& value) const { return sizeOf ? sizeOf(value) : 1; }
 
-        T popFrontLocked()
+        bool hasSpaceFor(std::size_t bytes) const
         {
-            queuedBytes -= measure(queue.front());
-            T value = std::move(queue.front());
-            queue.pop_front();
-            return value;
+            return m_count < slots.size() && (maxBytes == 0 || queuedBytes + bytes <= maxBytes);
         }
 
-        // The mirror of the push() fullness checks: a push of `bytes` would be accepted right
-        // now.
-        bool hasSpaceForLocked(std::size_t bytes) const
+        bool canEverFit(std::size_t bytes) const { return maxBytes == 0 || bytes <= maxBytes; }
+
+        void recordEnqueue(std::size_t bytes)
         {
-            return queue.size() < maxCount && (maxBytes == 0 || queuedBytes + bytes <= maxBytes);
+            slotBytes[tail] = bytes;
+            queuedBytes += bytes;
+            tail = (tail + 1) % slots.size();
+            ++m_count;
         }
 
-        // Whether ANY state of the queue could accept a push of `bytes`: a zero maxCount rejects
-        // every push, and an item bigger than the whole byte budget fits no matter how much is
-        // drained. A waitWritable() that fails this fails fast instead of parking until close().
-        bool canEverFitLocked(std::size_t bytes) const
+        void popFrontInto(std::optional<T>& out)
         {
-            return maxCount != 0 && (maxBytes == 0 || bytes <= maxBytes);
+            // Construct into the receiver slot first: if T's move throws, ring and byte counters
+            // still own the original item and remain consistent.
+            out.emplace(std::move(*slots[head]));
+            slots[head].reset();
+            queuedBytes -= slotBytes[head];
+            slotBytes[head] = 0;
+            head = (head + 1) % slots.size();
+            --m_count;
         }
 
-        std::function<void()> takeWaiterLocked()
+        template <typename Slot>
+        static void linkBack(Slot& slot, Slot*& head, Slot*& tail)
         {
-            auto handle = waiter->handle;
-            waiter.reset();
-            return [handle]() { handle.resume(); };
-        }
-
-        std::function<void()> takeWritableWaiterLocked()
-        {
-            auto handle = writableWaiters.front().handle;
-            writableWaiters.pop_front();
-            return [handle]() { handle.resume(); };
-        }
-
-        std::vector<std::function<void()>> takeAllWritableWaitersLocked()
-        {
-            std::vector<std::function<void()>> wakes;
-            wakes.reserve(writableWaiters.size());
-            while (!writableWaiters.empty())
+            slot.prev = tail;
+            slot.next = nullptr;
+            slot.linked = true;
+            if (tail)
             {
-                wakes.emplace_back(takeWritableWaiterLocked());
+                tail->next = &slot;
             }
-            return wakes;
+            else
+            {
+                head = &slot;
+            }
+            tail = &slot;
         }
 
-        // One waiter at a time: before parking over an already-parked waiter, the new waiter
-        // wakes the displaced one with a failure, so its coroutine is never stranded (a dropped
-        // handle would leak the frame and lose the wake forever).
-        std::function<void()> displaceWaiterLocked()
+        template <typename Slot>
+        static bool unlinkSlot(Slot& slot, Slot*& head, Slot*& tail)
         {
-            if (!waiter)
+            if (!slot.linked)
             {
-                return nullptr;
+                return false;
             }
-            *waiter->error = std::make_exception_ptr(
-                std::runtime_error("channel waiter displaced by a second recv()"));
-            return takeWaiterLocked();
+            if (slot.prev)
+            {
+                slot.prev->next = slot.next;
+            }
+            else
+            {
+                head = slot.next;
+            }
+            if (slot.next)
+            {
+                slot.next->prev = slot.prev;
+            }
+            else
+            {
+                tail = slot.prev;
+            }
+            slot.prev = nullptr;
+            slot.next = nullptr;
+            slot.linked = false;
+            return true;
         }
 
-        // Called by the consumer after a pop: only the FIFO head may consume the released space.
-        std::function<void()> takeWritableWaiterIfSpaceLocked()
+        void linkProd(ProducerSlot& slot)
         {
-            if (writableWaiters.empty() || !hasSpaceForLocked(writableWaiters.front().bytes))
+            linkBack(slot, prodHead, prodTail);
+            ++prodCount;
+            parkedBytes += slot.bytes;
+        }
+
+        void unlinkProd(ProducerSlot& slot)
+        {
+            if (!unlinkSlot(slot, prodHead, prodTail))
             {
-                return nullptr;
+                return;
             }
-            *writableWaiters.front().result = true;
-            return takeWritableWaiterLocked();
+            --prodCount;
+            parkedBytes -= slot.bytes;
+            slot.record->prodSlot = nullptr;
+        }
+
+
+        // Move fitting parked producers' items into freed ring space before waking them. Strict
+        // FIFO: stops at the first head that still does not fit. Low-watermark hysteresis: when
+        // producers are parked, wait until at least capacity/8 slots are free before waking so a
+        // woken producer refills in one burst instead of ping-ponging on every single pop. Since
+        // capacity/8 < capacity, the threshold is always crossed before the ring drains empty.
+        // noexcept once the mutex is held: WakeChain push never allocates, and a throwing T move
+        // rejects only that producer (still linked until rejected) without losing earlier wakes.
+        void fulfillProducersLocked(WakeChain& wakes) noexcept
+        {
+            if (prodHead == nullptr)
+            {
+                return;
+            }
+            std::size_t const wakeBatch = slots.size() < 16 ? 1 : (slots.size() / 8);
+            if ((slots.size() - m_count) < wakeBatch)
+            {
+                return;
+            }
+            while (prodHead && hasSpaceFor(prodHead->bytes))
+            {
+                auto* producer = prodHead;
+                bool ok = true;
+                try
+                {
+                    slots[tail].emplace(std::move(producer->value->value()));
+                }
+                catch (...)
+                {
+                    ok = false;
+                }
+                producer->value->reset();
+                if (ok)
+                {
+                    recordEnqueue(producer->bytes);
+                }
+                *producer->ok = ok;
+                unlinkProd(*producer);
+                producer->record->phase = WaitRecord::Phase::Queued;
+                wakes.push(producer->record);
+            }
         }
 
         Poster poster;
-        std::size_t maxCount;
         std::size_t maxBytes;
         std::function<std::size_t(const T&)> sizeOf;
-
-        mutable std::mutex mutex;
-        std::deque<T> queue;
+        std::vector<std::optional<T>> slots;
+        std::vector<std::size_t> slotBytes;
+        std::size_t head = 0;
+        std::size_t tail = 0;
+        std::size_t m_count = 0;
         std::size_t queuedBytes = 0;
         bool closed = false;
         std::exception_ptr closeError;
-        std::optional<WaiterSlot> waiter;
-        std::deque<WritableWaiterSlot> writableWaiters;
-        std::uint64_t producerParks = 0;
+
+        ProducerSlot* prodHead = nullptr;
+        ProducerSlot* prodTail = nullptr;
+        std::size_t prodCount = 0;
+        std::size_t parkedBytes = 0;
+        ConsumerSlot* consHead = nullptr;
+        ConsumerSlot* consTail = nullptr;
+
+        mutable std::mutex mutex;
     };
 
+    // Claim a Queued wake under State::mutex, then resume outside the lock. Touches only record
+    // (kept alive by the by-value shared_ptr parameter) and never record/frame after resume starts.
+    static void resumeRecord(std::shared_ptr<WaitRecord> record) noexcept
+    {
+        std::coroutine_handle<> handle{};
+        {
+            std::lock_guard lock(record->state->mutex);
+            if (record->phase != WaitRecord::Phase::Queued)
+            {
+                return;
+            }
+            record->phase = WaitRecord::Phase::Resuming;
+            handle = record->handle;
+        }
+        detail::resumeChannelNoThrow(handle);
+    }
+
+    struct WakeJob
+    {
+        explicit WakeJob(std::shared_ptr<WaitRecord> _record) : record(std::move(_record)) {}
+        void run() noexcept { resumeRecord(record); }
+        ~WakeJob() noexcept { resumeRecord(record); }
+        std::shared_ptr<WaitRecord> record;
+    };
+
+    static void dispatchWake(const std::shared_ptr<WaitRecord>& record) noexcept
+    {
+        if (!record)
+        {
+            return;
+        }
+        try
+        {
+            auto job = std::make_shared<WakeJob>(record);
+            std::function<void()> task = [job]() mutable { job->run(); };
+            if (record->poster)
+            {
+                try
+                {
+                    record->poster(std::move(task));
+                    return;
+                }
+                catch (...)
+                {
+                    // poster threw: fall through to inline resumeRecord. If a misbehaving poster
+                    // already ran task and then threw, resumeRecord's phase check makes this a
+                    // no-op.
+                }
+            }
+        }
+        catch (...)
+        {
+            // allocation of job/task failed: fall through to inline resumeRecord
+        }
+        resumeRecord(record);
+    }
+
+    static void dispatchWakes(WakeChain& wakes) noexcept
+    {
+        while (auto record = wakes.pop())
+        {
+            dispatchWake(record);
+        }
+    }
+
+public:
+    struct SendCancelState
+    {
+        // Abort the currently parked send (if any) and refuse any later park on this token.
+        // Never holds token mutex while acquiring State::mutex, so lock order State::mutex ->
+        // token mutex on the sender side cannot deadlock with cancel().
+        void cancel()
+        {
+            std::shared_ptr<State> st;
+            std::shared_ptr<WaitRecord> rec;
+            {
+                std::lock_guard tokenLock(mutex);
+                cancelled = true;
+                st = state;
+                rec = record;
+            }
+            if (!st || !rec)
+            {
+                return;
+            }
+            WakeChain wakes;
+            {
+                std::lock_guard stateLock(st->mutex);
+                if (rec->phase != WaitRecord::Phase::Parked || !rec->prodSlot ||
+                    !rec->prodSlot->linked)
+                {
+                    return;
+                }
+                auto* slot = rec->prodSlot;
+                st->unlinkProd(*slot);
+                slot->value->reset();
+                *slot->ok = false;
+                rec->phase = WaitRecord::Phase::Queued;
+                wakes.push(rec);
+                // Removing the FIFO head may make later, smaller senders eligible under the byte
+                // budget without freeing a slot; reconsider them immediately like frame teardown.
+                st->fulfillProducersLocked(wakes);
+            }
+            Channel::dispatchWakes(wakes);
+        }
+
+    private:
+        friend class Channel;
+        std::mutex mutex;
+        bool cancelled = false;  // guarded by mutex
+        std::shared_ptr<State> state;
+        std::shared_ptr<WaitRecord> record;
+    };
+
+private:
     struct RecvAwaitable
     {
         explicit RecvAwaitable(std::shared_ptr<State> state) : m_state(std::move(state)) {}
@@ -384,106 +563,70 @@ private:
         RecvAwaitable& operator=(const RecvAwaitable&) = delete;
         RecvAwaitable& operator=(RecvAwaitable&&) = delete;
 
-        // Trait.h's getAwaitable returns the not-yet-awaited awaitable by value, so a move
-        // constructor must exist; in practice it only ever moves PRE-registration. The
-        // registered branch re-points the slot at the new address anyway, so the invariant
-        // "the slot points at the live awaitable" holds either way. (Moving while another
-        // thread is waking the waiter is the caller's data race, as for any object.)
+        // Only pre-park awaitables are moved (getAwaitable/syncWait); linked parked slots never
+        // move.
         RecvAwaitable(RecvAwaitable&& other)
           : m_state(std::move(other.m_state)),
             m_value(std::move(other.m_value)),
-            m_error(std::move(other.m_error)),
-            m_registered(other.m_registered)
+            m_error(std::move(other.m_error))
         {
-            if (m_registered)
+            m_node.value = &m_value;
+            m_node.error = &m_error;
+            m_node.record = std::move(other.m_node.record);
+        }
+
+        ~RecvAwaitable() noexcept
+        {
+            try
             {
-                std::lock_guard lock(m_state->mutex);
-                if (m_state->waiter && m_state->waiter->value == &other.m_value)
+                if (!m_node.record)
                 {
-                    m_state->waiter->value = &m_value;
-                    m_state->waiter->error = &m_error;
+                    return;
                 }
-                other.m_registered = false;
+                std::lock_guard lock(m_state->mutex);
+                auto phase = m_node.record->phase;
+                if (phase == WaitRecord::Phase::Parked || phase == WaitRecord::Phase::Queued)
+                {
+                    if (m_node.linked)
+                    {
+                        m_state->unlinkSlot(m_node, m_state->consHead, m_state->consTail);
+                    }
+                    m_node.record->phase = WaitRecord::Phase::Cancelled;
+                }
             }
+            catch (...)
+            {}
         }
 
-        // Runs when the awaiting frame is destroyed while still parked (e.g. a dropped Task
-        // pump): unregister, so a later push()/close() sees no waiter and cannot write into or
-        // resume the dead frame. If the slot was already taken by a wake it no longer points
-        // here, and there is nothing to do.
-        ~RecvAwaitable()
-        {
-            if (!m_registered)
-            {
-                return;
-            }
-            std::lock_guard lock(m_state->mutex);
-            if (m_state->waiter && m_state->waiter->value == &m_value)
-            {
-                m_state->waiter.reset();
-            }
-        }
+        bool await_ready() const noexcept { return false; }
 
-        std::shared_ptr<State> m_state;
-        std::optional<T> m_value;
-        std::exception_ptr m_error;
-        bool m_registered = false;
-
-        static bool await_ready() noexcept { return false; }
         bool await_suspend(std::coroutine_handle<> handle)
         {
-            // INVARIANT: every wake is posted while OUR OWN slot is unregistered, and nothing
-            // is posted between registering the slot and returning true. An inline poster
-            // resumes the woken coroutine on THIS stack; if its await_resume throws, the
-            // exception escapes await_suspend and this awaitable is destroyed together with
-            // the suspending coroutine — safe only while no slot points into it. (A slot
-            // registered before the post would dangle, and a coroutine resumed inline could
-            // also displace a waiter that has not finished parking yet.)
-            while (true)
+            WakeChain wakes;
             {
-                std::function<void()> wake;
+                std::lock_guard lock(m_state->mutex);
+                if (m_state->m_count != 0)
                 {
-                    std::lock_guard lock(m_state->mutex);
-                    // The queue check must win over the closed check: queued values stay
-                    // drainable after close() (teardown loses nothing already accepted).
-                    if (!m_state->queue.empty())
-                    {
-                        m_value.emplace(m_state->popFrontLocked());
-                        // The pop may have freed the space a parked producer is waiting for.
-                        wake = m_state->takeWritableWaiterIfSpaceLocked();
-                    }
-                    else if (m_state->closed)
-                    {
-                        m_error = m_state->closeError;
-                    }
-                    else if (m_state->waiter)
-                    {
-                        // One waiter at a time: a second parked recv() displaces the first,
-                        // which is woken with an exception rather than stranded. Loop and
-                        // re-check AFTER the post: a push() or close() may have landed while
-                        // the displaced waiter's wake ran.
-                        wake = m_state->displaceWaiterLocked();
-                    }
-                    else
-                    {
-                        m_state->waiter = typename State::WaiterSlot{handle, &m_value, &m_error};
-                        m_registered = true;
-                        return true;
-                    }
+                    m_state->popFrontInto(m_value);
+                    m_state->fulfillProducersLocked(wakes);
                 }
-                // Posted outside the lock, as in push()/close(): the Session poster can run a
-                // wake INLINE once the host is gone, and a coroutine resumed there immediately
-                // calls back into the channel, which would re-take the non-recursive mutex.
-                if (wake)
+                else if (m_state->closed)
                 {
-                    m_state->poster(std::move(wake));
+                    m_error = m_state->closeError;
                 }
-                if (m_value || m_error)
+                else
                 {
-                    return false;  // never suspended: value or close error already in hand
+                    m_node.value = &m_value;
+                    m_node.error = &m_error;
+                    m_node.record = std::make_shared<WaitRecord>(m_state, handle, m_state->poster);
+                    m_state->linkBack(m_node, m_state->consHead, m_state->consTail);
+                    return true;
                 }
             }
+            dispatchWakes(wakes);
+            return false;
         }
+
         T await_resume()
         {
             if (m_error)
@@ -492,94 +635,185 @@ private:
             }
             return std::move(*m_value);
         }
+
+    private:
+        std::shared_ptr<State> m_state;
+        std::optional<T> m_value;
+        std::exception_ptr m_error;
+        ConsumerSlot m_node{};
     };
 
-    struct WritableAwaitable
+    struct SendAwaitable
     {
-        WritableAwaitable(std::shared_ptr<State> state, std::size_t bytes)
-          : m_state(std::move(state)), m_bytes(bytes)
-        {}
-
-        // Not copyable: a registered queue entry points at THIS object's m_result.
-        WritableAwaitable(const WritableAwaitable&) = delete;
-        WritableAwaitable& operator=(const WritableAwaitable&) = delete;
-        WritableAwaitable& operator=(WritableAwaitable&&) = delete;
-
-        // See RecvAwaitable's move constructor: only moved pre-registration in practice; the
-        // registered branch re-points the queue entry at the new address.
-        WritableAwaitable(WritableAwaitable&& other)
-          : m_state(std::move(other.m_state)),
-            m_bytes(other.m_bytes),
-            m_result(other.m_result),
-            m_registered(other.m_registered)
+        SendAwaitable(std::shared_ptr<State> state, T&& value, Poster producerPoster,
+            std::shared_ptr<SendCancelState> cancelState)
+          : m_state(std::move(state)),
+            m_poster(std::move(producerPoster)),
+            m_cancelState(std::move(cancelState))
         {
-            if (m_registered)
+            m_value.emplace(std::move(value));
+            m_node.bytes = m_state->measure(*m_value);
+            m_node.value = &m_value;
+            m_node.ok = &m_ok;
+        }
+
+        SendAwaitable(const SendAwaitable&) = delete;
+        SendAwaitable& operator=(const SendAwaitable&) = delete;
+        SendAwaitable& operator=(SendAwaitable&&) = delete;
+
+        // Only pre-park awaitables are moved (getAwaitable/syncWait); linked parked slots never
+        // move.
+        SendAwaitable(SendAwaitable&& other)
+          : m_state(std::move(other.m_state)),
+            m_value(std::move(other.m_value)),
+            m_ok(other.m_ok),
+            m_poster(std::move(other.m_poster)),
+            m_cancelState(std::move(other.m_cancelState))
+        {
+            m_node.bytes = other.m_node.bytes;
+            m_node.value = &m_value;
+            m_node.ok = &m_ok;
+            m_node.record = std::move(other.m_node.record);
+        }
+
+        ~SendAwaitable() noexcept
+        {
+            WakeChain wakes;
+            try
+            {
+                if (!m_node.record)
+                {
+                    return;
+                }
+                std::lock_guard lock(m_state->mutex);
+                auto phase = m_node.record->phase;
+                if (phase == WaitRecord::Phase::Parked || phase == WaitRecord::Phase::Queued)
+                {
+                    if (m_node.linked)
+                    {
+                        m_state->unlinkProd(m_node);
+                        m_state->fulfillProducersLocked(wakes);
+                    }
+                    m_node.record->phase = WaitRecord::Phase::Cancelled;
+                }
+            }
+            catch (...)
+            {}
+            dispatchWakes(wakes);
+        }
+
+        bool await_ready() const noexcept { return false; }
+
+        bool await_suspend(std::coroutine_handle<> handle)
+        {
+            std::shared_ptr<WaitRecord> consumerWake;
             {
                 std::lock_guard lock(m_state->mutex);
-                for (auto& waiter : m_state->writableWaiters)
+                if (m_state->closed || !m_state->canEverFit(m_node.bytes))
                 {
-                    if (waiter.result == &other.m_result)
+                    m_ok = false;
+                    m_value.reset();
+                    return false;
+                }
+                if (m_state->consHead != nullptr)
+                {
+                    auto* consumer = m_state->consHead;
+                    consumer->value->emplace(std::move(*m_value));
+                    m_state->unlinkSlot(*consumer, m_state->consHead, m_state->consTail);
+                    m_value.reset();
+                    m_ok = true;
+                    consumer->record->phase = WaitRecord::Phase::Queued;
+                    consumerWake = consumer->record;
+                }
+                else if (m_state->prodCount == 0 && m_state->hasSpaceFor(m_node.bytes))
+                {
+                    m_state->slots[m_state->tail].emplace(std::move(*m_value));
+                    m_state->recordEnqueue(m_node.bytes);
+                    m_value.reset();
+                    m_ok = true;
+                    return false;
+                }
+                else
+                {
+                    m_node.record =
+                        std::make_shared<WaitRecord>(m_state, handle, std::move(m_poster), &m_node);
+                    if (m_cancelState)
                     {
-                        waiter.result = &m_result;
-                        break;
+                        std::lock_guard tokenLock(m_cancelState->mutex);
+                        if (m_cancelState->cancelled)
+                        {
+                            m_node.record.reset();
+                            m_ok = false;
+                            m_value.reset();
+                            return false;
+                        }
+                        m_cancelState->state = m_state;
+                        m_cancelState->record = m_node.record;
                     }
-                }
-                other.m_registered = false;
-            }
-        }
-
-        // See ~RecvAwaitable: a frame destroyed while parked in waitWritable() unregisters its
-        // queue entry here, so a later pop or close() cannot write into or resume the dead frame.
-        ~WritableAwaitable()
-        {
-            if (!m_registered)
-            {
-                return;
-            }
-            std::lock_guard lock(m_state->mutex);
-            for (auto it = m_state->writableWaiters.begin(); it != m_state->writableWaiters.end();
-                ++it)
-            {
-                if (it->result == &m_result)
-                {
-                    m_state->writableWaiters.erase(it);
-                    break;
+                    m_state->linkProd(m_node);
+                    return true;
                 }
             }
+            if (consumerWake)
+            {
+                dispatchWake(consumerWake);
+            }
+            return false;
         }
 
+        bool await_resume() const noexcept { return m_ok; }
+
+    private:
         std::shared_ptr<State> m_state;
-        std::size_t m_bytes;
-        bool m_result = false;
-        bool m_registered = false;
+        std::optional<T> m_value;
+        bool m_ok = false;
+        Poster m_poster;
+        std::shared_ptr<SendCancelState> m_cancelState;
+        ProducerSlot m_node{};
+    };
 
-        static bool await_ready() noexcept { return false; }
-        bool await_suspend(std::coroutine_handle<> handle)
+    void closeImpl(std::exception_ptr error) noexcept
+    {
+        WakeChain wakes;
         {
             std::lock_guard lock(m_state->mutex);
             if (m_state->closed)
             {
-                return false;  // m_result stays false
+                return;
             }
-            if (m_state->hasSpaceForLocked(m_bytes))
+
+            m_state->closed = true;
+            m_state->closeError =
+                error ? error : std::make_exception_ptr(std::runtime_error("channel closed"));
+
+            for (auto& slot : m_state->slots)
             {
-                m_result = true;
-                return false;  // never suspended: space already available
+                slot.reset();
             }
-            if (!m_state->canEverFitLocked(m_bytes))
+            m_state->tail = m_state->head = 0;
+            m_state->m_count = m_state->queuedBytes = 0;
+
+            while (m_state->consHead)
             {
-                // m_result stays false: this push can never fit, so fail fast instead
-                // of parking until close().
-                return false;
+                auto* consumer = m_state->consHead;
+                *consumer->error = m_state->closeError;
+                m_state->unlinkSlot(*consumer, m_state->consHead, m_state->consTail);
+                consumer->record->phase = WaitRecord::Phase::Queued;
+                wakes.push(consumer->record);
             }
-            m_state->writableWaiters.push_back(
-                typename State::WritableWaiterSlot{handle, m_bytes, &m_result});
-            ++m_state->producerParks;
-            m_registered = true;
-            return true;
+
+            while (m_state->prodHead)
+            {
+                auto* producer = m_state->prodHead;
+                m_state->unlinkProd(*producer);
+                *producer->ok = false;
+                producer->value->reset();
+                producer->record->phase = WaitRecord::Phase::Queued;
+                wakes.push(producer->record);
+            }
         }
-        bool await_resume() const noexcept { return m_result; }
-    };
+        dispatchWakes(wakes);
+    }
 
     std::shared_ptr<State> m_state;
 };
