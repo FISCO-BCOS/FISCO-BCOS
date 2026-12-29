@@ -7,14 +7,15 @@ namespace bcos::gateway
 
 struct Filter
 {
-    bool operator()(auto& filter, std::string_view groupID, std::integral auto moduleID,
+    bool operator()(auto& filterObj, std::string_view groupID, std::integral auto moduleID,
         bcos::bytesConstRef message) const
+        requires requires {
+            { filterObj.filter(groupID, moduleID, message) } -> std::same_as<bool>;
+        }
     {
-        return tag_invoke(*this, filter, groupID, moduleID, message);
+        return filterObj.filter(groupID, moduleID, message);
     }
 };
 inline constexpr Filter filter{};
 
-template <auto& Tag>
-using tag_t = std::decay_t<decltype(Tag)>;
 }  // namespace bcos::gateway

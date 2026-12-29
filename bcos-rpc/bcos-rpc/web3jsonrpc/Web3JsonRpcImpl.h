@@ -37,7 +37,8 @@ public:
     Web3JsonRpcImpl(std::string const& _groupId, uint32_t _batchRequestSizeLimit,
         bcos::rpc::GroupManager::Ptr const& _groupManager, FilterSystem::Ptr filterSystem,
         bool syncTransaction, bool _enableOPEngine, bool _enableMinerApi = false,
-        bool _enableDebugApi = false, bool _enableTraceApi = false);
+        bool _enableDebugApi = false, bool _enableTraceApi = false,
+        uint64_t gasCap = tool::NodeConfig::DEFAULT_WEB3_RPC_GAS_CAP);
     ~Web3JsonRpcImpl() = default;
 
     void setJwtVerifier(bcos::rpc::JwtVerifier::Ptr _jwtVerifier)
@@ -61,11 +62,17 @@ public:
     Endpoints& endpoints() { return m_endpoints; }
 
 private:
-    task::Task<Json::Value> handleRequest(
-        Json::Value _request, std::shared_ptr<boostssl::ws::WsSession> _session = nullptr);
+    struct Response
+    {
+        Json::Value json;
+        std::string pendingHeadSubscription;
+    };
+
+    task::Task<Response> handleRequest(
+        Json::Value _request, std::shared_ptr<boostssl::ws::WsSession> _session);
     void handleBatchRequest(Json::Value _request, std::shared_ptr<boostssl::ws::WsSession> _session,
         const Sender& _sender);
-    Json::Value handleSubscribeRequest(Json::Value _request, std::string const& _method,
+    Response handleSubscribeRequest(Json::Value _request, std::string const& _method,
         std::shared_ptr<boostssl::ws::WsSession> _session);
 
     Endpoints m_endpoints;

@@ -39,6 +39,7 @@
 #include "bcos-framework/transaction-executor/TransactionExecutor.h"
 #include "bcos-framework/transaction-scheduler/TransactionScheduler.h"
 #include "bcos-ledger/LedgerMethods.h"
+#include "bcos-task/Mutex.h"
 #include "bcos-task/Task.h"
 #include "bcos-utilities/Bloom.h"
 #include "bcos-utilities/Common.h"
@@ -737,7 +738,7 @@ private:
         // race the comments below describe: the first call to enter commits; a duplicate that
         // pops the still-unconsumed artifact blocks here and is detected by the re-validation
         // immediately after locking.
-        std::unique_lock commitLock(m_commitMutex);
+        auto commitLock = co_await m_commitMutex.lock();
         if (persistLedger)
         {
             bool committedByDuplicate = false;
@@ -1237,7 +1238,7 @@ private:
     /// overlay between the two hooks, so concurrent commits (the duplicate-newPayload race the
     /// commit path comments describe) would corrupt it. Held across co_await, the same pattern
     /// as BaselineScheduler::m_commitMutex.
-    std::mutex m_commitMutex;
+    task::Mutex m_commitMutex;
     std::reference_wrapper<MemPoolType> m_memPool;
     std::reference_wrapper<GlobalStateStorageType> m_globalStateStorage;
     std::reference_wrapper<ExecutorType> m_executor;

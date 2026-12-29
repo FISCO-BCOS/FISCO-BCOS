@@ -15,10 +15,12 @@
 #include "bcos-utilities/FixedBytes.h"
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace bcos::single_consensus
 {
@@ -63,6 +65,12 @@ public:
     void stop();
     bool running() const noexcept { return m_running.load(); }
 
+    // Set during initialization, before the producer starts.
+    void setBlockNumberNotifier(std::function<void(bcos::protocol::BlockNumber)> notifier)
+    {
+        m_blockNumberNotifier = std::move(notifier);
+    }
+
 private:
     void loop();
     /// Produce one block through the EngineService. Returns true if a block carrying at least
@@ -100,6 +108,7 @@ private:
     /// Timestamp of the last produced block (ms). EIP-2 requires strictly increasing block
     /// timestamps, so wall-clock mode never goes backwards relative to this value.
     std::uint64_t m_lastTimestamp = 0;
+    std::function<void(bcos::protocol::BlockNumber)> m_blockNumberNotifier;
 
     std::atomic_bool m_running = {false};
     std::thread m_thread;

@@ -14,6 +14,7 @@
 #include <bcos-rpc/web3jsonrpc/endpoints/EndpointsMapping.h>
 #include <bcos-rpc/web3jsonrpc/endpoints/EthEndpoint.h>
 #include <bcos-rpc/web3jsonrpc/utils/Common.h>
+#include <bcos-rpc/web3jsonrpc/utils/util.h>
 #include <bcos-task/Wait.h>
 #include <boost/test/unit_test.hpp>
 #include <algorithm>
@@ -466,6 +467,94 @@ public:
     }
 };
 }  // namespace
+
+BOOST_AUTO_TEST_CASE(configuredGasCapReachesCallAndEveryEstimateProbe)
+{
+    auto config = configini;
+    constexpr std::string_view web3Section = "[web3_rpc]\n";
+    auto const section = config.find(web3Section);
+    BOOST_REQUIRE_NE(section, std::string::npos);
+    config.insert(section + web3Section.size(), "gas_cap=60000\n");
+    nodeConfig->loadConfigFromString(config);
+
+    auto const header = m_ledger->ledgerData().back()->blockHeader();
+    header->setGasLimit(u256(90'000));
+    auto recording = std::make_shared<LadderScheduler>(m_ledger, m_blockFactory);
+    auto service = std::make_shared<rpc::NodeService>(
+        m_ledger, recording, nullptr, nullptr, nullptr, m_blockFactory, nullptr);
+    service->setExecutorVersion(ledger::ETHEREUM_EXECUTOR_VERSION);
+    rpc = factory->buildLocalRpc(groupInfo, service);
+    web3JsonRpc = rpc->web3JsonRpc();
+
+    auto request = [&](auto method, std::optional<uint64_t> gas) {
+        Json::Value tx(Json::objectValue);
+        tx["to"] = "0x1234567890abcdef1234567890abcdef12345678";
+        tx["data"] = "0x";
+        if (gas)
+        {
+            tx["gas"] = toQuantity(*gas);
+        }
+        Json::Value params(Json::arrayValue);
+        params.append(std::move(tx));
+        params.append("latest");
+        return call(req(method, printJson(params)));
+    };
+    BOOST_CHECK(request("eth_call", std::nullopt).isMember("result"));
+    BOOST_CHECK(request("eth_call", 0).isMember("result"));
+    BOOST_CHECK(request("eth_call", 80'000).isMember("result"));
+    BOOST_CHECK(request("eth_call", 40'000).isMember("result"));
+    header->setGasLimit(u256(35'000));
+    BOOST_CHECK(request("eth_call", std::nullopt).isMember("result"));
+    std::vector<u256> const expected{60'000, 60'000, 60'000, 40'000, 35'000};
+    BOOST_CHECK_EQUAL_COLLECTIONS(
+        recording->gasLimits.begin(), recording->gasLimits.end(), expected.begin(), expected.end());
+
+    header->setGasLimit(u256(90'000));
+    recording->gasLimits.clear();
+    auto const estimate = request("eth_estimateGas", std::nullopt);
+    BOOST_REQUIRE(estimate.isMember("result"));
+    auto const answer = fromQuantity(estimate["result"].asString());
+    BOOST_CHECK_GE(answer, recording->required);
+    BOOST_CHECK_LE(answer, 60'000U);
+    BOOST_REQUIRE_GT(recording->gasLimits.size(), 1U);
+    BOOST_CHECK_EQUAL(recording->gasLimits.front(), u256(60'000));
+    BOOST_CHECK(
+        std::ranges::all_of(recording->gasLimits, [](auto const& gas) { return gas <= 60'000; }));
+
+    recording->gasLimits.clear();
+    recording->required = 65'000;
+    auto const limited = request("eth_estimateGas", 80'000);
+    BOOST_REQUIRE(limited.isMember("error"));
+    BOOST_CHECK_NE(
+        limited["error"]["message"].asString().find("allowance (60000)"), std::string::npos);
+    BOOST_REQUIRE_EQUAL(recording->gasLimits.size(), 1U);
+    BOOST_CHECK_EQUAL(recording->gasLimits.front(), u256(60'000));
+
+    header->setGasLimit(u256(0));
+    recording->required = 30'000;
+    for (auto executorVersion :
+        {ledger::ETHEREUM_EXECUTOR_VERSION, ledger::OPSTACK_EXECUTOR_VERSION})
+    {
+        service->setExecutorVersion(executorVersion);
+        recording->gasLimits.clear();
+        for (auto gas : {std::optional<uint64_t>{}, std::optional<uint64_t>{0}})
+        {
+            auto const unbounded = request("eth_estimateGas", gas);
+            BOOST_CHECK_EQUAL(unbounded["error"]["code"].asInt(), InternalError);
+        }
+        BOOST_CHECK(recording->gasLimits.empty());
+
+        BOOST_CHECK(request("eth_estimateGas", 40'000).isMember("result"));
+        BOOST_REQUIRE(!recording->gasLimits.empty());
+        BOOST_CHECK_EQUAL(recording->gasLimits.front(), u256(40'000));
+    }
+
+    service->setExecutorVersion(0);
+    recording->gasLimits.clear();
+    BOOST_CHECK(request("eth_estimateGas", std::nullopt).isMember("error"));
+    BOOST_REQUIRE_EQUAL(recording->gasLimits.size(), 1U);
+    BOOST_CHECK_EQUAL(recording->gasLimits.front(), u256(0));
+}
 
 // CallRequestTest pins only takeToTransaction with a hand-passed cap; the ENDPOINT's own
 // header read is pinned here — with a tip gasLimit != 30'000'000 so a

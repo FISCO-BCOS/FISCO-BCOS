@@ -43,6 +43,7 @@
 #include <bcos-ledger/mpt/CommitObserver.h>
 #include <bcos-tars-protocol/protocol/TransactionImpl.h>
 #include <bcos-tars-protocol/protocol/Web3RawTransaction.h>
+#include <bcos-task/Mutex.h>
 #include <bcos-task/Task.h>
 #include <bcos-transaction-scheduler/EthereumChainRollback.h>
 #include <bcos-utilities/Bloom.h>
@@ -311,7 +312,7 @@ private:
     /// work on one shared overlay between the two hooks, so concurrent commits (the
     /// duplicate-newPayload race the commit path comments describe) would corrupt it. Held
     /// across co_await, the same pattern as BaselineScheduler::m_commitMutex.
-    std::mutex m_commitMutex;
+    task::Mutex m_commitMutex;
     std::unordered_map<PayloadID, EthPayloadArtifacts<ViewType>> m_artifacts;
     MemPoolType& m_memPool;
     GlobalStateStorageType& m_globalStateStorage;

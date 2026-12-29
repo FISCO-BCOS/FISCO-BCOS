@@ -123,7 +123,7 @@ public:
     HistoricalStateBackend& operator=(HistoricalStateBackend&&) noexcept = delete;
     ~HistoricalStateBackend() noexcept = default;
 
-    task::Task<storage2::StorageValueType<Value>> readOneRaw(auto const& key)
+    task::Task<storage2::StorageValueType<Value>> readOneRaw(auto key)
     {
         auto const keyView = asStateKeyView(key);
         // Account-table rows: the block's MPT is the source of truth.
@@ -164,7 +164,7 @@ public:
         co_return values;
     }
 
-    task::Task<std::optional<Value>> readOne(auto const& key)
+    task::Task<std::optional<Value>> readOne(auto key)
     {
         auto value = co_await readOneRaw(key);
         if (auto* entry = std::get_if<Value>(std::addressof(value)))
@@ -222,18 +222,17 @@ public:
             co_return std::nullopt;
         }
     };
-    auto range(auto&&... args)
+    auto range(auto... args)
     {
         using Iterator = storage2::ReturnType<
             std::invoke_result_t<storage2::Range, LatestView&, decltype(args)...>>;
-        return rangeImpl<Iterator>(std::forward<decltype(args)>(args)...);
+        return rangeImpl<Iterator>(std::move(args)...);
     }
     template <class Iterator>
-    task::Task<HistoricalIterator<Iterator>> rangeImpl(auto&&... args)
+    task::Task<HistoricalIterator<Iterator>> rangeImpl(auto... args)
     {
         co_return HistoricalIterator<Iterator>{
-            co_await storage2::range(*m_latestView, std::forward<decltype(args)>(args)...),
-            m_ethLaneNaming};
+            co_await storage2::range(*m_latestView, std::move(args)...), m_ethLaneNaming};
     }
 
 private:
@@ -291,7 +290,7 @@ private:
     }
 
     task::Task<storage2::StorageValueType<Value>> resolveAccountRow(
-        Address const& address, executor_v1::StateKeyView const& keyView)
+        Address address, executor_v1::StateKeyView keyView)
     {
         using ledger::mpt::RowKind;
         auto& account = accountAt(address);

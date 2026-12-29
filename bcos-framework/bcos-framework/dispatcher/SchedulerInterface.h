@@ -129,6 +129,13 @@ public:
         return std::nullopt;
     }
 
+    /// The announced header stored by the read plane for this admitted block.
+    virtual bcos::protocol::BlockHeader::ConstPtr unfinalizedAnnouncedHeader(
+        bcos::crypto::HashType const& /*blockHash*/) const
+    {
+        return nullptr;
+    }
+
     /// Merge the window chain from the finalized tip up to @p blockHash (oldest first) into
     /// the backend, then drop every window block that does not descend from it. Callback
     /// error: the target is not in the window / does not descend from the tip, or a merge

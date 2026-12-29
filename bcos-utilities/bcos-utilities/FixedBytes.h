@@ -27,6 +27,7 @@
 #include <boost/throw_exception.hpp>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <random>
 #include <stdexcept>
@@ -448,22 +449,12 @@ private:
     std::array<byte, N> m_data;  ///< The binary data.
 };
 
-/// Fast equality operator for h256.
-template <>
-inline bool FixedBytes<32>::operator==(FixedBytes<32> const& _other) const
-{
-    const auto* hash1 = (const uint64_t*)data();
-    const auto* hash2 = (const uint64_t*)_other.data();
-    return (hash1[0] == hash2[0]) && (hash1[1] == hash2[1]) && (hash1[2] == hash2[2]) &&
-           (hash1[3] == hash2[3]);
-}
-
 /// Fast std::hash compatible hash function object for h256.
 template <>
 inline size_t FixedBytes<32>::hash::operator()(FixedBytes<32> const& value) const
 {
-    auto const* data = reinterpret_cast<uint64_t const*>(value.data());
-    return boost::hash_range(data, data + 4);
+    const auto words = std::bit_cast<std::array<uint64_t, 4>>(value.m_data);
+    return boost::hash_range(words.begin(), words.end());
 }
 
 /// Stream I/O for the FixedBytes class.

@@ -437,7 +437,19 @@ BOOST_AUTO_TEST_CASE(FeeHistoryShape)
     BOOST_CHECK_EQUAL(fees[3].asString(), "0x4b4");
     BOOST_REQUIRE_EQUAL(result["gasUsedRatio"].size(), 3U);
     BOOST_CHECK_CLOSE(result["gasUsedRatio"][0].asDouble(), 0.5, 1e-9);
-    BOOST_CHECK(!result.isMember("reward"));
+    BOOST_REQUIRE_EQUAL(result["reward"].size(), 3U);
+    for (auto const& row : result["reward"])
+    {
+        BOOST_CHECK(row.isArray());
+        BOOST_CHECK(row.empty());
+    }
+    for (auto const& query :
+        {params({"0x3", "latest"}), params({"0x3", "latest", Json::nullValue})})
+    {
+        auto const optionalRewards = call("eth_feeHistory", query);
+        BOOST_REQUIRE(optionalRewards.isMember("result"));
+        BOOST_CHECK(!optionalRewards["result"].isMember("reward"));
+    }
     // Blob series: 0x1 (minBlobGasPrice) for headers with excessBlobGas, ratio 0.
     BOOST_REQUIRE_EQUAL(result["baseFeePerBlobGas"].size(), 4U);
     BOOST_REQUIRE_EQUAL(result["blobGasUsedRatio"].size(), 3U);
@@ -468,8 +480,23 @@ BOOST_AUTO_TEST_CASE(FeeHistoryRewardsSampleDepositsAtZero)
 BOOST_AUTO_TEST_CASE(FeeHistoryBounds)
 {
     opHeader(19, 1200, 10'000'000);
-    auto const zero = call("eth_feeHistory", params({"0x0", "latest", Json::arrayValue}));
-    BOOST_CHECK_EQUAL(printJson(zero["result"]), R"({"oldestBlock":"0x0"})");
+    for (auto const& query :
+        {params({"0x0", "latest"}), params({"0x0", "latest", Json::arrayValue})})
+    {
+        auto const zero = call("eth_feeHistory", query);
+        BOOST_CHECK_EQUAL(printJson(zero["result"]), R"({"gasUsedRatio":[],"oldestBlock":"0x0"})");
+    }
+    // Zero count is answered before percentile validation and block-tag resolution, matching
+    // op-geth / op-reth: eth_feeHistory(0, "latest", [101]), eth_feeHistory(0, "latest", ["a"]),
+    // eth_feeHistory(0, "pending"), and an out-of-range tag.
+    for (auto const& query :
+        {params({"0x0", "latest", params({101.0})}), params({"0x0", "latest", params({"a"})}),
+            params({"0x0", "pending"}), params({"0x0", "0x14"})})
+    {
+        auto const zero = call("eth_feeHistory", query);
+        BOOST_REQUIRE_MESSAGE(zero.isMember("result"), printJson(zero));
+        BOOST_CHECK_EQUAL(printJson(zero["result"]), R"({"gasUsedRatio":[],"oldestBlock":"0x0"})");
+    }
     // Clamped to the 20 blocks the chain has (and never above 1024).
     auto const clamped = call("eth_feeHistory", params({"0x7d0", "latest", Json::arrayValue}));
     BOOST_CHECK_EQUAL(clamped["result"]["oldestBlock"].asString(), "0x0");
@@ -802,6 +829,9 @@ BOOST_AUTO_TEST_CASE(EthLaneFeeHistoryBlobSeriesMatchesBlobBaseFee)
     setExecutorVersion(ledger::ETHEREUM_EXECUTOR_VERSION);
     auto const history = call("eth_feeHistory", params({"0x1", "latest", Json::arrayValue}));
     BOOST_REQUIRE_MESSAGE(history.isMember("result"), printJson(history));
+    BOOST_CHECK(!history["result"].isMember("reward"));
+    auto const zero = call("eth_feeHistory", params({"0x0", "latest", Json::arrayValue}));
+    BOOST_CHECK_EQUAL(printJson(zero["result"]), R"({"oldestBlock":"0x0"})");
     auto const series = history["result"]["baseFeePerBlobGas"];
     BOOST_REQUIRE_EQUAL(series.size(), 2U);  // the block itself + the next block
     auto const expected = toQuantity(protocol::fakeExponential(

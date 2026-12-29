@@ -7,6 +7,7 @@
 #include <tbb/concurrent_hash_map.h>
 #include <tbb/concurrent_map.h>
 #include <tbb/concurrent_unordered_map.h>
+#include <array>
 #include <ranges>
 #include <variant>
 
@@ -97,6 +98,99 @@ static void read(benchmark::State& state)
             allStorage);
 
         co_return;
+    }(state));
+}
+
+template <class Storage>
+static void prepareReadSomeStorage(int64_t count)
+{
+    fixture.prepareData(count);
+    allStorage.emplace<Storage>();
+    task::syncWait([&]() -> task::Task<void> {
+        co_await std::visit(
+            [&](auto& storage) -> task::Task<void> {
+                setCapacityForMRU(storage);
+                co_await storage2::writeSome(
+                    storage, std::ranges::views::zip(fixture.allKeys, fixture.allValues));
+            },
+            allStorage);
+    }());
+}
+
+template <class Storage, bool move>
+static void readSomeVector(benchmark::State& state)
+{
+    prepareReadSomeStorage<Storage>(state.range(0));
+    task::syncWait([&](benchmark::State& state) -> task::Task<void> {
+        co_await std::visit(
+            [&](auto& storage) -> task::Task<void> {
+                for (auto const& it : state)
+                {
+                    state.PauseTiming();
+                    auto keys = fixture.allKeys;
+                    state.ResumeTiming();
+                    if constexpr (move)
+                    {
+                        auto values = co_await storage2::readSome(storage, std::move(keys));
+                        benchmark::DoNotOptimize(values);
+                    }
+                    else
+                    {
+                        auto values = co_await storage2::readSome(storage, keys);
+                        benchmark::DoNotOptimize(values);
+                    }
+                }
+            },
+            allStorage);
+    }(state));
+}
+
+template <class Storage, size_t N, bool move>
+static void readSomeArray(benchmark::State& state)
+{
+    prepareReadSomeStorage<Storage>(N);
+    std::array<Key, N> sourceKeys;
+    std::ranges::copy(fixture.allKeys, sourceKeys.begin());
+    task::syncWait([&](benchmark::State& state) -> task::Task<void> {
+        co_await std::visit(
+            [&](auto& storage) -> task::Task<void> {
+                for (auto const& it : state)
+                {
+                    state.PauseTiming();
+                    auto keys = sourceKeys;
+                    state.ResumeTiming();
+                    if constexpr (move)
+                    {
+                        auto values = co_await storage2::readSome(storage, std::move(keys));
+                        benchmark::DoNotOptimize(values);
+                    }
+                    else
+                    {
+                        auto values = co_await storage2::readSome(storage, keys);
+                        benchmark::DoNotOptimize(values);
+                    }
+                }
+            },
+            allStorage);
+    }(state));
+}
+
+template <class Storage>
+static void readSomeView(benchmark::State& state)
+{
+    prepareReadSomeStorage<Storage>(state.range(0));
+    auto keys = fixture.allKeys |
+                std::ranges::views::transform([](Key const& key) { return StateKeyView{key}; });
+    task::syncWait([&](benchmark::State& state) -> task::Task<void> {
+        co_await std::visit(
+            [&](auto& storage) -> task::Task<void> {
+                for (auto const& it : state)
+                {
+                    auto values = co_await storage2::readSome(storage, keys);
+                    benchmark::DoNotOptimize(values);
+                }
+            },
+            allStorage);
     }(state));
 }
 
@@ -241,5 +335,18 @@ BENCHMARK(read<MemoryStorage<Key, storage::Entry, CONCURRENT | LRU>>)
     ->Arg(1000000)
     ->Threads(1)
     ->Threads(8);
+
+using OrderedReadSomeStorage = MemoryStorage<Key, storage::Entry, ORDERED>;
+using UnorderedReadSomeStorage = MemoryStorage<Key, storage::Entry>;
+BENCHMARK(readSomeVector<OrderedReadSomeStorage, true>)->Arg(1000)->Arg(100000);
+BENCHMARK(readSomeVector<OrderedReadSomeStorage, false>)->Arg(1000)->Arg(100000);
+BENCHMARK(readSomeVector<UnorderedReadSomeStorage, true>)->Arg(1000)->Arg(100000);
+BENCHMARK(readSomeVector<UnorderedReadSomeStorage, false>)->Arg(1000)->Arg(100000);
+BENCHMARK(readSomeView<OrderedReadSomeStorage>)->Arg(1000)->Arg(100000);
+BENCHMARK(readSomeView<UnorderedReadSomeStorage>)->Arg(1000)->Arg(100000);
+BENCHMARK(readSomeArray<OrderedReadSomeStorage, 1024, true>);
+BENCHMARK(readSomeArray<OrderedReadSomeStorage, 1024, false>);
+BENCHMARK(readSomeArray<OrderedReadSomeStorage, 8192, true>);
+BENCHMARK(readSomeArray<OrderedReadSomeStorage, 8192, false>);
 
 BENCHMARK_MAIN();

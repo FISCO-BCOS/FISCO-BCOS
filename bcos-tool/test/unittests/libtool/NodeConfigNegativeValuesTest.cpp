@@ -135,5 +135,23 @@ BOOST_AUTO_TEST_CASE(filterBudgetsRejectNonPositiveAndShipExpectedDefaults)
     BOOST_CHECK_EQUAL(split.rpcMaxBlockRange(), 500U);
 }
 
+BOOST_AUTO_TEST_CASE(web3GasCapAcceptsPositiveDecimalAmounts)
+{
+    LoaderProbe probe;
+    probe.loadWeb3RpcConfig(fromIni("[web3_rpc]\nenable=true\n"));
+    BOOST_CHECK_EQUAL(probe.web3GasCap(), 50'000'000U);
+    probe.loadWeb3RpcConfig(fromIni("[web3_rpc]\ngas_cap=60000\n"));
+    BOOST_CHECK_EQUAL(probe.web3GasCap(), 60'000U);
+    probe.loadWeb3RpcConfig(fromIni("[web3_rpc]\ngas_cap=9223372036854775807\n"));
+    BOOST_CHECK_EQUAL(probe.web3GasCap(), 9'223'372'036'854'775'807ULL);
+
+    for (auto invalid : {"", "0", "-1", "60000x", "0xea60", "9223372036854775808"})
+    {
+        auto const ini = std::string("[web3_rpc]\ngas_cap=") + invalid + "\n";
+        BOOST_CHECK_EXCEPTION(probe.loadWeb3RpcConfig(fromIni(ini)), bcos::tool::InvalidConfig,
+            [](auto const& e) { return errinfoContains(e, "web3_rpc.gas_cap"); });
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 }  // namespace bcos::test

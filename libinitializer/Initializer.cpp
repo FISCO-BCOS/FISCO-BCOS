@@ -27,6 +27,7 @@
 #include "Initializer.h"
 #include "AuthInitializer.h"
 #include "BfsInitializer.h"
+#include "CommittedNonceReader.h"
 #include "EngineServiceInitializer.h"
 #include "EthereumBlockHashLookup.h"
 #include "EthereumSyncInitializer.h"
@@ -146,9 +147,19 @@ void Initializer::initMicroServiceNode(bcos::protocol::NodeArchitectureType _nod
 void Initializer::initConfig(std::string const& _configFilePath, std::string const& _genesisFile,
     std::string const& _privateKeyPath, bool _airVersion)
 {
-    m_nodeConfig = std::make_shared<NodeConfig>(std::make_shared<bcos::crypto::KeyFactoryImpl>());
-    m_nodeConfig->loadGenesisConfig(_genesisFile);
-    m_nodeConfig->loadConfig(_configFilePath);
+    auto nodeConfig =
+        std::make_shared<NodeConfig>(std::make_shared<bcos::crypto::KeyFactoryImpl>());
+    nodeConfig->loadGenesisConfig(_genesisFile);
+    boost::property_tree::ptree config;
+    boost::property_tree::read_ini(_configFilePath, config);
+    nodeConfig->loadConfig(config);
+    initConfig(std::move(nodeConfig), config, _privateKeyPath, _airVersion);
+}
+
+void Initializer::initConfig(NodeConfig::Ptr nodeConfig, boost::property_tree::ptree const& config,
+    std::string const& _privateKeyPath, bool _airVersion)
+{
+    m_nodeConfig = std::move(nodeConfig);
     // Cross-file invariants (config.ini settings whose legality depends on the genesis
     // lane) — checkable only after BOTH files are loaded.
     m_nodeConfig->validateELModeInvariants();
@@ -162,14 +173,12 @@ void Initializer::initConfig(std::string const& _configFilePath, std::string con
         privateKeyPath = _privateKeyPath;
     }
     m_protocolInitializer->loadKeyPair(privateKeyPath);
-    boost::property_tree::ptree pt;
-    boost::property_tree::read_ini(_configFilePath, pt);
     m_nodeConfig->loadNodeServiceConfig(
-        m_protocolInitializer->keyPair()->publicKey()->hex(), pt, false);
+        m_protocolInitializer->keyPair()->publicKey()->hex(), config, false);
     if (!_airVersion)
     {
         // load the service config
-        m_nodeConfig->loadServiceConfig(pt);
+        m_nodeConfig->loadServiceConfig(config);
     }
 }
 
@@ -1101,17 +1110,19 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
     // the RPC entry judges a transaction against this validator and then reserves its
     // (sender, nonce) with MemPoolImpl::tryAdd.
     //
-    // No pool nonce checker: those two checks are the BCOS transaction's replay protection,
-    // and these modes carry Web3 transactions only. The Web3 nonce checker supplies the
-    // non-OP committed nonce cache. Nothing here calls updateNonceCache,
-    // which is the txpool's commit-time hook, so that cache is only ever raised by its own
-    // storage misses. The effect is a lower bound that can lag behind the chain: a
-    // transaction reusing an already-executed nonce is admitted here and refused at
-    // execution. That is where it was refused before this validator was wired, when the
-    // path checked no nonce at all. OP admission reads the nonce from its selected head view.
+    // These modes carry only Web3 transactions, so they omit the BCOS replay-protection
+    // checker. Non-OP mempool lanes (Eth EL and v1 DebugSelfProduce) have no txpool
+    // commit-time updateNonceCache hook, so they read the committed NONCE from GlobalStateStorage's
+    // LRU-backed committed view (following both advances and rollbacks).
+    // OP admission reads the nonce from its selected canonical head view.
     if (blockDriver == bcos::tool::BlockDriver::DebugSelfProduce || m_nodeConfig->servesEngineApi())
     {
-        auto web3NonceChecker = std::make_shared<bcos::txvalidator::Web3NonceChecker>(m_ledger);
+        auto nonceReader =
+            m_executorVersion < bcos::ledger::OPSTACK_EXECUTOR_VERSION ?
+                makeCommittedNonceReader(m_globalStateStorageInitializer, m_executorVersion) :
+                bcos::txvalidator::Web3NonceChecker::CommittedNonceReader{};
+        auto web3NonceChecker =
+            std::make_shared<bcos::txvalidator::Web3NonceChecker>(m_ledger, std::move(nonceReader));
         // executor_version==2 (the pure-Ethereum executor): admission must match the pool —
         // blob transactions are let through instead of refused. A v2 genesis additionally
         // bounds them by the same schedule the mempool enforces; executor_version 2 under
@@ -1239,6 +1250,20 @@ void Initializer::initNotificationHandlers(bcos::rpc::RPCInterface::Ptr _rpc)
             [_rpc, groupID, nodeName](bcos::protocol::BlockNumber number) {
                 INITIALIZER_LOG(DEBUG) << "Notify blocknumber: " << number;
                 _rpc->asyncNotifyBlockNumber(groupID, nodeName, number, [](bcos::Error::Ptr) {});
+            });
+    }
+
+    // Ethereum dev blocks are committed directly by the built-in consensus driver
+    // through EngineService, bypassing the scheduler's block-number callback.
+    if (m_singleNodeConsensus && m_executorVersion == bcos::ledger::ETHEREUM_EXECUTOR_VERSION)
+    {
+        m_singleNodeConsensus->setBlockNumberNotifier(
+            [weakRpc = std::weak_ptr<bcos::rpc::RPCInterface>(_rpc), groupID, nodeName](
+                bcos::protocol::BlockNumber number) {
+                if (auto rpc = weakRpc.lock())
+                {
+                    rpc->asyncNotifyBlockNumber(groupID, nodeName, number, [](bcos::Error::Ptr) {});
+                }
             });
     }
 

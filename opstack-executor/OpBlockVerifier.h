@@ -62,6 +62,7 @@
 #include <bcos-rlp-protocol/EthBlockHeader.h>
 #include <bcos-rlp-protocol/Web3Transaction.h>
 #include <bcos-tars-protocol/protocol/TransactionImpl.h>
+#include <bcos-task/Mutex.h>
 #include <bcos-task/Task.h>
 #include <bcos-transaction-scheduler/BaselineSchedulerMPTHelpers.h>  // prepareMPTPruneRows
 #include <bcos-transaction-scheduler/SchedulerSerialImpl.h>
@@ -611,7 +612,7 @@ public:
         //    [prepareMPTPruneRows -> merge -> onCommit] triple holds m_commitMutex (the
         //    BaselineSchedulerMPTHelpers.h serialization contract); onCommit fires only after
         //    the WriteBatch landed, outside the rollback scope.
-        std::unique_lock commitLock(m_commitMutex);
+        auto commitLock = co_await m_commitMutex.lock();
         m_multiLayerStorage->pushView(std::move(view));
         try
         {
@@ -677,7 +678,7 @@ private:
     // against every other commit feeding the same observer (the L1 verifier keeps the same
     // mutex for the same reason). The sync loop commits strictly sequentially; the mutex
     // keeps the contract independent of that caller property.
-    std::mutex m_commitMutex;
+    task::Mutex m_commitMutex;
 };
 
 }  // namespace bcos::executor_v1::opstack
