@@ -147,9 +147,19 @@ void Initializer::initMicroServiceNode(bcos::protocol::NodeArchitectureType _nod
 void Initializer::initConfig(std::string const& _configFilePath, std::string const& _genesisFile,
     std::string const& _privateKeyPath, bool _airVersion)
 {
-    m_nodeConfig = std::make_shared<NodeConfig>(std::make_shared<bcos::crypto::KeyFactoryImpl>());
-    m_nodeConfig->loadGenesisConfig(_genesisFile);
-    m_nodeConfig->loadConfig(_configFilePath);
+    auto nodeConfig =
+        std::make_shared<NodeConfig>(std::make_shared<bcos::crypto::KeyFactoryImpl>());
+    nodeConfig->loadGenesisConfig(_genesisFile);
+    boost::property_tree::ptree config;
+    boost::property_tree::read_ini(_configFilePath, config);
+    nodeConfig->loadConfig(config);
+    initConfig(std::move(nodeConfig), config, _privateKeyPath, _airVersion);
+}
+
+void Initializer::initConfig(NodeConfig::Ptr nodeConfig, boost::property_tree::ptree const& config,
+    std::string const& _privateKeyPath, bool _airVersion)
+{
+    m_nodeConfig = std::move(nodeConfig);
     // Cross-file invariants (config.ini settings whose legality depends on the genesis
     // lane) — checkable only after BOTH files are loaded.
     m_nodeConfig->validateELModeInvariants();
@@ -163,14 +173,12 @@ void Initializer::initConfig(std::string const& _configFilePath, std::string con
         privateKeyPath = _privateKeyPath;
     }
     m_protocolInitializer->loadKeyPair(privateKeyPath);
-    boost::property_tree::ptree pt;
-    boost::property_tree::read_ini(_configFilePath, pt);
     m_nodeConfig->loadNodeServiceConfig(
-        m_protocolInitializer->keyPair()->publicKey()->hex(), pt, false);
+        m_protocolInitializer->keyPair()->publicKey()->hex(), config, false);
     if (!_airVersion)
     {
         // load the service config
-        m_nodeConfig->loadServiceConfig(pt);
+        m_nodeConfig->loadServiceConfig(config);
     }
 }
 
@@ -1242,6 +1250,20 @@ void Initializer::initNotificationHandlers(bcos::rpc::RPCInterface::Ptr _rpc)
             [_rpc, groupID, nodeName](bcos::protocol::BlockNumber number) {
                 INITIALIZER_LOG(DEBUG) << "Notify blocknumber: " << number;
                 _rpc->asyncNotifyBlockNumber(groupID, nodeName, number, [](bcos::Error::Ptr) {});
+            });
+    }
+
+    // Ethereum dev blocks are committed directly by the built-in consensus driver
+    // through EngineService, bypassing the scheduler's block-number callback.
+    if (m_singleNodeConsensus && m_executorVersion == bcos::ledger::ETHEREUM_EXECUTOR_VERSION)
+    {
+        m_singleNodeConsensus->setBlockNumberNotifier(
+            [weakRpc = std::weak_ptr<bcos::rpc::RPCInterface>(_rpc), groupID, nodeName](
+                bcos::protocol::BlockNumber number) {
+                if (auto rpc = weakRpc.lock())
+                {
+                    rpc->asyncNotifyBlockNumber(groupID, nodeName, number, [](bcos::Error::Ptr) {});
+                }
             });
     }
 
