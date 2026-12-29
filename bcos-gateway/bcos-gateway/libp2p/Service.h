@@ -16,9 +16,10 @@
 #include <bcos-task/Channel.h>
 #include <boost/asio/steady_timer.hpp>
 #include <array>
-#include <cstdint>
 #include <atomic>
+#include <cstdint>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 
 
@@ -117,10 +118,14 @@ public:
 
     void eraseHandlerByMsgType(uint16_t _type) override;
 
-    // Global bounded inbound channel and its fixed pool of homogeneous pull workers.
-    // Queue budget is fixed to DEFAULT_INBOUND_QUEUE_* and worker count defaults to the pool's
-    // IOServicePool size (or hardware_concurrency if unavailable). start() after stop() starts a
-    // fresh generation with a fresh channel if the previous one was cancelled.
+    // Global bounded inbound ring and its fixed pool of homogeneous pull workers.
+    // DEFAULT_INBOUND_QUEUE_SIZE / _BYTES bound ring occupancy only (stats().bytes). Parked
+    // producers hold at most one decoded message each in their SendAwaitable (observable via
+    // stats().producerWaiters / stats().parkedBytes, count bounded by Host::maxConcurrentSessions),
+    // and a consumer direct handoff holds one item in that consumer's slot; each decoded payload
+    // is capped at 32MiB by MAX_MESSAGE_LENGTH and ZstdCompress::MAX_UNCOMPRESSED_SIZE. Worker
+    // count defaults to IOServicePool size (or hardware_concurrency). One-shot lifecycle: start()
+    // runs at most once and is a no-op after stop(); to restart create a new Service instance.
     constexpr static std::size_t DEFAULT_INBOUND_QUEUE_SIZE = 16384;
     constexpr static std::size_t DEFAULT_INBOUND_QUEUE_BYTES = 256ULL * 1024 * 1024;
 
@@ -159,10 +164,10 @@ protected:
     virtual void callNewSessionHandlers(const P2PSession::Ptr& _session);
     virtual void callDeleteSessionHandlers(const P2PSession::Ptr& _session);
 
-    static task::Task<void> acceptPump(std::shared_ptr<Host> _host,
-        std::weak_ptr<Service> _weakSelf, std::uint64_t _generation);
-    task::Task<void> workerLoop(std::weak_ptr<Service> _weakSelf,
-        std::shared_ptr<InboundChannel> _channel, std::uint64_t _generation);
+    static task::Task<void> acceptPump(
+        std::shared_ptr<Host> _host, std::weak_ptr<Service> _weakSelf);
+    task::Task<void> workerLoop(
+        std::weak_ptr<Service> _weakSelf, std::shared_ptr<InboundChannel> _channel);
     void dispatchInbound(InboundMessage&& _inbound);
     void onSessionClosed(NetworkException _error, P2PSession::Ptr _p2pSession);
     void ensureInboundChannel();
@@ -187,11 +192,21 @@ protected:
     P2PInfo m_selfInfo;
     P2pID m_nodeID;
     std::optional<boost::asio::steady_timer> m_timer;
-    std::atomic_bool m_run{false};
+    // One-shot lifecycle state: Created -> Running (first start() CAS) or Created/Running ->
+    // Stopped (first stop() exchange). Stopped has no outgoing edge; stop() publishes Stopped
+    // before taking x_sessions so onConnect's locked re-check linearizes admission against stop.
+    // No Service-level future members: Host::stop() and ~IOServicePool provide the barriers.
+    enum class State
+    {
+        Created,
+        Running,
+        Stopped
+    };
+    std::atomic<State> m_state{State::Created};
+    bool running() const { return m_state.load(std::memory_order_acquire) == State::Running; }
 
     std::shared_ptr<InboundChannel> m_inboundChannel;
     mutable std::shared_mutex x_inboundChannel;
-    std::atomic<uint64_t> m_generation{0};
     std::size_t m_inboundWorkerCount{0};
 
     std::array<MessageHandler, bcos::gateway::GatewayMessageType::All> m_msgHandlers{};

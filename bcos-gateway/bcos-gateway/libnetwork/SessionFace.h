@@ -53,9 +53,11 @@ public:
     // doubles source-compatible. setCloseHandler fires at most once from drop() on the teardown
     // executor (or inline once network is down). setP2PSession binds the owning P2PSession weak
     // reference carried in queue items.
-    virtual void setCloseHandler(std::function<void(NetworkException, SessionFace::Ptr)> /*handler*/)
+    virtual void setCloseHandler(
+        std::function<void(NetworkException, SessionFace::Ptr)> /*handler*/)
     {}
     virtual void setP2PSession(std::weak_ptr<P2PSession> /*p2pSession*/) {}
+
 
     // Outgoing pre-send check (rate limiting). _wireLength is the actual frame size including the
     // payload views — a zero-copy message does not carry its payload, so message.length() alone

@@ -86,7 +86,7 @@ public:
     FakeHost_FIB184(bcos::crypto::Hash::Ptr _hash, std::shared_ptr<ASIOInterface> _asioInterface)
       : Host(_hash, _asioInterface, nullptr)
     {
-        m_run = true;
+        m_state.store(State::Running, std::memory_order_release);
     }
     bool callTryAcquireSessionSlot(std::string const& addr) { return tryAcquireSessionSlot(addr); }
     void callReleaseSessionSlot(std::string const& addr) { releaseSessionSlot(addr); }

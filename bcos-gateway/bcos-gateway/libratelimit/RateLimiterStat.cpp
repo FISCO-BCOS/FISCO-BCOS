@@ -96,13 +96,12 @@ std::optional<std::string> Stat::toString(const std::string& _prefix, uint32_t _
 
 void RateLimiterStat::start()
 {
-    if (m_running)
+    if (m_running.exchange(true))
     {
         GATEWAY_LOG(INFO) << LOG_BADGE("RateLimiterStat")
                           << LOG_DESC("ratelimiter stat is running");
         return;
     }
-    m_running = true;
 
     m_statTimer = std::make_shared<Timer>(*m_ioContext, m_statInterval, "ratelimiter_reporter");
 
@@ -132,14 +131,12 @@ void RateLimiterStat::start()
 
 void RateLimiterStat::stop()
 {
-    if (!m_running)
+    if (!m_running.exchange(false))
     {
         GATEWAY_LOG(INFO) << LOG_BADGE("RateLimiterStat")
                           << LOG_DESC("ratelimiter stat has been stopped");
         return;
     }
-
-    m_running = false;
     if (m_statTimer)
     {
         m_statTimer->stop();

@@ -88,7 +88,7 @@ public:
     FakeHost_Reactor(bcos::crypto::Hash::Ptr hash, std::shared_ptr<ASIOInterface> asioInterface)
       : Host(std::move(hash), std::move(asioInterface), nullptr)
     {
-        m_run = true;
+        m_state.store(State::Running, std::memory_order_release);
     }
 };
 

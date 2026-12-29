@@ -309,9 +309,7 @@ BOOST_AUTO_TEST_CASE(mpmcStressDeliversEveryItemExactlyOnce)
 
 BOOST_AUTO_TEST_CASE(posterFailureFallsBackToInlineResumeForBothSides)
 {
-    auto throwingPoster = [](std::function<void()>) {
-        throw std::runtime_error("poster failure");
-    };
+    auto throwingPoster = [](std::function<void()>) { throw std::runtime_error("poster failure"); };
 
     Channel<int> consumerSide(throwingPoster, 4);
     std::promise<int> got;
@@ -325,9 +323,8 @@ BOOST_AUTO_TEST_CASE(posterFailureFallsBackToInlineResumeForBothSides)
     producerSide.push(1);
     std::promise<bool> sent;
     bcos::task::wait([](Channel<int>& ch, std::promise<bool>& out) -> Task<void> {
-        out.set_value(co_await ch.send(2, [](std::function<void()>) {
-            throw std::runtime_error("producer poster failure");
-        }));
+        out.set_value(co_await ch.send(
+            2, [](std::function<void()>) { throw std::runtime_error("producer poster failure"); }));
     }(producerSide, sent));
     BOOST_CHECK_EQUAL(syncWait(producerSide.recv()), 1);
     BOOST_CHECK(sent.get_future().get());
@@ -452,8 +449,7 @@ Task<void> recvStoreValue(Channel<int>& ch, int& out, std::atomic<int>& done)
     done.fetch_add(1, std::memory_order_relaxed);
 }
 
-Task<void> recvCatchRun(
-    Channel<int>& ch, std::function<void()> onError, std::atomic<int>& caught)
+Task<void> recvCatchRun(Channel<int>& ch, std::function<void()> onError, std::atomic<int>& caught)
 {
     try
     {
@@ -561,7 +557,8 @@ BOOST_AUTO_TEST_CASE(deferredProducerWakeIsRevokedWhenFrameDestroyedBeforeDispat
 BOOST_AUTO_TEST_CASE(unexecutedDroppedPosterWakeStillSettlesConsumerAndProducer)
 {
     std::vector<std::function<void()>> consumerPosted;
-    Channel<int> consumerCh([&](std::function<void()> f) { consumerPosted.push_back(std::move(f)); }, 2);
+    Channel<int> consumerCh(
+        [&](std::function<void()> f) { consumerPosted.push_back(std::move(f)); }, 2);
     int out = -1;
     std::atomic<int> consumerDone{0};
     auto consumerTask = recvStoreValue(consumerCh, out, consumerDone);
@@ -645,6 +642,246 @@ BOOST_AUTO_TEST_CASE(parkedConsumerHandoffBypassesRingAndKeepsQueueInvariant)
     posted[0]();
     BOOST_CHECK_EQUAL(done.load(), 1);
     BOOST_CHECK_EQUAL(out, 7);
+}
+
+namespace
+{
+struct MoveBudget
+{
+    std::atomic<bool> active{false};
+    std::atomic<int> movesBeforeThrow{0};
+};
+
+struct ThrowOnMoveItem
+{
+    int tag = 0;
+    std::size_t bytes = 0;
+    std::shared_ptr<MoveBudget> budget;
+
+    ThrowOnMoveItem() = default;
+    ThrowOnMoveItem(int _tag, std::size_t _bytes, std::shared_ptr<MoveBudget> _budget)
+      : tag(_tag), bytes(_bytes), budget(std::move(_budget))
+    {}
+
+    ThrowOnMoveItem(const ThrowOnMoveItem&) = delete;
+    ThrowOnMoveItem& operator=(const ThrowOnMoveItem&) = delete;
+
+    ThrowOnMoveItem(ThrowOnMoveItem&& other)
+      : tag(other.tag), bytes(other.bytes), budget(other.budget)
+    {
+        if (budget && budget->active.load(std::memory_order_relaxed))
+        {
+            int const prev = budget->movesBeforeThrow.fetch_sub(1, std::memory_order_relaxed);
+            if (prev == 0)
+            {
+                budget->active.store(false, std::memory_order_relaxed);
+                throw std::runtime_error("injected item move failure");
+            }
+        }
+    }
+
+    ThrowOnMoveItem& operator=(ThrowOnMoveItem&&) = delete;
+};
+
+Task<void> sendItemStoreResult(Channel<ThrowOnMoveItem>& ch, ThrowOnMoveItem value,
+    Channel<ThrowOnMoveItem>::Poster poster,
+    std::shared_ptr<Channel<ThrowOnMoveItem>::SendCancelState> token, std::atomic<int>& result)
+{
+    bool ok = co_await ch.send(std::move(value), std::move(poster), std::move(token));
+    result.store(ok ? 1 : 0, std::memory_order_release);
+}
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(cancelAdvancesEligibleProducersBehindCancelledHeadWithoutRecv)
+{
+    Channel<int> ch(
+        inlinePoster(), 8, 100, [](const int& v) { return static_cast<std::size_t>(v); });
+    BOOST_REQUIRE(ch.push(90));
+
+    std::vector<std::function<void()>> postedA, postedB;
+    auto tokenA = std::make_shared<Channel<int>::SendCancelState>();
+    auto tokenB = std::make_shared<Channel<int>::SendCancelState>();
+    std::atomic<int> resultA{99}, resultB{99};
+    auto tA = sendStoreResult(
+        ch, 20, [&](std::function<void()> f) { postedA.push_back(std::move(f)); }, tokenA, resultA);
+    auto tB = sendStoreResult(
+        ch, 10, [&](std::function<void()> f) { postedB.push_back(std::move(f)); }, tokenB, resultB);
+    tA.start();
+    tB.start();
+    BOOST_REQUIRE_EQUAL(ch.stats().producerWaiters, 2U);
+    BOOST_CHECK_EQUAL(ch.stats().bytes, 90U);
+    BOOST_CHECK_EQUAL(ch.stats().parkedBytes, 30U);
+
+    tokenA->cancel();
+
+    // B (10B) now fits in the remaining byte budget without any recv; it is admitted into the
+    // ring under the mutex before its wake is posted. Only A's cancellation wake is pending.
+    BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 0U);
+    BOOST_CHECK_EQUAL(ch.size(), 2U);
+    BOOST_CHECK_EQUAL(ch.stats().bytes, 100U);
+    BOOST_CHECK_EQUAL(ch.stats().parkedBytes, 0U);
+    BOOST_CHECK_EQUAL(postedA.size(), 1U);
+    BOOST_CHECK_EQUAL(postedB.size(), 1U);
+    BOOST_CHECK_EQUAL(resultA.load(), 99);
+    BOOST_CHECK_EQUAL(resultB.load(), 99);
+
+    postedA.front()();
+    postedA.clear();
+    BOOST_CHECK_EQUAL(resultA.load(), 0);
+    BOOST_CHECK_EQUAL(resultB.load(), 99);
+
+    postedB.front()();
+    postedB.clear();
+    BOOST_CHECK_EQUAL(resultB.load(), 1);
+
+    BOOST_CHECK_EQUAL(syncWait(ch.recv()), 90);
+    BOOST_CHECK_EQUAL(syncWait(ch.recv()), 10);
+    BOOST_CHECK_EQUAL(ch.size(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(recvFulfillItemMoveFailureKeepsPoppedItemAndDispatchesAllCommittedWakes)
+{
+    auto budget = std::make_shared<MoveBudget>();
+    std::vector<std::function<void()>> posted;
+    Channel<ThrowOnMoveItem> ch(
+        inlinePoster(), 64, 100, [](const ThrowOnMoveItem& item) { return item.bytes; });
+
+    ThrowOnMoveItem filler(-1, 90, budget);
+    BOOST_REQUIRE(ch.push(filler));
+
+    std::vector<std::shared_ptr<Channel<ThrowOnMoveItem>::SendCancelState>> tokens(10);
+    std::vector<std::shared_ptr<std::atomic<int>>> results(10);
+    std::vector<std::optional<Task<void>>> tasks;
+    tasks.reserve(10);
+    for (int i = 0; i < 10; ++i)
+    {
+        tokens[i] = std::make_shared<Channel<ThrowOnMoveItem>::SendCancelState>();
+        results[i] = std::make_shared<std::atomic<int>>(99);
+        tasks.emplace_back(sendItemStoreResult(
+            ch, ThrowOnMoveItem(100 + i, 20, budget),
+            [&](std::function<void()> f) { posted.push_back(std::move(f)); }, tokens[i],
+            *results[i]));
+        tasks.back()->start();
+    }
+    BOOST_REQUIRE_EQUAL(ch.stats().producerWaiters, 10U);
+
+    // Pop the 90B filler. Budget = 5 moves: pop filler (1) + 4 producers succeed, then the 5th
+    // producer's move throws after those 4 are already committed into the local wake batch.
+    budget->movesBeforeThrow.store(5, std::memory_order_relaxed);
+    budget->active.store(true, std::memory_order_release);
+
+    bool threw = false;
+    int poppedTag = -999;
+    {
+        auto ra = ch.recv();
+        try
+        {
+            BOOST_CHECK(!ra.await_suspend(std::noop_coroutine()));
+            poppedTag = ra.await_resume().tag;
+        }
+        catch (...)
+        {
+            threw = true;
+        }
+    }
+
+    BOOST_CHECK(!threw);
+    BOOST_CHECK_EQUAL(poppedTag, -1);  // recv's own popped item was not lost
+    BOOST_CHECK_EQUAL(ch.size(), 5U);  // 4 pre-failure + index 5 backfills freed budget
+    BOOST_CHECK_EQUAL(ch.stats().bytes, 100U);
+    BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 4U);  // indices 6..9 still parked
+    BOOST_CHECK_EQUAL(posted.size(), 6U);  // indices 0..5 (incl. rejected index 4) all dispatched
+
+    for (auto& f : posted)
+    {
+        f();
+    }
+    posted.clear();
+
+    for (int i = 0; i < 6; ++i)
+    {
+        int const expected = (i == 4) ? 0 : 1;
+        BOOST_CHECK_EQUAL(results[i]->load(), expected);
+    }
+    for (int i = 6; i < 10; ++i)
+    {
+        BOOST_CHECK_EQUAL(results[i]->load(), 99);
+    }
+
+    ch.cancel();
+    for (auto& f : posted)
+    {
+        f();
+    }
+    posted.clear();
+    for (int i = 6; i < 10; ++i)
+    {
+        BOOST_CHECK_EQUAL(results[i]->load(), 0);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(frameDestroyFulfillMoveFailureStillDispatchesCollectedWakes)
+{
+    auto budget = std::make_shared<MoveBudget>();
+    std::vector<std::function<void()>> posted;
+    Channel<ThrowOnMoveItem> ch(
+        inlinePoster(), 64, 100, [](const ThrowOnMoveItem& item) { return item.bytes; });
+
+    ThrowOnMoveItem filler(-1, 80, budget);
+    BOOST_REQUIRE(ch.push(filler));
+
+    std::vector<std::shared_ptr<Channel<ThrowOnMoveItem>::SendCancelState>> tokens(10);
+    std::vector<std::shared_ptr<std::atomic<int>>> results(10);
+    std::vector<std::optional<Task<void>>> tasks;
+    tasks.reserve(10);
+    for (int i = 0; i < 10; ++i)
+    {
+        std::size_t const bytes = (i == 0) ? 30 : 4;
+        tokens[i] = std::make_shared<Channel<ThrowOnMoveItem>::SendCancelState>();
+        results[i] = std::make_shared<std::atomic<int>>(99);
+        tasks.emplace_back(sendItemStoreResult(
+            ch, ThrowOnMoveItem(100 + i, bytes, budget),
+            [&](std::function<void()> f) { posted.push_back(std::move(f)); }, tokens[i],
+            *results[i]));
+        tasks.back()->start();
+    }
+    BOOST_REQUIRE_EQUAL(ch.stats().producerWaiters, 10U);
+
+    // Destroy 30B head (index 0): its frame destructor reconsiders 4B followers (#1..#6 fit
+    // byte budget). Two followers move fine, follower #3's move throws inside ~SendAwaitable.
+    budget->movesBeforeThrow.store(2, std::memory_order_relaxed);
+    budget->active.store(true, std::memory_order_release);
+    tasks[0].reset();
+
+    BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 3U);  // indices 7..9 still linked
+    BOOST_CHECK_EQUAL(posted.size(), 6U);               // indices 1..6 wakes all dispatched
+
+    for (auto& f : posted)
+    {
+        f();
+    }
+    posted.clear();
+
+    for (int i = 1; i <= 6; ++i)
+    {
+        int const expected = (i == 3) ? 0 : 1;
+        BOOST_CHECK_EQUAL(results[i]->load(), expected);
+    }
+    for (int i = 7; i < 10; ++i)
+    {
+        BOOST_CHECK_EQUAL(results[i]->load(), 99);
+    }
+
+    ch.cancel();
+    for (auto& f : posted)
+    {
+        f();
+    }
+    posted.clear();
+    for (int i = 7; i < 10; ++i)
+    {
+        BOOST_CHECK_EQUAL(results[i]->load(), 0);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

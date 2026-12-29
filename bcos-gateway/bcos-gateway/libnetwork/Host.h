@@ -51,8 +51,8 @@ using x509PubHandler = std::function<bool(X509* x509, std::string& pubHex)>;
 
 // Lifetime contract: a started Host must be stopped (stop()) BEFORE its last strong reference
 // is released. The acceptLoop coroutine frame holds a strong Host reference for its whole life
-// and exits only when stop() clears m_run and cancels the acceptor, so a Host that is started
-// but never stopped is never destroyed — it keeps the ASIOInterface, the acceptor and the
+// and exits only when stop() moves state to Stopped and cancels the acceptor, so a Host that is
+// started but never stopped is never destroyed — it keeps the ASIOInterface, the acceptor and the
 // teardown executor alive with it. ~Host calls stop() defensively, but the destructor can only
 // run once every strong reference — including the accept loop's — is already gone, so it cannot
 // substitute for an explicit stop().
@@ -71,7 +71,11 @@ public:
 
     virtual uint16_t listenPort() const;
 
+    // One-shot lifecycle: start() runs at most once per Host instance and is a no-op once stop()
+    // has been called (same-instance restart is unsupported; create a new Host to restart).
     virtual void start();
+    // Idempotent and safe from multiple threads. External control threads wait (bounded) for
+    // acceptLoop exit; I/O pool threads never block on own-executor completion.
     virtual void stop();
 
     /**
@@ -257,7 +261,7 @@ protected:
     std::string obtainCommonNameFromSubject(std::string const& subject);
 
     /// called by 'startedWorking' to accept connections
-    void startAccept(boost::system::error_code error = boost::system::error_code());
+    void startAccept();
     /// functions called after openssl handshake,
     /// maily to get node id and verify whether the certificate has been expired
     /// @return: node id of the connected peer
@@ -327,6 +331,8 @@ protected:
     /// representing to the network state
     std::shared_ptr<ASIOInterface> m_asioInterface;
     std::shared_ptr<SessionFactory> m_sessionFactory;
+    // Created once in the Host constructor and never reassigned by Host::start()/stop(): readers
+    // (handshakeServer, acceptSession) can copy it lock-free without racing.
     std::shared_ptr<task::Channel<AcceptedConnection>> m_acceptChannel;
     std::shared_ptr<task::Channel<AcceptedConnection>> makeAcceptChannel();
     int m_connectTimeThre = 50000;
@@ -348,26 +354,25 @@ protected:
     std::function<bool(X509* x509, std::string& pubHex)> m_sslContextPubHandler;
     std::function<bool(X509* x509, std::string& pubHex)> m_sslContextPubHandlerWithoutExtInfo;
 
-    // Network run flag. Written by start()/stop() from the caller's thread, read as the accept
-    // loop's condition on the acceptor's io_context thread (Host::acceptLoop) and by
-    // haveNetwork() from every session thread. Must be atomic: the new Host contract makes
-    // observing m_run == false the only mechanism that releases the accept loop's strong Host
-    // reference, so a torn/stale read would re-arm async_accept after the cancel was consumed
-    // and make the Host immortal.
-    std::atomic<bool> m_run{false};
+    // One-shot network lifecycle state: Created -> Running (start() CAS under x_acceptLifecycle)
+    // or Created/Running -> Stopped (first stop() exchange, or startAccept launch failure).
+    // Stopped has no outgoing edge, so a failed start() or start-after-stop cannot reactivate Host.
+    enum class State
+    {
+        Created,
+        Running,
+        Stopped
+    };
+    std::atomic<State> m_state{State::Created};
+    bool running() const { return m_state.load(std::memory_order_acquire) == State::Running; }
+    mutable std::mutex x_acceptLifecycle;
 
-    // Accept-loop exit latch (see Host::stop). The loop's frame holds a strong Host reference,
-    // forming a reference cycle (frame -> Host -> ASIOInterface -> IOServicePool -> io_context ->
-    // pending async_accept -> the frame) whose only cut point is the cancel Host::stop() posts
-    // to the acceptor's io_context — if that cancel is lost (the io_context was already stopped
-    // or drained, or the post threw), nothing else ends the loop and the whole graph leaks
-    // silently. stop() therefore waits on this latch with a bounded timeout and logs loudly on
-    // expiry, turning the silent permanent leak into a bounded wait plus a diagnosable line.
-    // m_acceptLoopStarted gates the wait (a Host whose loop never ran has nothing to wait for);
-    // the promise is satisfied when acceptLoop returns. The frame-destroy rescue path never
-    // satisfies it, which is exactly the case the timeout exists to diagnose.
+    // Whether the acceptLoop coroutine was launched (distinct from m_state == Running: start()
+    // with a null acceptor never launches acceptLoop). Guards whether stop() should wait on the
+    // exit future below. Single accept-loop exit latch, shared_future is multi-waiter safe.
     std::atomic<bool> m_acceptLoopStarted{false};
-    std::promise<void> m_acceptLoopExit;
+    std::promise<void> m_acceptLoopExitPromise;
+    std::shared_future<void> m_acceptLoopExitFuture;
 
     P2PInfo m_p2pInfo;
 

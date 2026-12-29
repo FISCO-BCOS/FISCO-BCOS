@@ -63,7 +63,7 @@ public:
     void arm()
     {
         m_xNodesPtr = &x_nodes;
-        m_run = true;
+        m_state.store(State::Running, std::memory_order_release);
         m_staticNodes[NodeIPEndpoint("127.0.0.1", 30300)] = "peerRawP2pID";
     }
 
@@ -99,16 +99,13 @@ public:
     // Test hooks.
     size_t staticNodeCount() const { return m_staticNodes.size(); }
     void probeIsConnected() { isConnected("peerRawP2pID"); }
-    // heartBeat is aborted mid-way (via the throw) so m_host is never set; clear m_run so
-    // stop() does not dereference the null host.
-    void disarm() { m_run = false; }
+    // heartBeat is aborted mid-way (via the throw) so m_host is never set; move state to Stopped
+    // so ~Service()->stop() takes the already-stopped path and skips session teardown.
+    void disarm() { m_state.store(State::Stopped, std::memory_order_release); }
 
-    // Exception-safety guard. arm() sets m_run=true without a host; Service::stop() runs its whole
-    // body (including m_host->stop()) whenever m_run is true. If any BOOST_REQUIRE below throws
-    // before the explicit disarm(), the fixture unwinds and ~Service()->stop() would dereference
-    // the null m_host and SIGSEGV the whole test binary with no report. Resetting m_run here makes
-    // teardown safe regardless of where a check throws.
-    ~ProbeService() override { m_run = false; }
+    // Exception-safety guard: if any BOOST_REQUIRE below throws before disarm(), resetting state
+    // to Stopped keeps ~Service()->stop() on its idempotent already-stopped path.
+    ~ProbeService() override { m_state.store(State::Stopped, std::memory_order_release); }
 
     std::shared_mutex* m_xNodesPtr = nullptr;
     mutable std::atomic<bool> m_xNodesHeldDuringIsConnected{false};

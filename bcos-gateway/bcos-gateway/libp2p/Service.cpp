@@ -16,14 +16,17 @@
 #include "bcos-utilities/BoostLog.h"
 #include "bcos-utilities/Common.h"
 #include "bcos-utilities/LogStream.h"
+#include <bcos-task/Deadline.h>
+#include <bcos-task/FireAwaitable.h>
 #include <bcos-task/Wait.h>
 #include <boost/random.hpp>
 #include <boost/throw_exception.hpp>
+#include <algorithm>
+#include <chrono>
 #include <range/v3/view/single.hpp>
 #include <ranges>
-#include <chrono>
-#include <thread>
 #include <shared_mutex>
+#include <thread>
 #include <utility>
 
 using namespace bcos;
@@ -31,6 +34,44 @@ using namespace bcos::gateway;
 using namespace bcos::protocol;
 
 static const uint32_t CHECK_INTERVAL = 10000;
+
+namespace
+{
+void safeDisconnect(const SessionFace::Ptr& session, DisconnectReason reason) noexcept
+{
+    if (!session)
+    {
+        return;
+    }
+    try
+    {
+        session->disconnect(reason);
+    }
+    catch (...)
+    {}
+}
+
+bool pumpStopped(std::weak_ptr<Service> const& weak, std::shared_ptr<Host> const& host) noexcept
+{
+    auto self = weak.lock();
+    return !self || !self->active() || !host || !host->haveNetwork();
+}
+
+bcos::task::Task<void> backoffSleep(std::shared_ptr<Host> host, uint32_t ms)
+{
+    try
+    {
+        if (host && host->asioInterface())
+        {
+            (void)co_await task::awaitableSleep(host->asioInterface()->ioContext(), ms);
+            co_return;
+        }
+    }
+    catch (...)
+    {}
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+}  // namespace
 
 Service::Service(P2PInfo const& _p2pInfo) : m_selfInfo(_p2pInfo), m_nodeID(m_selfInfo.rawP2pID)
 {
@@ -65,26 +106,19 @@ Service::~Service()
 
 void Service::start()
 {
-    // Check already-running BEFORE touching channels or factory: repeated start() on a running
-    // service must not rewrite SessionFactory's shared_ptr concurrently with createSession().
-    if (m_run.exchange(true))
+    // One-shot lifecycle: start once per instance; any repeated start or start after stop is a
+    // pure no-op and never touches channels, factory or Host.
+    State expected = State::Created;
+    if (!m_state.compare_exchange_strong(expected, State::Running, std::memory_order_acq_rel))
     {
         return;
     }
-    std::uint64_t const generation = m_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+
     std::shared_ptr<InboundChannel> channel;
     std::size_t workerCount = 0;
     {
         std::unique_lock lock(x_inboundChannel);
         ensureInboundChannelLocked();
-        if (m_inboundChannel->closed())
-        {
-            m_inboundChannel = createInboundChannel();
-            if (m_host && m_host->sessionFactory())
-            {
-                m_host->sessionFactory()->setInboundChannel(m_inboundChannel);
-            }
-        }
         channel = m_inboundChannel;
         workerCount = m_inboundWorkerCount;
     }
@@ -92,24 +126,49 @@ void Service::start()
     auto weakSelf = weak_from_this();
     for (std::size_t i = 0; i < workerCount; ++i)
     {
-        task::wait(workerLoop(weakSelf, channel, generation));
+        task::wait(workerLoop(weakSelf, channel));
+    }
+    // If a concurrent stop() intervened while launching workers, workers see Stopped state /
+    // closed channel and exit on their own; skip starting Host and acceptPump.
+    if (!running())
+    {
+        return;
     }
     if (m_host)
     {
-        // Host::start() recreates a fresh accept channel if stop() cancelled the old one, so it
-        // must run before acceptPump attaches through acceptSession(). Any accept pushes racing
-        // ahead of acceptPump are buffered by the bounded accept ring.
         m_host->start();
-        task::wait(acceptPump(m_host, weakSelf, generation));
-        heartBeat();
+        if (m_host->haveNetwork())
+        {
+            task::wait(acceptPump(m_host, weakSelf));
+            heartBeat();
+        }
+        else
+        {
+            // Host failed to bring network up: run full idempotent stop() so this Service is
+            // terminally Stopped (cannot be restarted) and Host/channel/workers are cleaned up.
+            stop();
+        }
     }
 }
 
 void Service::stop()
 {
-    bool wasRunning = m_run.exchange(false);
-    m_generation.fetch_add(1, std::memory_order_acq_rel);
-    if (wasRunning && m_timer)
+    bool firstStop =
+        (m_state.exchange(State::Stopped, std::memory_order_acq_rel) != State::Stopped);
+
+    // Host::stop() is idempotent: external threads wait for acceptLoop exit inside it while pool
+    // worker threads never block on their own executor. Close jobs posted by drop() run on socket
+    // executors and are drained by ~IOServicePool before pool destruction.
+    if (m_host)
+    {
+        m_host->stop();
+    }
+    if (!firstStop)
+    {
+        return;
+    }
+
+    if (m_timer)
     {
         m_timer->cancel();
     }
@@ -125,21 +184,11 @@ void Service::stop()
         m_sessions.clear();
     }
 
-    // All channel cancel / drop / onDisconnect callbacks below run without x_sessions held:
-    // once haveNetwork() is false they execute inline and take x_sessions in onDisconnect().
-    if (m_host)
-    {
-        m_host->stop();
-    }
-
     std::shared_ptr<InboundChannel> channel;
     {
         std::shared_lock lock(x_inboundChannel);
         channel = m_inboundChannel;
     }
-    // Cancel after Host::stop() so posters run wakes inline on this thread (network is down),
-    // settling parked workers and readLoops before stop() returns rather than leaving wakes in
-    // pool queues that executor teardown could drop unexecuted.
     if (channel)
     {
         channel->cancel(std::make_exception_ptr(
@@ -152,13 +201,14 @@ void Service::stop()
         {
             continue;
         }
-        session->stop(ClientQuit);
-        // P2PSession::stop() skips disconnect() when active() is already false (network stopped),
-        // so also call Session::disconnect (idempotent drop()) to close sockets and cancel sends.
-        if (session->session())
+        // P2PSession::stop() is one-shot and always disconnects its Session (whose drop() is
+        // also idempotent), so no separate Session::disconnect() pass is needed here.
+        try
         {
-            session->session()->disconnect(ClientQuit);
+            session->stop(ClientQuit);
         }
+        catch (...)
+        {}
     }
 }
 
@@ -197,184 +247,81 @@ void Service::ensureInboundChannelLocked()
     }
     if (m_inboundWorkerCount == 0)
     {
-        auto poolWorkers = (m_host && m_host->asioInterface())
-                               ? m_host->asioInterface()->ioWorkerCount()
-                               : 0;
-        m_inboundWorkerCount = poolWorkers > 0
-                                   ? poolWorkers
-                                   : std::max(1u, std::thread::hardware_concurrency());
+        auto poolWorkers =
+            (m_host && m_host->asioInterface()) ? m_host->asioInterface()->ioWorkerCount() : 0;
+        m_inboundWorkerCount =
+            poolWorkers > 0 ? poolWorkers : std::max(1u, std::thread::hardware_concurrency());
     }
 }
 
 bcos::task::Task<void> Service::acceptPump(
-    std::shared_ptr<Host> _host, std::weak_ptr<Service> _weakSelf, std::uint64_t _generation)
+    std::shared_ptr<Host> _host, std::weak_ptr<Service> _weakSelf)
 {
-    // Holds only Host (strong) and Service (weak) while suspended: releasing the last external
-    // Service owner can run ~Service -> stop() -> Host::stop(), which cancels acceptSession() and
-    // lets this frame exit instead of pinning Service forever. Lock Service only after accept
-    // completes and release it before the next suspension (inner block scope).
+    // Holds Host (strong) and Service (weak) while suspended; Host owns one immutable accept
+    // channel for its lifetime and cancels it on stop(). Only lifecycle conditions retire pump.
+    std::uint32_t backoffMs = 10;
     while (_host)
     {
         Host::AcceptedConnection accepted;
+        bool receiveFailed = false;
         try
         {
             accepted = co_await _host->acceptSession();
         }
-        catch (NetworkException const& e)
+        catch (...)
         {
-            if (auto self = _weakSelf.lock(); self && self->m_run)
+            if (pumpStopped(_weakSelf, _host))
             {
-                SERVICE_LOG(WARNING)
-                    << LOG_DESC("accept pump failed") << LOG_KV("code", e.errorCode())
-                    << LOG_KV("message", e.what());
-            }
-            co_return;
-        }
-        catch (std::exception const& e)
-        {
-            SERVICE_LOG(WARNING) << LOG_DESC("accept pump exception")
-                                 << LOG_KV("what", boost::diagnostic_information(e));
-            co_return;
-        }
-
-        {
-            auto self = _weakSelf.lock();
-            if (!self || !self->m_run ||
-                self->m_generation.load(std::memory_order_acquire) != _generation)
-            {
-                if (accepted.session)
-                {
-                    accepted.session->disconnect(ClientQuit);
-                }
                 co_return;
             }
-            try
-            {
-                self->onConnect(NetworkException{}, accepted.p2pInfo, std::move(accepted.session));
-            }
-            catch (std::exception const& e)
-            {
-                SERVICE_LOG(WARNING) << LOG_DESC("accept connection handler exception")
-                                     << LOG_KV("what", boost::diagnostic_information(e));
-            }
+            receiveFailed = true;
+            SERVICE_LOG(WARNING) << LOG_DESC("accept pump receive failed; retrying")
+                                 << LOG_KV(
+                                        "what", boost::current_exception_diagnostic_information());
         }
-    }
-}
 
-namespace
-{
-// Cooperative yield back to the pool's ASIO executor: suspends this coroutine and posts its
-// continuation, returning control to io_context::run() so socket read/write completions, timers
-// and socket teardown run between batches of inbound messages. Without periodic yields a
-// worker pulling from a non-empty queue via non-suspending recv() would never leave the pool
-// thread it started on and would starve socket IO on that io_context. State handshake mirrors
-// task::GetResultAwaitable so resume is safe and touches no frame memory after claiming.
-struct PoolYieldState
-{
-    enum State : int
-    {
-        Init,
-        Suspended,
-        Woken,
-        Done,
-    };
-    std::coroutine_handle<> handle{};
-    std::atomic<int> state{static_cast<int>(State::Init)};
-};
-
-void publishYield(const std::shared_ptr<PoolYieldState>& s) noexcept
-{
-    auto expected = static_cast<int>(PoolYieldState::State::Init);
-    if (s->state.compare_exchange_strong(expected, static_cast<int>(PoolYieldState::State::Done),
-            std::memory_order_acq_rel, std::memory_order_acquire))
-    {
-        return;
-    }
-    if (expected == static_cast<int>(PoolYieldState::State::Suspended) &&
-        s->state.compare_exchange_strong(expected, static_cast<int>(PoolYieldState::State::Woken),
-            std::memory_order_acq_rel, std::memory_order_acquire))
-    {
-        auto handle = s->handle;
-        bcos::task::detail::resumeChannelNoThrow(handle);
-    }
-}
-
-struct PoolYieldJob
-{
-    explicit PoolYieldJob(std::shared_ptr<PoolYieldState> _state) : state(std::move(_state)) {}
-    void run() noexcept { publishYield(state); }
-    ~PoolYieldJob() noexcept { publishYield(state); }
-    std::shared_ptr<PoolYieldState> state;
-};
-
-struct PoolYieldAwaitable
-{
-    using Poster = std::function<void(std::function<void()>)>;
-
-    explicit PoolYieldAwaitable(Poster _poster) : poster(std::move(_poster)) {}
-    PoolYieldAwaitable(const PoolYieldAwaitable&) = delete;
-    PoolYieldAwaitable(PoolYieldAwaitable&&) = delete;
-    PoolYieldAwaitable& operator=(const PoolYieldAwaitable&) = delete;
-    PoolYieldAwaitable& operator=(PoolYieldAwaitable&&) = delete;
-    ~PoolYieldAwaitable() = default;
-
-    bool await_ready() const noexcept { return false; }
-    bool await_suspend(std::coroutine_handle<> _handle)
-    {
-        auto state = std::make_shared<PoolYieldState>();
-        state->handle = _handle;
-        std::shared_ptr<PoolYieldJob> job;
-        try
+        if (receiveFailed)
         {
-            job = std::make_shared<PoolYieldJob>(state);
+            co_await backoffSleep(_host, backoffMs);
+            backoffMs = std::min<std::uint32_t>(backoffMs * 2, 200);
+            continue;
         }
-        catch (...)
-        {
-            return false;
-        }
-        try
-        {
-            poster([job]() mutable { job->run(); });
-        }
-        catch (...)
-        {
-            job.reset();
-        }
-        auto expected = static_cast<int>(PoolYieldState::State::Init);
-        return state->state.compare_exchange_strong(expected,
-            static_cast<int>(PoolYieldState::State::Suspended),
-            std::memory_order_acq_rel, std::memory_order_acquire);
-    }
-    void await_resume() const noexcept {}
 
-    Poster poster;
-};
-}  // namespace
-
-bcos::task::Task<void> Service::workerLoop(std::weak_ptr<Service> _weakSelf,
-    std::shared_ptr<InboundChannel> _channel, std::uint64_t _generation)
-{
-    // Pull one item at a time (work-conserving across workers), and yield back to the pool
-    // executor every budgetPerTurn items so socket IO is never starved when the queue stays full.
-    // Transient scheduling/dispatch exceptions do not retire a worker; only Service stop, a
-    // generation change, loss of Service, or channel close does.
-    constexpr std::size_t budgetPerTurn = 16;
-    auto yieldPoster = [_weakSelf](std::function<void()> fn) {
+        backoffMs = 10;
+        if (pumpStopped(_weakSelf, _host))
+        {
+            safeDisconnect(accepted.session, ClientQuit);
+            co_return;
+        }
         try
         {
             if (auto self = _weakSelf.lock())
             {
-                if (self->m_host && self->m_host->asioInterface())
-                {
-                    self->m_host->asioInterface()->post(fn);
-                    return;
-                }
+                self->onConnect(NetworkException{}, accepted.p2pInfo, std::move(accepted.session));
             }
         }
         catch (...)
         {
+            SERVICE_LOG(WARNING) << LOG_DESC("accept connection handler exception")
+                                 << LOG_KV(
+                                        "what", boost::current_exception_diagnostic_information());
         }
-        fn();
+    }
+}
+
+bcos::task::Task<void> Service::workerLoop(
+    std::weak_ptr<Service> _weakSelf, std::shared_ptr<InboundChannel> _channel)
+{
+    // Pull one item at a time (work-conserving across workers), and yield back to the pool
+    // executor every budgetPerTurn items so socket IO is never starved when the queue stays full.
+    // Transient scheduling/dispatch exceptions do not retire a worker; only Service stop,
+    // loss of Service or channel close does.
+    constexpr std::size_t budgetPerTurn = 16;
+    auto yieldPoster = [_weakSelf](std::function<void()> fn) {
+        if (auto self = _weakSelf.lock(); self && self->m_host && self->m_host->asioInterface())
+        {
+            self->m_host->asioInterface()->post(std::move(fn));
+        }
     };
     while (true)
     {
@@ -384,20 +331,13 @@ bcos::task::Task<void> Service::workerLoop(std::weak_ptr<Service> _weakSelf,
             {
                 InboundMessage inbound = co_await _channel->recv();
                 auto self = _weakSelf.lock();
-                if (!self || !self->m_run ||
-                    self->m_generation.load(std::memory_order_acquire) != _generation)
+                if (!self || !self->running())
                 {
                     co_return;
                 }
                 try
                 {
                     self->dispatchInbound(std::move(inbound));
-                }
-                catch (std::exception const& e)
-                {
-                    SERVICE_LOG(WARNING)
-                        << LOG_DESC("inbound worker dispatch failed")
-                        << LOG_KV("what", boost::diagnostic_information(e));
                 }
                 catch (...)
                 {
@@ -406,20 +346,30 @@ bcos::task::Task<void> Service::workerLoop(std::weak_ptr<Service> _weakSelf,
                         << LOG_KV("what", boost::current_exception_diagnostic_information());
                 }
             }
-            co_await PoolYieldAwaitable(yieldPoster);
+            // Cooperative yield via FireAwaitable's proven resume protocol (symmetric transfer
+            // before initiation, disarm-before-resume, destructor rescue when executor drops the
+            // posted handler unexecuted). Avoids a bespoke yield state machine in Service.
+            (void)co_await task::makeFireAwaitable<boost::system::error_code>(
+                [yieldPoster](auto handler) mutable {
+                    auto sharedHandler =
+                        std::make_shared<std::decay_t<decltype(handler)>>(std::move(handler));
+                    yieldPoster([sharedHandler]() mutable {
+                        (*sharedHandler)(boost::system::error_code{});
+                    });
+                },
+                boost::asio::error::operation_aborted);
         }
         catch (...)
         {
             auto self = _weakSelf.lock();
-            if (!self || !self->m_run ||
-                self->m_generation.load(std::memory_order_acquire) != _generation ||
-                _channel->closed())
+            if (!self || !self->running() || _channel->closed())
             {
                 co_return;
             }
-            SERVICE_LOG(WARNING)
-                << LOG_DESC("inbound worker iteration failed, keeping worker alive")
-                << LOG_KV("what", boost::current_exception_diagnostic_information());
+            SERVICE_LOG(WARNING) << LOG_DESC(
+                                        "inbound worker iteration failed, keeping worker alive")
+                                 << LOG_KV(
+                                        "what", boost::current_exception_diagnostic_information());
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
@@ -465,7 +415,7 @@ void Service::onSessionClosed(NetworkException _error, P2PSession::Ptr _p2pSessi
 
 void Service::heartBeat()
 {
-    if (!m_run)
+    if (!running())
     {
         return;
     }
@@ -503,23 +453,23 @@ void Service::heartBeat()
         // detached: each reconnect runs in its own coroutine so a stalled connect cannot block the
         // heartBeat pass; the connection result is fed to onConnect exactly like the old callback
         // (error-only on failure; success carries the established session)
-        task::wait(
-            [](std::shared_ptr<Service> _service, NodeIPEndpoint _endpoint) -> task::Task<void> {
-                try
+        task::wait([](std::shared_ptr<Service> _service,
+                       NodeIPEndpoint _endpoint) -> task::Task<void> {
+            try
+            {
+                auto [error, p2pInfo, session] = co_await _service->m_host->connect(_endpoint);
+                if (session || error.errorCode() != 0)
                 {
-                    auto [error, p2pInfo, session] = co_await _service->m_host->connect(_endpoint);
-                    if (session || error.errorCode() != 0)
-                    {
-                        _service->onConnect(std::move(error), p2pInfo, std::move(session));
-                    }
+                    _service->onConnect(std::move(error), p2pInfo, std::move(session));
                 }
-                catch (std::exception const& e)
-                {
-                    SERVICE_LOG(WARNING) << LOG_DESC("heartBeat reconnect exception")
-                                         << LOG_KV("endpoint", _endpoint)
-                                         << LOG_KV("what", boost::diagnostic_information(e));
-                }
-            }(shared_from_this(), it.first));
+            }
+            catch (...)
+            {
+                SERVICE_LOG(WARNING)
+                    << LOG_DESC("heartBeat reconnect exception") << LOG_KV("endpoint", _endpoint)
+                    << LOG_KV("what", boost::current_exception_diagnostic_information());
+            }
+        }(shared_from_this(), it.first));
     }
 
     std::shared_lock sessionLock(x_sessions);
@@ -623,15 +573,18 @@ void Service::onConnect(
     p2pSession->setService(weak_from_this());
     p2pSession->setProtocolInfo(m_localProtocol);
 
-    p2pSession->session()->setBeforeMessageHandler(
-        [this](SessionFace& session, const Message& message, uint32_t wireLength) {
-            return onBeforeMessage(session, message, wireLength);
-        });
-
-    // Note: the lock must be here, otherwise there will be more than one started sessions,
-    // and a session not maintained in m_sessions will be choosed when send messages in some cases
-    // which will cause coredump
+    // x_sessions is both the session-map lock and the linearization point against Service::stop()'s
+    // snapshot: stop() publishes Stopped (and never restarts) BEFORE locking x_sessions, so any
+    // registration acquiring x_sessions after stop's snapshot observes Stopped and rejects.
     std::unique_lock lock(x_sessions);
+    bool const staleAdmission = !running() || !m_host || !m_host->haveNetwork();
+    if (staleAdmission)
+    {
+        lock.unlock();
+        safeDisconnect(session, ClientQuit);
+        return;
+    }
+
     auto existedSession = getP2PSessionByNodeIdWithoutLock(p2pID);
     if (existedSession && existedSession->active())
     {
@@ -641,8 +594,19 @@ void Service::onConnect(
         session->disconnect(DuplicatePeer);
         return;
     }
-    // Bind pull-path context before starting the read loop (p2pSession->start()).
+    // Bind pull-path context and handlers before starting the read loop (p2pSession->start()).
+    // Both callbacks hold Service weakly so a retained Session cannot keep a stopped Service
+    // alive or dereference a destroyed Service through raw `this`.
     session->setP2PSession(p2pSession);
+    session->setBeforeMessageHandler(
+        [weakService = weak_from_this()](SessionFace& _session, const Message& message,
+            uint32_t wireLength) -> std::optional<bcos::Error> {
+            if (auto service = weakService.lock())
+            {
+                return service->onBeforeMessage(_session, message, wireLength);
+            }
+            return bcos::Error::buildError("", P2PExceptionType::Disconnect, "ServiceStopped");
+        });
     session->setCloseHandler(
         [weakService = weak_from_this(), p2pSessionWeak = std::weak_ptr<P2PSession>(p2pSession)](
             NetworkException e, SessionFace::Ptr) mutable {
@@ -653,19 +617,26 @@ void Service::onConnect(
                 service->onSessionClosed(std::move(e), std::move(p2p));
             }
         });
-    p2pSession->start();
-    sendProtocol(p2pSession);
-    updateStaticNodes(session->socket(), p2pID);
 
-    if (existedSession)
+    bool const insertedNew = (existedSession == nullptr);
+    try
     {
+        p2pSession->start();
+        sendProtocol(p2pSession);
+        updateStaticNodes(session->socket(), p2pID);
+
         m_sessions[p2pID] = p2pSession;
-        lock.unlock();
     }
-    else
+    catch (...)
     {
-        m_sessions.insert(std::make_pair(p2pID, p2pSession));
+        // Never leave a started session outside m_sessions or untracked on exception.
         lock.unlock();
+        safeDisconnect(session, ClientQuit);
+        throw;
+    }
+    lock.unlock();
+    if (insertedNew && running())
+    {
         callNewSessionHandlers(p2pSession);
     }
     // accepted sockets are bound to the listen port, dialled ones to an ephemeral port
@@ -1168,7 +1139,7 @@ bcos::task::Task<std::optional<Message>> bcos::gateway::Service::sendMessageByNo
 }
 bool bcos::gateway::Service::active()
 {
-    return m_run;
+    return running();
 }
 bcos::gateway::P2pID bcos::gateway::Service::id() const
 {

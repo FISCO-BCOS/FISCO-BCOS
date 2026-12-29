@@ -38,13 +38,12 @@ GatewayRateLimiter::~GatewayRateLimiter()
 
 void GatewayRateLimiter::start()
 {
-    if (m_running)
+    if (m_running.exchange(true))
     {
         GATEWAY_LOG(INFO) << LOG_BADGE("GatewayRateLimiter")
                           << LOG_DESC("gateway ratelimiter is running");
         return;
     }
-    m_running = true;
     auto enableOutRateLimit = m_rateLimiterManager->rateLimiterConfig().enableOutRateLimit();
     auto enableInRateLimit = m_rateLimiterManager->rateLimiterConfig().enableInRateLimit();
     bool startStat = false;
@@ -63,14 +62,12 @@ void GatewayRateLimiter::start()
 
 void GatewayRateLimiter::stop()
 {
-    if (!m_running)
+    if (!m_running.exchange(false))
     {
         GATEWAY_LOG(INFO) << LOG_BADGE("GatewayRateLimiter")
                           << LOG_DESC("gateway ratelimiter has been stopped");
         return;
     }
-
-    m_running = false;
     if (m_rateLimiterStat)
     {
         m_rateLimiterStat->stop();

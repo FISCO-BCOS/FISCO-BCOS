@@ -30,16 +30,18 @@ template <typename ReadPolicy>
 void Session::startWithPolicy()
 {
     SESSION_LOG(INFO) << "[Session::start] this=" << this;
-    if (!m_active && m_server.get().haveNetwork())
+    // One-shot CAS: only the first start() while network is up and still in Created may launch
+    // the read loop and idle timer. Concurrent/repeated start() and start() after drop() return
+    // here without touching m_idleCheckTimer or arming another read.
+    State expected = State::Created;
+    if (!m_server.get().haveNetwork() ||
+        !m_state.compare_exchange_strong(expected, State::Running, std::memory_order_acq_rel))
     {
-        m_active = true;
-        m_lastWriteTime.store(utcSteadyTime());
-        m_lastReadTime.store(utcSteadyTime());
-        // fire-and-forget: the detached task owns the coroutine chain; readLoop() holds the
-        // session alive in its frame (FIB-184) and exits on error, drop or shutdown.
-        task::wait(readLoop<ReadPolicy>());
+        return;
     }
 
+    m_lastWriteTime.store(utcSteadyTime());
+    m_lastReadTime.store(utcSteadyTime());
     auto self = weak_from_this();
     m_idleCheckTimer->registerTimeoutHandler([self]() {
         auto session = self.lock();
@@ -49,6 +51,9 @@ void Session::startWithPolicy()
         }
     });
     m_idleCheckTimer->start();
+    // fire-and-forget: the detached task owns the coroutine chain; readLoop() holds the
+    // session alive in its frame (FIB-184) and exits on error, drop or shutdown.
+    task::wait(readLoop<ReadPolicy>());
 }
 
 template <typename ReadPolicy>
@@ -72,8 +77,8 @@ task::Task<void> Session::readLoop()
     // and runs inline once network is down.
     task::Channel<InboundMessage>::Poster producerPoster =
         [hostKeepAlive, server = &m_server.get(), socket = m_socket](std::function<void()> wake) {
-            bool networkUp = hostKeepAlive ? hostKeepAlive->haveNetwork()
-                                           : (server != nullptr && server->haveNetwork());
+            bool networkUp = hostKeepAlive ? hostKeepAlive->haveNetwork() :
+                                             (server != nullptr && server->haveNetwork());
             if (networkUp && socket)
             {
                 boost::asio::post(socket->ioService(), std::move(wake));
@@ -85,7 +90,7 @@ task::Task<void> Session::readLoop()
         };
     try
     {
-        while (m_active && host.haveNetwork())
+        while (running() && host.haveNetwork())
         {
             if (!m_socket->isConnected())
             {
@@ -128,7 +133,7 @@ task::Task<void> Session::readLoop()
             }
 
             // decode every complete message already in the buffer, then loop back for more
-            while (m_active)
+            while (running())
             {
                 Message message;
                 try
@@ -166,7 +171,7 @@ task::Task<void> Session::readLoop()
                                 std::move(item), producerPoster, m_inboundSendCancel);
                             // Recheck liveness immediately after any suspension, before decoding
                             // or enqueueing more buffered frames from a dropped session.
-                            if (!m_active) [[unlikely]]
+                            if (!running()) [[unlikely]]
                             {
                                 co_return;
                             }

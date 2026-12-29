@@ -111,13 +111,12 @@ public:
         std::shared_ptr<SessionFactory> sessionFactory)
       : Host(std::move(hash), std::move(asioInterface), std::move(sessionFactory))
     {
-        m_run = true;
+        m_state.store(State::Running, std::memory_order_release);
     }
 
-    // Simulate Host::stop() having already run (IOServicePool::stop() joins the io_context
-    // threads), so haveNetwork() returns false and no io_context is left to service posted
-    // handlers.
-    void stopNetwork() { m_run = false; }
+    // Simulate Host::stop() having already run, so haveNetwork() returns false and no io_context
+    // is left to service posted handlers.
+    void stopNetwork() { m_state.store(State::Stopped, std::memory_order_release); }
 };
 
 // A socket backed by a real SSL stream so drop()/closeSocket() can call sslref() safely; close()
@@ -219,11 +218,10 @@ BOOST_AUTO_TEST_CASE(InFlightReadKeepsSessionAlive)
         "be released (no leak / self-reference cycle)");
 }
 
-// Shutdown-path regression: Service::stop() calls Host::stop() -- which stops and JOINS the
-// io_context threads via IOServicePool::stop() -- BEFORE dropping sessions. A drop() that posts its
-// teardown to the now-dead io_context would never close the socket and would pin the session in a
-// dead queue. When the network is already down, drop() must close the socket inline instead. This
-// test deliberately never runs the socket's io_context, mirroring the joined-thread state.
+// Explicit-quiesced executor close contract: when socket io_context threads are already joined
+// (or a fixture never runs the io_context at all), inline close is required because a posted
+// teardown would never run. Network-down alone (Host::stop without joining pool threads) does NOT
+// take this inline branch; tests opting into inline close mark the executor quiesced explicitly.
 BOOST_AUTO_TEST_CASE(DropClosesSocketInlineWhenNetworkDown)
 {
     auto hashImpl = std::make_shared<Keccak256>();
@@ -235,11 +233,10 @@ BOOST_AUTO_TEST_CASE(DropClosesSocketInlineWhenNetworkDown)
     session->setCloseHandler([](NetworkException, SessionFace::Ptr) {});
     BOOST_REQUIRE(fakeSocket->isConnected());
 
-    // Host::stop() has already joined the io_context threads: the socket's io_context will never
-    // run again, so a posted teardown would be dead code.
     fakeHost->stopNetwork();
+    // This fixture's socket io_context is deliberately never run (explicitly quiesced executor).
+    session->setSocketExecutorQuiesced(true);
 
-    // The socket's io_context is deliberately never run in this test.
     session->drop(DisconnectReason::ClientQuit);
 
     BOOST_CHECK_MESSAGE(!fakeSocket->isConnected(),

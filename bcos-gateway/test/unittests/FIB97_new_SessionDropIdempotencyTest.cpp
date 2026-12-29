@@ -104,7 +104,7 @@ public:
         std::shared_ptr<SessionFactory> _sessionFactory)
       : Host(_hash, _asioInterface, _sessionFactory)
     {
-        m_run = true;
+        m_state.store(State::Running, std::memory_order_release);
     }
 };
 
@@ -144,9 +144,9 @@ BOOST_AUTO_TEST_CASE(drop_twice_sequential_no_double_teardown)
     BOOST_REQUIRE(bundle.session);
     BOOST_REQUIRE(bundle.socket);
 
-    // First drop: wins the m_dropped CAS and posts the (single) socket teardown.
+    // First drop: wins the transition to Closed and posts the (single) socket teardown.
     bundle.session->drop(DisconnectReason::TCPError);
-    // Second drop: must be a no-op (CAS fails), so it posts no second teardown.
+    // Second drop: must be a no-op (already Closed), so it posts no second teardown.
     bundle.session->drop(DisconnectReason::TCPError);
 
     // drop() marks the session inactive synchronously.
@@ -164,7 +164,7 @@ BOOST_AUTO_TEST_CASE(drop_twice_sequential_no_double_teardown)
 
 // FIB-97-new: Calling drop() concurrently from two threads must not data-race.
 // Under TSan, without the atomic guard, both threads enter the teardown body
-// simultaneously and produce a write-write race on m_active and the socket state.
+// simultaneously and produce a write-write race on session state and the socket state.
 BOOST_AUTO_TEST_CASE(drop_concurrent_two_threads_no_race)
 {
     auto bundle = bcos::test::makeSessionFib97new();

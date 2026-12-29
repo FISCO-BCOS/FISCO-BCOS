@@ -54,7 +54,7 @@ public:
     FakeHost_FIB186(bcos::crypto::Hash::Ptr _hash, std::shared_ptr<ASIOInterface> _asioInterface)
       : Host(_hash, _asioInterface, nullptr)
     {
-        m_run = true;
+        m_state.store(State::Running, std::memory_order_release);
     }
     bool callTryAcquireHandshakeSlot() { return tryAcquireHandshakeSlot(); }
     void callReleaseHandshakeSlot() { releaseHandshakeSlot(); }
