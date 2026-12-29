@@ -1,6 +1,8 @@
 #include "HttpSession.h"
 #include <bcos-utilities/BoostLog.h>
+#include <boost/asio/post.hpp>
 #include <boost/system/error_code.hpp>
+#include <atomic>
 
 bcos::boostssl::http::HttpSession::HttpSession(uint32_t _httpBodySizeLimit, CorsConfig _corsConfig)
   : m_httpBodySizeLimit(_httpBodySizeLimit), m_corsConfig(std::move(_corsConfig))
@@ -74,6 +76,7 @@ void bcos::boostssl::http::HttpSession::onRead(
 
         HTTP_SESSION(TRACE) << LOG_BADGE("onRead") << LOG_DESC("receive http request");
         auto request = m_parser->release();
+        // Finish writing before reading another pipelined request or an upgrade.
         handleRequest(request);
     }
     catch (...)
@@ -81,11 +84,7 @@ void bcos::boostssl::http::HttpSession::onRead(
         HTTP_SESSION(WARNING) << LOG_DESC("onRead exception")
                               << LOG_KV("bytesSize", bytes_transferred)
                               << LOG_KV("error", boost::current_exception_diagnostic_information());
-    }
-
-    if (!m_queue.isFull())
-    {
-        read();
+        close();
     }
 }
 void bcos::boostssl::http::HttpSession::onWrite(
@@ -107,11 +106,8 @@ void bcos::boostssl::http::HttpSession::onWrite(
         return;
     }
 
-    if (m_queue.onWrite())
-    {
-        // read the next request
-        read();
-    }
+    m_queue.onWrite();
+    read();
 }
 void bcos::boostssl::http::HttpSession::close()
 {
@@ -155,7 +151,12 @@ void bcos::boostssl::http::HttpSession::handleRequest(const HttpRequest& _httpRe
     {
         const std::string& request = _httpRequest.body();
         m_httpReqHandler(request, [session = shared_from_this(), version, startT,
+                                      responded = std::make_shared<std::atomic_bool>(false),
                                       keepAlive = _httpRequest.keep_alive()](bcos::bytes _content) {
+            if (responded->exchange(true))
+            {
+                return;
+            }
             auto resp = session->buildHttpResp(boost::beast::http::status::ok, keepAlive, version,
                 std::move(_content), session->corsConfig());
             // put the response into the queue and waiting to be send
@@ -165,7 +166,11 @@ void bcos::boostssl::http::HttpSession::handleRequest(const HttpRequest& _httpRe
                             << LOG_KV("keep_alive", resp->keep_alive())
                             << LOG_KV("need_eof", resp->need_eof())
                             << LOG_KV("timecost", (utcTime() - startT));
-            session->queue().enqueue(std::move(resp));
+            // The RPC callback can run on a ledger worker.
+            boost::asio::post(session->httpStream()->stream().get_executor(),
+                [session, resp = std::move(resp)]() mutable {
+                    session->queue().enqueue(std::move(resp));
+                });
         });
     }
     else

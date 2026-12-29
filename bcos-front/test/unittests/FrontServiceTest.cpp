@@ -32,6 +32,7 @@
 #include <bcos-tars-protocol/protocol/GroupNodeInfoImpl.h>
 #include <bcos-utilities/testutils/TestPromptFixture.h>
 #include <boost/test/unit_test.hpp>
+#include <future>
 #include <range/v3/view/single.hpp>
 
 using namespace bcos;
@@ -79,6 +80,36 @@ BOOST_AUTO_TEST_CASE(testFrontService_buildFrontService)
     BOOST_CHECK(frontService->ioService());
     BOOST_CHECK(frontService->callback().empty());
     BOOST_CHECK(frontService->moduleID2MessageDispatcher().empty());
+}
+
+BOOST_AUTO_TEST_CASE(moduleExceptionDoesNotCancelOtherDispatches)
+{
+    auto front = buildFrontService();
+    auto sender = createKey(g_srcNodeID);
+    auto first = std::make_shared<std::promise<void>>();
+    auto second = std::make_shared<std::promise<void>>();
+    front->registerModuleMessageDispatcher(111, [first](auto const&, auto const&, bytesConstRef) {
+        first->set_value();
+        throw std::runtime_error("test module error");
+    });
+    front->registerModuleMessageDispatcher(112, [second](auto const&, auto const&, bytesConstRef) {
+        second->set_value();
+    });
+    auto deliver = [&](uint16_t module) {
+        FrontMessage message;
+        message.setModuleID(module);
+        message.setUuid({1});
+        bytes payload{1};
+        message.setPayload(bytesConstRef(&payload));
+        bytes encoded;
+        BOOST_REQUIRE(message.encode(encoded));
+        front->onReceiveMessage(g_groupID, sender, bytesConstRef(&encoded), nullptr);
+    };
+    deliver(111);
+    BOOST_REQUIRE(first->get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    deliver(112);
+    BOOST_CHECK(second->get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    front->stop();
 }
 
 BOOST_AUTO_TEST_CASE(testFrontService_asyncSendMessageByNodeID_withoutCallback)

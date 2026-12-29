@@ -46,6 +46,7 @@ public:
 
     void getGroupNodeInfoList(GroupNodeInfo::Ptr _groupInfo, const std::string& _groupID) const;
     std::set<P2pID> queryP2pIDs(const std::string& _groupID, const std::string& _nodeID) const;
+    bool acceptsSource(const std::string& group, const std::string& node, const P2pID& peer) const;
     std::set<P2pID> queryP2pIDsByGroupID(const std::string& _groupID) const;
     void removeP2PID(const P2pID& _p2pID);
 
@@ -64,8 +65,8 @@ public:
     GatewayStatus::Ptr gatewayInfo(std::string const& _uuid);
 
 protected:
-    void batchInsertNodeList(
-        P2pID const& _p2pNodeID, std::vector<GroupNodeInfo::Ptr> const& _nodeList);
+    void batchInsertNodeList(P2pID const& _p2pNodeID,
+        std::vector<GroupNodeInfo::Ptr> const& _nodeList, bool replace = false);
     void updatePeerNodeList(P2pID const& _p2pNodeID, GatewayNodeStatus::Ptr _status);
 
     void removeP2PIDFromGroupNodeList(P2pID const& _p2pID);
@@ -75,6 +76,7 @@ protected:
     void removeNodeFromGatewayInfo(P2pID const& _p2pID);
 
 private:
+    void removeGroupNodesLocked(P2pID const& _p2pID);
     std::string m_uuid;
     bcos::crypto::KeyFactory::Ptr m_keyFactory;
     P2PInterface::Ptr m_p2pInterface;

@@ -12,6 +12,7 @@
 #include <bcos-utilities/Common.h>
 #include <bcos-utilities/testutils/TestPromptFixture.h>
 #include <boost/test/unit_test.hpp>
+#include <limits>
 
 using namespace bcos;
 using namespace bcos::codec::scale;
@@ -57,6 +58,30 @@ BOOST_AUTO_TEST_CASE(spanAndCurrentIndexAccessors)
     auto second = sd.nextByte();
     BOOST_CHECK_EQUAL(second, 0x0b);
     BOOST_CHECK_EQUAL(sd.currentIndex(), 2U);
+}
+
+// Truncated vector length or u256 decode must throw ScaleDecodeException rather than
+// tripping GSL bounds checks (std::terminate) or reading out of bounds.
+BOOST_AUTO_TEST_CASE(truncatedVectorAndU256Throw)
+{
+    {
+        // Compact 2-byte encoding: 0x01 0x10 -> length = 0x1001 >> 2 = 1024, only 0 bytes left.
+        bcos::bytes data{0x01, 0x10};
+        ScaleDecoderStream sd(data);
+        std::vector<uint8_t> out;
+        BOOST_CHECK_THROW(sd >> out, ScaleDecodeException);
+    }
+    {
+        bcos::bytes data{0x42};
+        ScaleDecoderStream sd(data);
+        u256 out;
+        BOOST_CHECK_THROW(sd >> out, ScaleDecodeException);
+    }
+    {
+        bcos::bytes data{0x01, 0x02};
+        ScaleDecoderStream sd(data);
+        BOOST_CHECK(!sd.hasMore(std::numeric_limits<uint64_t>::max()));
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

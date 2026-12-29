@@ -97,10 +97,10 @@ public:
     size_t size() const override;
 
 private:
-    // FIB-New1: recompute the canonical Web3 txHash = keccak256(rlp(signed tx)) directly from the
-    // signing preimage (extraTransactionBytes) + signature, without rebuilding a Web3Transaction.
-    static bcos::crypto::HashType recomputeWeb3CanonicalHash(
-        bcos::bytesConstRef payload, bcos::bytesConstRef signature);
+    // Validate that all Web3 execution fields in tx.data (and tx.attribute)
+    // match the signed RLP preimage in tx.extraTransactionBytes, and recompute the canonical Web3
+    // txHash = keccak256(rlp(signed tx)).
+    static bcos::crypto::HashType validateAndHashWeb3Transaction(const bcostars::Transaction& tx);
 
     std::function<bcostars::Transaction*()> m_inner;
 };

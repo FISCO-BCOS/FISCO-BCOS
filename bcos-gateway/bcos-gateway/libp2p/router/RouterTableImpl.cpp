@@ -23,6 +23,7 @@
 #include "bcos-tars-protocol/Common.h"
 #include "bcos-utilities/BoostLog.h"
 #include <boost/algorithm/string/join.hpp>
+#include <algorithm>
 
 using namespace bcos;
 using namespace bcos::gateway;
@@ -212,7 +213,9 @@ void RouterTable::updateDistanceForAllRouterEntries(
         if (entry->nextHop() == _nextHop)
         {
             auto oldDistance = entry->distance();
-            entry->setDistance(_newDistance + (oldDistance - 1));
+            auto distance = static_cast<int64_t>(_newDistance) + oldDistance - 1;
+            entry->setDistance(
+                static_cast<int32_t>(std::min<int64_t>(distance, m_unreachableDistance)));
             if (entry->distance() >= m_unreachableDistance)
             {
                 entry->clearNextHop();
@@ -246,7 +249,7 @@ bool RouterTable::update(std::set<std::string>& _unreachableNodes,
         return false;
     }
 
-    UpgradableGuard l(x_routerEntries);
+    WriteGuard l(x_routerEntries);
     auto it = m_routerEntries.find(_entry->dstNode());
     if (it == m_routerEntries.end())
     {
@@ -262,7 +265,6 @@ bool RouterTable::update(std::set<std::string>& _unreachableNodes,
     }
     // the dst entry has updated, update the distance of the router-entries with nextHop equal to
     // dstNode
-    UpgradeGuard upgradeGuard(l);
     if (_newDistance == 1)
     {
         currentEntry->clearNextHop();
@@ -274,7 +276,15 @@ bool RouterTable::update(std::set<std::string>& _unreachableNodes,
 bool RouterTable::updateDstNodeEntry(
     std::string const& _generatedFrom, RouterTableEntryInterface::Ptr _entry)
 {
-    UpgradableGuard upgradableGuard(x_routerEntries);
+    WriteGuard writeGuard(x_routerEntries);
+    if (_entry->distance() < 0 || (_entry->distance() == 0 && _generatedFrom != m_nodeID))
+    {
+        return false;
+    }
+    // Saturate unreachable routes before adding the local hop.
+    auto const distance = _entry->distance() >= m_unreachableDistance ?
+                              m_unreachableDistance :
+                              _entry->distance() + 1;
     // the node self
     if (_entry->dstNode() == m_nodeID)
     {
@@ -284,8 +294,7 @@ bool RouterTable::updateDstNodeEntry(
     auto it = m_routerEntries.find(_entry->dstNode());
     if (it == m_routerEntries.end())
     {
-        UpgradeGuard upgradeGuard(upgradableGuard);
-        _entry->incDistance(1);
+        _entry->setDistance(distance);
         if (_generatedFrom != m_nodeID)
         {
             _entry->setNextHop(_generatedFrom);
@@ -306,10 +315,8 @@ bool RouterTable::updateDstNodeEntry(
     currentEntry->resetDstNodeInfo(_entry->dstNodeInfo());
 
     auto currentDistance = currentEntry->distance();
-    auto distance = _entry->distance() + 1;
     if (currentDistance > distance)
     {
-        UpgradeGuard upgradeGuard(upgradableGuard);
         if (_generatedFrom != m_nodeID)
         {
             currentEntry->setNextHop(_generatedFrom);

@@ -80,34 +80,34 @@ int32_t P2PMessageV2::decodeHeader(const bytesConstRef& _buffer)
         return MessageDecodeStatus::MESSAGE_INCOMPLETE;
     }
 
-    auto length = static_cast<int32_t>(_buffer.size());
-    // decode ttl
-    checkOffset(offset + 2, length);
-    m_ttl = boost::asio::detail::socket_ops::network_to_host_short(*((uint16_t*)&_buffer[offset]));
+    // Only the current frame belongs to this header. Variable-length IDs can make
+    // the following integer unaligned, so read its two bytes in network order.
+    auto readUint16 = [&](uint16_t& value) {
+        if (static_cast<uint32_t>(offset) + 2 > m_length)
+        {
+            return false;
+        }
+        value = static_cast<uint16_t>((_buffer[offset] << 8) | _buffer[offset + 1]);
+        offset += 2;
+        return true;
+    };
+    auto readNodeID = [&](std::string& id) {
+        uint16_t size = 0;
+        if (!readUint16(size) || static_cast<uint32_t>(offset) + size > m_length)
+        {
+            return false;
+        }
+        id.assign(reinterpret_cast<char const*>(_buffer.data() + offset), size);
+        offset += size;
+        return true;
+    };
 
-    offset += 2;
-    checkOffset(offset + 2, length);
-    // decode srcP2PNodeID, the length of srcP2PNodeID is 2-bytes
-    uint16_t srcP2PNodeIDLen =
-        boost::asio::detail::socket_ops::network_to_host_short(*((uint16_t*)&_buffer[offset]));
-
-    offset += 2;
-    checkOffset(offset + srcP2PNodeIDLen, length);
-    if (srcP2PNodeIDLen > 0)
+    uint16_t ttl = 0;
+    if (!readUint16(ttl) || !readNodeID(m_srcP2PNodeID) || !readNodeID(m_dstP2PNodeID))
     {
-        m_srcP2PNodeID.assign(&_buffer[offset], &_buffer[offset] + srcP2PNodeIDLen);
+        return MessageDecodeStatus::MESSAGE_ERROR;
     }
-    offset += srcP2PNodeIDLen;
-    // decode dstP2PNodeID, the length of dstP2PNodeID is 2-bytes
-    uint16_t dstP2PNodeIDLen =
-        boost::asio::detail::socket_ops::network_to_host_short(*((uint16_t*)&_buffer[offset]));
-    offset += 2;
-    checkOffset(offset + dstP2PNodeIDLen, length);
-    if (dstP2PNodeIDLen > 0)
-    {
-        m_dstP2PNodeID.assign(&_buffer[offset], &_buffer[offset] + dstP2PNodeIDLen);
-    }
-    offset += dstP2PNodeIDLen;
+    m_ttl = static_cast<int16_t>(ttl);
     return offset;
 }
 int16_t bcos::gateway::P2PMessageV2::ttl() const

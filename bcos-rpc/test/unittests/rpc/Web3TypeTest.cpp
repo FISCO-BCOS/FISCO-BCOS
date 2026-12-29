@@ -39,6 +39,28 @@ static const std::vector<AccessListEntry> s_accessList{
     {Address("0xbb9bc244d798123fde783fcc1c72d3bb8c189413"), {}},
 };
 BOOST_FIXTURE_TEST_SUITE(testWeb3Type, RPCFixture)
+BOOST_AUTO_TEST_CASE(rejectMissingTransactionDestination)
+{
+    for (auto type : {rpc::TransactionType::Legacy, rpc::TransactionType::EIP2930,
+             rpc::TransactionType::EIP1559, rpc::TransactionType::EIP4844})
+    {
+        bytes encoded;
+        if (type != rpc::TransactionType::Legacy)
+        {
+            encoded.push_back(static_cast<byte>(type));
+        }
+        const size_t fields = type == rpc::TransactionType::Legacy ? 3 :
+                              type == rpc::TransactionType::EIP2930 ? 4 : 5;
+        encodeHeader(encoded, Header{.isList = true, .payloadLength = fields});
+        encoded.insert(encoded.end(), fields, BYTES_HEAD_BASE);
+        auto input = bcos::ref(encoded);
+        Web3Transaction tx{};
+        auto error = codec::rlp::decode(input, tx);
+        BOOST_REQUIRE(error != nullptr);
+        BOOST_CHECK_EQUAL(error->errorCode(), DecodingError::InputTooShort);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(testLegacyTransactionDecode)
 {
     // clang-format off

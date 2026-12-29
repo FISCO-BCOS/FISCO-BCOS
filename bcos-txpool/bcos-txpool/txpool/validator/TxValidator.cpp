@@ -252,7 +252,11 @@ task::Task<TransactionStatus> TxValidator::validateBalance(
     }
     if (!skipBalanceCheck)
     {
-        u256 gasCost{0};
+        if (_tx.gasLimit() < 0)
+        {
+            co_return TransactionStatus::InsufficientFunds;
+        }
+        u512 gasCost512{0};
         // Only validate gas price / gas cost when systemGasPrice is configured (> 0)
         if (systemGasPrice > 0)
         {
@@ -268,19 +272,19 @@ task::Task<TransactionStatus> TxValidator::validateBalance(
             }
             if (_tx.gasLimit() > 0)
             {
-                gasCost = u256(_tx.gasLimit()) * txGasPrice;
+                gasCost512 = u512(_tx.gasLimit()) * u512(txGasPrice);
             }
         }
 
         auto txValue = u256(_tx.value());
-        if (auto totalRequired = txValue + gasCost;
-            balanceValue < totalRequired || balanceValue == 0)
+        if (auto totalRequired512 = u512(txValue) + gasCost512;
+            u512(balanceValue) < totalRequired512 || balanceValue == 0)
         {
             TX_VALIDATOR_CHECKER_LOG(TRACE)
                 << LOG_BADGE("ValidateTransactionWithState") << LOG_DESC("InsufficientFunds")
                 << LOG_KV("sender", sender) << LOG_KV("balance", balanceValue)
-                << LOG_KV("txValue", txValue) << LOG_KV("gasCost", gasCost)
-                << LOG_KV("totalRequired", totalRequired);
+                << LOG_KV("txValue", txValue) << LOG_KV("gasCost", gasCost512)
+                << LOG_KV("totalRequired", totalRequired512);
             co_return TransactionStatus::InsufficientFunds;
         }
     }

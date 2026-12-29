@@ -28,7 +28,7 @@ using namespace bcos::rpc;
 
 bcos::protocol::Transaction::Ptr CallRequest::takeToTransaction(
     bcos::protocol::TransactionFactory::Ptr const& factory,
-    bcos::scheduler::SchedulerInterface::Ptr const& scheduler) noexcept
+    bcos::scheduler::SchedulerInterface::Ptr const& scheduler)
 {
     std::string nonce = "";
     if (to.empty() && scheduler) [[unlikely]]

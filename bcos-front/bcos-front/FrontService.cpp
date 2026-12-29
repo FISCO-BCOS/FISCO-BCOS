@@ -781,7 +781,22 @@ void FrontService::onReceiveMessage(const std::string& _groupID,
                     m_asyncGroup.run(
                         [uuid, callback = std::move(callback), buffer = std::move(buffer),
                             message = std::move(message), _nodeID] {
-                            callback(_nodeID, uuid, bytesConstRef(buffer.data(), buffer.size()));
+                            // Isolate module failures inside the task, where the callback runs.
+                            try
+                            {
+                                callback(_nodeID, uuid, bytesConstRef(buffer.data(), buffer.size()));
+                            }
+                            catch (std::exception const& e)
+                            {
+                                FRONT_LOG(WARNING) << LOG_DESC("module dispatch failed")
+                                                   << LOG_KV("moduleID", message->moduleID())
+                                                   << LOG_KV("error", e.what());
+                            }
+                            catch (...)
+                            {
+                                FRONT_LOG(WARNING) << LOG_DESC("module dispatch failed")
+                                                   << LOG_KV("moduleID", message->moduleID());
+                            }
                         });
                 });
             }

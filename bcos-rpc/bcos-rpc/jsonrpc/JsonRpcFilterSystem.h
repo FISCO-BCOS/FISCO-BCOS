@@ -34,9 +34,9 @@ class JsonRpcFilterSystem : public FilterSystem
 {
 public:
     JsonRpcFilterSystem(GroupManager::Ptr groupManager, const std::string& groupId,
-        int filterTimeout, int maxBlockProcessPerReq)
+        int filterTimeout, int maxBlockProcessPerReq, size_t maxFilters = MAX_TRAVERSE_FILTERS_COUNT)
       : FilterSystem(groupManager, groupId, std::make_shared<JsonRpcFilterRequestFactory>(),
-            filterTimeout, maxBlockProcessPerReq)
+            filterTimeout, maxBlockProcessPerReq, maxFilters)
     {}
 
     virtual int32_t InvalidParamsCode() override { return JsonRpcError::InvalidParams; }

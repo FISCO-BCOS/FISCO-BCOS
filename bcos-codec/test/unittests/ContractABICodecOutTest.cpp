@@ -23,6 +23,21 @@ namespace bcos::test
 {
 BOOST_FIXTURE_TEST_SUITE(ContractABICodecOutTest, TestPromptFixture)
 
+BOOST_AUTO_TEST_CASE(rejectTruncatedArrayBeforeResize)
+{
+    Keccak256 hash;
+    ContractABICodec codec(hash);
+    std::vector<u256> input{1, 2};
+    auto encoded = codec.abiIn("", input);
+    std::vector<u256> output;
+    BOOST_REQUIRE(codec.abiOut(bytesConstRef(&encoded), output));
+    BOOST_CHECK(output == input);
+    output.clear();
+    encoded.pop_back();
+    BOOST_CHECK(!codec.abiOut(bytesConstRef(&encoded), output));
+    BOOST_CHECK(output.empty());
+}
+
 // abiOutByFuncSelector decoding the "address" branch: encode an address, decode
 // it back by type name, and confirm the round-trip.
 BOOST_AUTO_TEST_CASE(abiOutAddressRoundtrip)
@@ -73,6 +88,39 @@ BOOST_AUTO_TEST_CASE(abiOutStringOffsetOutOfRangeThrows)
     std::vector<std::string> types{"string"};
     BOOST_CHECK_THROW(
         ct.abiOutByFuncSelector(bytesConstRef(&buffer), types, out), std::length_error);
+}
+
+BOOST_AUTO_TEST_CASE(abiOutSignedInt256BoundaryAndStringViewSerialise)
+{
+    Keccak256 hash;
+    ContractABICodec codec(hash);
+
+    // 0x8000...0000 is -2^255 in two's complement, not +2^255.
+    bcos::bytes minInt256(32, 0);
+    minInt256[0] = 0x80;
+    s256 decoded = 0;
+    BOOST_REQUIRE(codec.abiOut(bytesConstRef(&minInt256), decoded));
+    BOOST_CHECK_LT(decoded, s256(0));
+
+    // string_view need not be null-terminated; serialise must read exactly _in.size() bytes.
+    std::string backing = "ABCDEF_TRAILING_GARBAGE";
+    auto encoded = codec.serialise(std::string_view(backing.data(), 6));
+    BOOST_REQUIRE_GE(encoded.size(), 64U);
+    BOOST_CHECK_EQUAL(encoded[31], 6U);
+    BOOST_CHECK_EQUAL(std::string(reinterpret_cast<const char*>(encoded.data() + 32), 6), "ABCDEF");
+    BOOST_CHECK_EQUAL(encoded[38], 0U);
+
+    // Length wraparound in deserialize(string) / deserialize(bytes) must throw, not bypass bounds.
+    bcos::bytes wrapBuf(64, 0);
+    wrapBuf[31] = 0x20;  // offset = 32
+    for (size_t i = 32; i < 64; ++i)
+    {
+        wrapBuf[i] = 0xff;  // len = 2^256 - 1 (wraps size_t addition)
+    }
+    std::string sOut;
+    BOOST_CHECK(!codec.abiOut(bytesConstRef(&wrapBuf), sOut));
+    bcos::bytes bOut;
+    BOOST_CHECK(!codec.abiOut(bytesConstRef(&wrapBuf), bOut));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

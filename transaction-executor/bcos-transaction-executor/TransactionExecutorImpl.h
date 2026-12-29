@@ -226,20 +226,20 @@ public:
                 co_return true;
             }
 
-            const auto maxGasCost = u256(m_data->m_gasLimit) * gasPrice;
+            const auto maxGasCost512 = u512(m_data->m_gasLimit) * u512(gasPrice);
             const auto txValue = u256(m_data->m_transaction.get().value());
-            const auto totalRequired = maxGasCost + txValue;
+            const auto totalRequired512 = maxGasCost512 + u512(txValue);
 
             auto& evmcMessage = m_data->m_hostContext.message();
             auto senderAccount = getAccount(m_data->m_hostContext, evmcMessage.sender);
             auto senderBalance = co_await senderAccount.balance();
 
-            if (senderBalance < totalRequired)
+            if (u512(senderBalance) < totalRequired512)
             {
                 TRANSACTION_EXECUTOR_LOG(ERROR)
                     << "buyGas: insufficient balance" << LOG_KV("balance", senderBalance)
-                    << LOG_KV("maxGasCost", maxGasCost) << LOG_KV("txValue", txValue)
-                    << LOG_KV("totalRequired", totalRequired);
+                    << LOG_KV("maxGasCost", maxGasCost512) << LOG_KV("txValue", txValue)
+                    << LOG_KV("totalRequired", totalRequired512);
 
                 // FIB-75: charge minimum penalty = min(balance, intrinsic_gas * gasPrice).
                 // The transaction is already in a consensus-packed block and consumed
@@ -248,8 +248,10 @@ public:
                 // an empty tx). If balance < intrinsic cost, drain what's left. This
                 // prevents free spam from repeatedly submitting under-funded transactions.
                 constexpr static int64_t INTRINSIC_GAS = 21000;
-                const auto intrinsicCost = u256(INTRINSIC_GAS) * gasPrice;
-                const auto penalty = std::min(senderBalance, intrinsicCost);
+                const auto intrinsicCost512 = u512(INTRINSIC_GAS) * u512(gasPrice);
+                const auto penalty = (u512(senderBalance) < intrinsicCost512) ?
+                                         senderBalance :
+                                         intrinsicCost512.template convert_to<u256>();
                 if (penalty > 0)
                 {
                     co_await senderAccount.setBalance(senderBalance - penalty);
@@ -271,7 +273,8 @@ public:
                 co_return false;
             }
 
-            // Pre-deduct max gas cost from sender
+            // Pre-deduct max gas cost from sender (bounded by senderBalance <= u256::max)
+            const auto maxGasCost = maxGasCost512.template convert_to<u256>();
             co_await senderAccount.setBalance(senderBalance - maxGasCost);
             m_data->m_afterBuyGasSavepoint = m_data->m_rollbackableStorage.current();
             m_data->m_gasPriceStr = "0x" + gasPrice.str(256, std::ios_base::hex);
@@ -309,11 +312,16 @@ public:
             // Refund unused gas
             if (evmcResult.gas_left > 0)
             {
-                auto refund = u256(evmcResult.gas_left) * gasPrice;
+                const auto refund512 = u512(evmcResult.gas_left) * u512(gasPrice);
                 auto& evmcMessage = m_data->m_hostContext.message();
                 auto senderAccount = getAccount(m_data->m_hostContext, evmcMessage.sender);
                 auto balance = co_await senderAccount.balance();
-                co_await senderAccount.setBalance(balance + refund);
+                const auto newBalance512 = u512(balance) + refund512;
+                const auto maxU256 = std::numeric_limits<u256>::max();
+                const auto newBalance = (newBalance512 > u512(maxU256)) ?
+                                            maxU256 :
+                                            newBalance512.template convert_to<u256>();
+                co_await senderAccount.setBalance(newBalance);
             }
         }
 
@@ -334,14 +342,15 @@ public:
                     m_data->m_gasPriceStr =
                         "0x" + gasPrice.str(GAS_PRICE_DIGITS, std::ios_base::hex);
 
-                    auto balanceUsed = m_data->m_gasUsed * gasPrice;
+                    const auto balanceUsed512 =
+                        (m_data->m_gasUsed > 0) ? (u512(m_data->m_gasUsed) * u512(gasPrice)) : u512(0);
                     auto senderAccount = getAccount(m_data->m_hostContext, evmcMessage.sender);
                     auto senderBalance = co_await senderAccount.balance();
 
-                    if (senderBalance < balanceUsed)
+                    if (m_data->m_gasUsed < 0 || u512(senderBalance) < balanceUsed512)
                     {
                         TRANSACTION_EXECUTOR_LOG(ERROR) << "Insufficient balance: " << senderBalance
-                                                        << ", balanceUsed: " << balanceUsed;
+                                                        << ", balanceUsed: " << balanceUsed512;
                         evmcResult.status_code = EVMC_INSUFFICIENT_BALANCE;
                         evmcResult.status = protocol::TransactionStatus::NotEnoughCash;
                         if (evmcResult.release != nullptr)
@@ -356,7 +365,8 @@ public:
                     }
                     else
                     {
-                        co_await senderAccount.setBalance(senderBalance - balanceUsed);
+                        co_await senderAccount.setBalance(
+                            senderBalance - balanceUsed512.template convert_to<u256>());
                     }
                 }
             }

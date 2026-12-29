@@ -198,11 +198,15 @@ void FrontServiceInitializer::initMsgHandlers(bcos::consensus::ConsensusInterfac
             auto transaction =
                 m_protocolInitializer->blockFactory()->transactionFactory()->decodeTransaction(
                     data);
+            if (!transaction)
+            {
+                return;
+            }
             if (c_fileLogLevel == TRACE) [[unlikely]]
             {
                 TXPOOL_LOG(TRACE) << "Receive push transaction"
                                   << LOG_KV("nodeID", nodeID->shortHex())
-                                  << LOG_KV("tx", transaction ? transaction->hash().hex() : "")
+                                  << LOG_KV("tx", transaction->hash().hex())
                                   << LOG_KV("messageID", messageID);
             }
             transaction->forceSender({});  // must clear sender here for future verify
@@ -224,16 +228,6 @@ void FrontServiceInitializer::initMsgHandlers(bcos::consensus::ConsensusInterfac
     m_front->registerModuleMessageDispatcher(protocol::TREE_PUSH_TRANSACTION,
         [this, txpool = _txpool](bcos::crypto::NodeIDPtr const& nodeID,
             const std::string& messageID, bytesConstRef data) {
-            auto transaction =
-                m_protocolInitializer->blockFactory()->transactionFactory()->decodeTransaction(
-                    data);
-            if (c_fileLogLevel == TRACE) [[unlikely]]
-            {
-                TXPOOL_LOG(TRACE) << "Receive tree push transaction"
-                                  << LOG_KV("nodeID", nodeID->shortHex())
-                                  << LOG_KV("tx", transaction ? transaction->hash().hex() : "")
-                                  << LOG_KV("messageID", messageID);
-            }
             if (!m_nodeConfig->enableTxsFromFreeNode() && !txpool->existsInGroup(nodeID))
             {
                 if (c_fileLogLevel == TRACE) [[unlikely]]
@@ -243,6 +237,20 @@ void FrontServiceInitializer::initMsgHandlers(bcos::consensus::ConsensusInterfac
                         << LOG_KV("nodeID", nodeID->shortHex()) << LOG_KV("messageID", messageID);
                 }
                 return;
+            }
+            auto transaction =
+                m_protocolInitializer->blockFactory()->transactionFactory()->decodeTransaction(
+                    data);
+            if (!transaction)
+            {
+                return;
+            }
+            if (c_fileLogLevel == TRACE) [[unlikely]]
+            {
+                TXPOOL_LOG(TRACE) << "Receive tree push transaction"
+                                  << LOG_KV("nodeID", nodeID->shortHex())
+                                  << LOG_KV("tx", transaction->hash().hex())
+                                  << LOG_KV("messageID", messageID);
             }
             transaction->forceSender({});  // must clear sender here for future verify
             task::wait([](decltype(txpool) txpool, decltype(transaction) transaction,

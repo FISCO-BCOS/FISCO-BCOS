@@ -232,6 +232,12 @@ public:
         CompactInteger size{0u};
         *this >> size;
 
+        const auto remaining = static_cast<uint64_t>(m_span.size() - m_currentIndex);
+        if (size > CompactInteger(remaining))
+        {
+            BOOST_THROW_EXCEPTION(ScaleDecodeException()
+                                  << errinfo_comment("exception for NOT_ENOUGH_DATA: vector size"));
+        }
         auto item_count = size.convert_to<size_type>();
         std::vector<mutableT> vec;
         try

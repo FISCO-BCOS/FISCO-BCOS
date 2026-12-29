@@ -119,21 +119,22 @@ PBFTProposalListPtr LedgerStorage::loadState(BlockNumber _stabledIndex)
 void LedgerStorage::asyncGetCommittedProposals(
     BlockNumber _start, size_t _offset, std::function<void(PBFTProposalListPtr)> _onSuccess)
 {
-    // Note: The called program must effectively handle exceptions
-    if (_start > m_maxCommittedProposalIndex)
+    auto const latest = m_maxCommittedProposalIndex.load();
+    if (_start < 0 || _start > latest || _offset == 0)
     {
         PBFT_STORAGE_LOG(WARNING) << LOG_DESC("asyncGetCommittedProposals failed")
                                   << LOG_KV(
                                          "maxCommittedProposalIndex", m_maxCommittedProposalIndex)
                                   << LOG_KV("requestedMinIndex", _start);
+        _onSuccess(nullptr);
         return;
     }
     auto keys = std::make_shared<std::vector<std::string>>();
-    auto endIndex =
-        std::min((int64_t)(_start + _offset - 1), (int64_t)m_maxCommittedProposalIndex.load());
-    for (int64_t i = _start; i <= endIndex; i++)
+    // Iterate by count so the last valid index is never incremented past INT64_MAX.
+    auto const count = std::min<uint64_t>(_offset, static_cast<uint64_t>(latest - _start) + 1);
+    for (uint64_t i = 0; i < count; ++i)
     {
-        keys->push_back(boost::lexical_cast<std::string>(i));
+        keys->push_back(boost::lexical_cast<std::string>(_start + static_cast<int64_t>(i)));
     }
     auto self = weak_from_this();
     m_storage->asyncGetBatch(m_pbftCommitDB, keys,

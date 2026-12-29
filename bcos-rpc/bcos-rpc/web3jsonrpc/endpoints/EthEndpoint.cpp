@@ -41,6 +41,7 @@
 #include <boost/lexical_cast.hpp>
 #include <boost/throw_exception.hpp>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 
 using namespace bcos;
@@ -534,8 +535,16 @@ task::Task<EthEndpoint::CallOutcome> EthEndpoint::executeCall(CallRequest call, 
     }
     // takeToTransaction moves `to` out of the request, hence the by-value parameter:
     // estimateGas replays the same request at several gas caps.
-    auto tx = call.takeToTransaction(
-        m_nodeService->blockFactory()->transactionFactory(), isEstimate ? scheduler : nullptr);
+    bcos::protocol::Transaction::Ptr tx;
+    try
+    {
+        tx = call.takeToTransaction(
+            m_nodeService->blockFactory()->transactionFactory(), isEstimate ? scheduler : nullptr);
+    }
+    catch (std::invalid_argument const&)
+    {
+        BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParams, "Invalid call parameters"));
+    }
     struct Awaitable
     {
         bcos::scheduler::SchedulerInterface& m_scheduler;

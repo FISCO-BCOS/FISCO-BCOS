@@ -68,6 +68,11 @@ KeyPairInterface::UniquePtr bcos::crypto::ed25519GenerateKeyPair()
 bool bcos::crypto::ed25519Verify(
     PublicPtr _pubKey, const HashType& _messageHash, bytesConstRef _signatureData)
 {
+    if (!_pubKey || _pubKey->size() != ED25519_PUBLIC_LEN ||
+        _signatureData.size() < ED25519_SIGNATURE_LEN)
+    {
+        return false;
+    }
     CInputBuffer publicKey{_pubKey->constData(), _pubKey->size()};
     CInputBuffer msgHash{(const char*)_messageHash.data(), HashType::SIZE};
 

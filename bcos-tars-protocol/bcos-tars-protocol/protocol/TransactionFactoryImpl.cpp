@@ -87,6 +87,22 @@ bcos::protocol::Transaction::Ptr bcostars::protocol::TransactionFactoryImpl::cre
                 "transaction hash mismatching, maybe transaction version not support."));
         }
     }
+    else if (transaction->type() ==
+             static_cast<uint8_t>(bcos::protocol::TransactionType::Web3Transaction))
+    {
+        if (checkHash)
+        {
+            auto originExtraHash = std::move(transaction->mutableInner().extraTransactionHash);
+            transaction->mutableInner().extraTransactionHash.clear();
+            transaction->calculateHash(*m_cryptoSuite->hashImpl());
+            if (!originExtraHash.empty() &&
+                originExtraHash != transaction->mutableInner().extraTransactionHash) [[unlikely]]
+            {
+                BOOST_THROW_EXCEPTION(std::invalid_argument(
+                    "web3 transaction hash mismatching with signed payload."));
+            }
+        }
+    }
 
     if (checkSig)
     {

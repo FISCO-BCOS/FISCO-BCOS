@@ -34,6 +34,8 @@
 #include <bcos-utilities/ITTAPI.h>
 #include <bcos-utilities/ThreadPool.h>
 #include <boost/bind/bind.hpp>
+#include <limits>
+#include <unordered_set>
 #include <utility>
 
 using namespace bcos;
@@ -602,7 +604,7 @@ void PBFTEngine::onReceivePBFTMessage(Error::Ptr _error, NodeIDPtr _fromNode, by
         // Stage 1 drops stale-height messages; Stage 1b drops far-future (>2×
         // pipeline width past committed) so they cannot trigger the executeWorker
         // re-queue CPU busy-spin; Stage 3 enforces per-peer capacity. Commit and
-        // CheckPoint bypass Stage 1/1b for consensus liveness.
+        // CheckPoint bypass stale filtering and per-peer backpressure only.
         auto lastApplied = m_config->committedProposal() ?
                                m_config->committedProposal()->index() :
                                static_cast<bcos::protocol::BlockNumber>(0);
@@ -943,8 +945,13 @@ bool PBFTEngine::checkRotateTransactionValid(PBFTMessageInterface::Ptr const& _p
                    << LOG_KV("txSize", block->transactionsMetaDataSize())
                    << LOG_KV("needCheckSign", needCheckSign);
 
-    auto transactionMeatDatas = block->transactionMetaDatas();
-    auto rotatingTx = transactionMeatDatas[0];
+    if (block->transactionsMetaDataSize() == 0)
+    {
+        // A rotation proposal must contain the system transaction.
+        return false;
+    }
+    auto transactionMetaDatas = block->transactionMetaDatas();
+    auto rotatingTx = transactionMetaDatas[0];
     if (rotatingTx->to() != bcos::precompiled::CONSENSUS_ADDRESS &&
         rotatingTx->to() != bcos::precompiled::CONSENSUS_TABLE_NAME) [[unlikely]]
     {
@@ -1550,6 +1557,11 @@ void PBFTEngine::broadcastViewChangeReq()
 bool PBFTEngine::isValidViewChangeMsg(bcos::crypto::NodeIDPtr _fromNode,
     std::shared_ptr<ViewChangeMsgInterface> _viewChangeMsg, bool _shouldCheckSig)
 {
+    if (!_viewChangeMsg || !_viewChangeMsg->committedProposal() ||
+        _viewChangeMsg->view() >= MaxView)
+    {
+        return false;
+    }
     // check the committed-proposal index
     if (_viewChangeMsg->committedProposal()->index() < m_config->committedProposal()->index())
     {
@@ -1662,27 +1674,35 @@ bool PBFTEngine::handleViewChangeMsg(ViewChangeMsgInterface::Ptr _viewChangeMsg)
 
 bool PBFTEngine::isValidNewViewMsg(std::shared_ptr<NewViewMsgInterface> _newViewMsg)
 {
-    if (_newViewMsg->view() <= m_config->view())
+    if (_newViewMsg->view() <= m_config->view() || _newViewMsg->view() >= MaxView ||
+        m_config->consensusNodesNum() == 0 ||
+        _newViewMsg->generatedFrom() != m_config->leaderIndexInNewViewPeriod(_newViewMsg->view()))
     {
         PBFT_LOG(INFO) << LOG_DESC("InvalidNewViewMsg for invalid view")
                        << printPBFTMsgInfo(_newViewMsg) << m_config->printCurrentState();
         return false;
     }
-    // check the viewchange
+    auto const& viewChangeList = _newViewMsg->viewChangeMsgList();
+    if (viewChangeList.size() > m_config->consensusNodesNum() ||
+        checkSignature(_newViewMsg) == CheckResult::INVALID)
+    {
+        return false;
+    }
+    // Each validator can contribute its voting weight only once, for this view.
+    std::unordered_set<IndexType> voters;
     uint64_t weight = 0;
-    auto viewChangeList = _newViewMsg->viewChangeMsgList();
     for (const auto& viewChangeReq : viewChangeList)
     {
-        if (!isValidViewChangeMsg(_newViewMsg->from(), viewChangeReq))
+        if (!viewChangeReq || viewChangeReq->view() != _newViewMsg->view() ||
+            !voters.emplace(viewChangeReq->generatedFrom()).second ||
+            !isValidViewChangeMsg(nullptr, viewChangeReq))
         {
-            PBFT_LOG(WARNING) << LOG_DESC("InvalidNewViewMsg for viewChange check failed")
-                              << printPBFTMsgInfo(viewChangeReq);
             return false;
         }
         auto nodeInfo = m_config->getConsensusNodeByIndex(viewChangeReq->generatedFrom());
-        if (!nodeInfo)
+        if (!nodeInfo || nodeInfo->voteWeight > std::numeric_limits<uint64_t>::max() - weight)
         {
-            continue;
+            return false;
         }
         weight += nodeInfo->voteWeight;
     }
@@ -1698,15 +1718,7 @@ bool PBFTEngine::isValidNewViewMsg(std::shared_ptr<NewViewMsgInterface> _newView
     // The dedicated helper mirrors PBFTCacheProcessor::generatePrePrepareMsg so a byzantine
     // new leader cannot substitute prepared proposals from view-changes the receiver has
     // already independently validated above.
-    if (!isValidNewViewPrePrepareList(_newViewMsg))
-    {
-        return false;
-    }
-    // Verify the outer NewView wrapper signature (the embedded prePrepares are unsigned by design;
-    // after FIB-124 cross-check above, the bypass of per-item sig checks in
-    // reHandlePrePrepareProposals is safe).
-    auto ret = checkSignature(_newViewMsg);
-    return ret != CheckResult::INVALID;
+    return isValidNewViewPrePrepareList(_newViewMsg);
 }
 
 bool PBFTEngine::isValidNewViewPrePrepareList(std::shared_ptr<NewViewMsgInterface> _newViewMsg)
@@ -1772,10 +1784,12 @@ bool PBFTEngine::isValidNewViewPrePrepareList(std::shared_ptr<NewViewMsgInterfac
     // legitimately changes on rebuild).
     for (const auto& prePrepare : _newViewMsg->prePrepareList())
     {
-        auto ppIndex = prePrepare->consensusProposal() ? prePrepare->consensusProposal()->index() :
-                                                         prePrepare->index();
-        auto ppHash = prePrepare->consensusProposal() ? prePrepare->consensusProposal()->hash() :
-                                                        prePrepare->hash();
+        if (!prePrepare || !prePrepare->consensusProposal() || prePrepare->view() != toView)
+        {
+            return false;
+        }
+        auto ppIndex = prePrepare->consensusProposal()->index();
+        auto ppHash = prePrepare->consensusProposal()->hash();
 
         if (!preparedProposals.contains(ppIndex))
         {
@@ -1797,16 +1811,6 @@ bool PBFTEngine::isValidNewViewPrePrepareList(std::shared_ptr<NewViewMsgInterfac
                               << LOG_KV("ppIndex", ppIndex) << LOG_KV("ppHash", ppHash.abridged())
                               << LOG_KV("justifiedHash", justifiedPropHash.abridged())
                               << printPBFTMsgInfo(_newViewMsg) << m_config->printCurrentState();
-            return false;
-        }
-        if (prePrepare->view() != toView)
-        {
-            PBFT_LOG(WARNING) << LOG_DESC(
-                                     "InvalidNewViewMsg: prePrepare view does not match newView "
-                                     "target (FIB-124)")
-                              << LOG_KV("ppIndex", ppIndex) << LOG_KV("ppView", prePrepare->view())
-                              << LOG_KV("toView", toView) << printPBFTMsgInfo(_newViewMsg)
-                              << m_config->printCurrentState();
             return false;
         }
     }
@@ -2036,19 +2040,32 @@ void PBFTEngine::sendCommittedProposalResponse(
 void PBFTEngine::onReceiveCommittedProposalRequest(
     PBFTBaseMessageInterface::Ptr _pbftMsg, SendResponseCallback _sendResponse)
 {
-    RecursiveGuard l(m_mutex);
     auto pbftRequest = std::dynamic_pointer_cast<PBFTRequestInterface>(_pbftMsg);
+    // Reject invalid signed ranges before converting the count to size_t. A network
+    // request can cover at most one consensus window. Local recovery is independent.
+    if (!pbftRequest || pbftRequest->index() < 0 || pbftRequest->size() <= 0 ||
+        pbftRequest->size() > m_config->waterMarkLimit())
+    {
+        if (_sendResponse)
+        {
+            _sendResponse(bytesConstRef());
+        }
+        return;
+    }
     PBFT_LOG(INFO) << LOG_DESC("Receive CommittedProposalRequest")
                    << LOG_KV("fromIndex", pbftRequest->index())
                    << LOG_KV("size", pbftRequest->size());
-    // hit the local cache
-    auto proposal = m_cacheProcessor->fetchPrecommitProposal(pbftRequest->index());
-    if (pbftRequest->size() == 1 && proposal)
+    if (pbftRequest->size() == 1)
     {
-        PBFTProposalList proposalList;
-        proposalList.emplace_back(proposal);
-        sendCommittedProposalResponse(proposalList, _sendResponse);
-        return;
+        RecursiveGuard lock(m_mutex);
+        auto proposal = m_cacheProcessor->fetchPrecommitProposal(pbftRequest->index());
+        if (proposal)
+        {
+            PBFTProposalList proposalList;
+            proposalList.emplace_back(proposal);
+            sendCommittedProposalResponse(proposalList, _sendResponse);
+            return;
+        }
     }
     auto self = weak_from_this();
     m_config->storage()->asyncGetCommittedProposals(pbftRequest->index(), pbftRequest->size(),

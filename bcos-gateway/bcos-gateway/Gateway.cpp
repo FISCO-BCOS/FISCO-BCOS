@@ -385,6 +385,12 @@ void Gateway::onReceiveP2PMessage(
         return;
     }
     auto srcNodeIDPtr = m_gatewayNodeManager->keyFactory()->createKey(srcNodeID);
+    auto const& source = _msg->srcP2PNodeID().empty() ? _session->p2pID() : _msg->srcP2PNodeID();
+    if (!m_gatewayNodeManager->peersRouterTable()->acceptsSource(
+            groupID, srcNodeIDPtr->hex(), source))
+    {
+        return;
+    }
     auto dstNodeIDPtr = m_gatewayNodeManager->keyFactory()->createKey(dstNodeIDs[0]);
     auto gateway = std::weak_ptr<Gateway>(shared_from_this());
     onReceiveP2PMessage(groupID, srcNodeIDPtr, dstNodeIDPtr, payload,
@@ -473,6 +479,12 @@ void Gateway::onReceiveBroadcastMessage(
 
     auto srcNodeIDPtr =
         m_gatewayNodeManager->keyFactory()->createKey((_msg->options().srcNodeID()));
+    auto const& source = _msg->srcP2PNodeID().empty() ? _session->p2pID() : _msg->srcP2PNodeID();
+    if (!m_gatewayNodeManager->peersRouterTable()->acceptsSource(
+            groupID, srcNodeIDPtr->hex(), source))
+    {
+        return;
+    }
 
     auto type = _msg->ext();
     m_gatewayNodeManager->localRouterTable()->asyncBroadcastMsg(type, groupID, moduleID,

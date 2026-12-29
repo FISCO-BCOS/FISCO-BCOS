@@ -83,6 +83,36 @@ private:
 
 BOOST_FIXTURE_TEST_SUITE(testWeb3Subscribe, RPCFixture)
 
+BOOST_AUTO_TEST_CASE(subscriptionOwnerAndLimits)
+{
+    tbb::task_arena arena(1);
+    tbb::task_group tasks;
+    auto owner = std::make_shared<MockWsSession>(arena, tasks);
+    auto replacement = std::make_shared<MockWsSession>(arena, tasks);
+    auto other = std::make_shared<MockWsSession>(arena, tasks);
+    other->setEndPoint("127.0.0.1:8081");
+    Web3Subscribe subscriptions(std::weak_ptr<Web3JsonRpcImpl>{}, 2, 1);
+    auto id = subscriptions.onSubscribeNewHeads({}, owner);
+    BOOST_CHECK_THROW(subscriptions.onSubscribeNewHeads({}, owner), JsonRpcException);
+    Json::Value request;
+    request["params"].append(id);
+    BOOST_CHECK(!subscriptions.onUnsubscribeRequest(request, replacement));
+    subscriptions.onRemoveSubscribeBySession(replacement);
+    BOOST_CHECK(subscriptions.isSubscriptionIdExists(id));
+    BOOST_CHECK(subscriptions.onUnsubscribeRequest(request, owner));
+    BOOST_CHECK(!subscriptions.isSubscriptionIdExists(id));
+
+    auto replacementID = subscriptions.onSubscribeNewHeads({}, replacement);
+    subscriptions.onRemoveSubscribeBySession(owner);
+    BOOST_CHECK(subscriptions.isSubscriptionIdExists(replacementID));
+    subscriptions.onSubscribeNewHeads({}, other);
+    auto third = std::make_shared<MockWsSession>(arena, tasks);
+    third->setEndPoint("127.0.0.1:8082");
+    BOOST_CHECK_THROW(subscriptions.onSubscribeNewHeads({}, third), JsonRpcException);
+    subscriptions.onRemoveSubscribeBySession(other);
+    BOOST_CHECK_NO_THROW(subscriptions.onSubscribeNewHeads({}, third));
+}
+
 BOOST_AUTO_TEST_CASE(testIsSubscribeRequest)
 {
     auto mockWeb3JsonRpcImpl = std::make_shared<MockWeb3JsonRpcImpl>();

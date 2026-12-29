@@ -64,6 +64,57 @@ AsyncResult awaitHandler(Invoke&& invoke)
 }
 }  // namespace
 
+BOOST_AUTO_TEST_CASE(filterErrorsReachResponseCallback)
+{
+    auto rpc = factory->buildLocalRpc(groupInfo, nodeService);
+    auto impl = rpc->jsonRpcImpl();
+    auto changes = awaitHandler(
+        [&](auto respond) { impl->getFilterChanges(groupId, "0x1", std::move(respond)); });
+    auto logs = awaitHandler(
+        [&](auto respond) { impl->getFilterLogs(groupId, "0x1", std::move(respond)); });
+    BOOST_CHECK(changes.hasError);
+    BOOST_CHECK(logs.hasError);
+    auto block = awaitHandler(
+        [&](auto respond) { impl->newBlockFilter(groupId, std::move(respond)); });
+    BOOST_CHECK(!block.hasError);
+    BOOST_CHECK(block.value.isString());
+}
+
+BOOST_AUTO_TEST_CASE(deferredLedgerFailureReachesFilterCallback)
+{
+    struct DeferredLedger : FakeLedger
+    {
+        using FakeLedger::FakeLedger;
+        using Completion = std::function<void(Error::Ptr, protocol::BlockNumber)>;
+        bool defer = false;
+        Completion pending;
+
+        void asyncGetBlockNumber(Completion callback) override
+        {
+            if (!defer)
+            {
+                FakeLedger::asyncGetBlockNumber(std::move(callback));
+                return;
+            }
+            pending = std::move(callback);
+        }
+    };
+
+    auto ledger = std::make_shared<DeferredLedger>(m_blockFactory, 2, 1, 1);
+    auto service = std::make_shared<bcos::rpc::NodeService>(
+        ledger, scheduler, txPool, nullptr, nullptr, m_blockFactory);
+    auto rpc = factory->buildLocalRpc(groupInfo, service);
+    ledger->defer = true;
+    Captured result;
+    rpc->jsonRpcImpl()->newBlockFilter(std::string(groupId), capturing(result));
+    BOOST_REQUIRE(ledger->pending);
+    BOOST_REQUIRE(!result.called);
+    auto finish = std::move(ledger->pending);
+    finish(BCOS_ERROR_PTR(-1, "Ledger unavailable"), 0);
+    BOOST_REQUIRE(result.called);
+    BOOST_CHECK(result.hasError);
+}
+
 BOOST_AUTO_TEST_CASE(getBlockNumberReturnsPositive)
 {
     auto rpc = factory->buildLocalRpc(groupInfo, nodeService);

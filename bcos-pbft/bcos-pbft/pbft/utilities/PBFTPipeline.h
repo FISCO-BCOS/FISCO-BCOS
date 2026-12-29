@@ -19,7 +19,7 @@
  *
  * Pipeline stages:
  *   Stage 1 – Stale-height filter: drop messages whose index() < lastApplied.
- *             Commit and CheckPoint packets are NEVER dropped to preserve safety.
+ *             Commit and CheckPoint bypass stale filtering, but share the future bound.
  *   Stage 2 – LRU per-peer dedup: drop messages already recently seen from
  *             the same peer (keyed by packetType + index + hash).
  *             Per-peer bounded LRU; evicts oldest entry on capacity overflow.
@@ -121,7 +121,7 @@ public:
     using MessagePtr = std::shared_ptr<PBFTBaseMessageInterface>;
     using PeerID = std::string;  // hex string of peer node-id
 
-    // Packet types that are safety-critical and must never be dropped
+    // Packet types exempt from stale filtering and queue backpressure.
     static bool isSafetyCritical(PacketType type)
     {
         return type == PacketType::CommitPacket || type == PacketType::CheckPoint;
@@ -182,13 +182,9 @@ public:
         }
 
         // ── Stage 1b: future-height filter (FIB-146) ────────────────────────
-        // Drop messages whose index is more than 2 × pipeline-width past the
-        // last applied block. Safety-critical packets (Commit/CheckPoint) bypass
-        // this filter for the same reason they bypass Stage 1 — never drop
-        // messages required for consensus liveness. The cap prevents a Byzantine
-        // peer from filling m_msgQueue with far-future packets that the worker
-        // would otherwise repeatedly pop/re-push (CPU busy-spin).
-        if (!isSafetyCritical(type) && msg->index() > maxFutureIndex)
+        // All packet types share the upper bound. A node further behind than
+        // this window recovers through block sync instead of caching future votes.
+        if (msg->index() > maxFutureIndex)
         {
             PBFT_LOG(TRACE) << LOG_DESC("[PBFTPipeline] Stage1b: drop far-future msg")
                             << LOG_KV("type", type) << LOG_KV("index", msg->index())

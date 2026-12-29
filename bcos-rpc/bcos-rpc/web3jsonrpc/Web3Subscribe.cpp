@@ -56,10 +56,14 @@ bool Web3Subscribe::onUnsubscribeRequest(
     std::string subscriptionId = request["params"][0].asString();
     auto endpoint = session->endPoint();
 
-    bool unsubResult = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        auto result = m_newHeads2Session.erase(subscriptionId);
+        auto owner = m_newHeads2Session.find(subscriptionId);
+        if (owner == m_newHeads2Session.end() || owner->second != session)
+        {
+            return false;
+        }
+        m_newHeads2Session.erase(owner);
         auto it = m_endpoint2SubscriptionIds.find(endpoint);
         if (it != m_endpoint2SubscriptionIds.end())
         {
@@ -69,12 +73,11 @@ bool Web3Subscribe::onUnsubscribeRequest(
                 m_endpoint2SubscriptionIds.erase(it);
             }
         }
-        unsubResult = result > 0;
     }
 
     WEB3_LOG(INFO) << LOG_BADGE("onUnsubscribeRequest") << LOG_KV("subscriptionId", subscriptionId)
-                   << LOG_KV("session", endpoint) << LOG_KV("unsub result", unsubResult);
-    return unsubResult;
+                   << LOG_KV("session", endpoint);
+    return true;
 }
 
 std::string Web3Subscribe::onSubscribeNewHeads(
@@ -85,7 +88,17 @@ std::string Web3Subscribe::onSubscribeNewHeads(
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_newHeads2Session[subscriptionId] = std::move(session);
+        auto it = m_endpoint2SubscriptionIds.find(endpoint);
+        if (m_newHeads2Session.size() >= m_maxSubscriptions || m_maxPerEndpoint == 0 ||
+            (it != m_endpoint2SubscriptionIds.end() && it->second.size() >= m_maxPerEndpoint))
+        {
+            BOOST_THROW_EXCEPTION(
+                JsonRpcException(OperationNotAllowed, "Subscription limit reached"));
+        }
+        if (!m_newHeads2Session.emplace(subscriptionId, std::move(session)).second)
+        {
+            BOOST_THROW_EXCEPTION(JsonRpcException(InternalError, "Duplicate subscription ID"));
+        }
         m_endpoint2SubscriptionIds[endpoint].insert(subscriptionId);
     }
 
@@ -106,11 +119,24 @@ void Web3Subscribe::onRemoveSubscribeBySession(
         auto it = m_endpoint2SubscriptionIds.find(endpoint);
         if (it != m_endpoint2SubscriptionIds.end())
         {
-            for (const auto& subscriptionId : it->second)
+            // A replacement connection can reuse an endpoint before its predecessor closes.
+            std::erase_if(it->second, [&](const auto& id) {
+                auto owner = m_newHeads2Session.find(id);
+                if (owner == m_newHeads2Session.end())
+                {
+                    return true;
+                }
+                if (owner->second != session)
+                {
+                    return false;
+                }
+                m_newHeads2Session.erase(owner);
+                return true;
+            });
+            if (it->second.empty())
             {
-                m_newHeads2Session.erase(subscriptionId);
+                m_endpoint2SubscriptionIds.erase(it);
             }
-            m_endpoint2SubscriptionIds.erase(it);
         }
     }
 

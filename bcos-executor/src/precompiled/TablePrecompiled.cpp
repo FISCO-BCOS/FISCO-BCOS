@@ -35,6 +35,19 @@ using namespace bcos::storage;
 using namespace bcos::precompiled;
 using namespace bcos::protocol;
 
+namespace
+{
+void updateColumn(std::vector<std::string>& values, size_t index, const std::string& value)
+{
+    // Rows written before appendColumns may omit trailing fields.
+    if (index >= values.size())
+    {
+        values.resize(index + 1);
+    }
+    values[index] = value;
+}
+}  // namespace
+
 constexpr const char* const TABLE_METHOD_SELECT_KEY = "select(string)";
 constexpr const char* const TABLE_METHOD_SELECT_CON = "select((uint8,string)[],(uint32,uint32))";
 constexpr const char* const TABLE_METHOD_COUNT = "count((uint8,string)[])";
@@ -838,7 +851,7 @@ void TablePrecompiled::updateByKey(const std::string& tableName,
             BOOST_THROW_EXCEPTION(PrecompiledError{} << errinfo_comment("Table update fields not found"));
         }
         auto index = std::distance(columns.begin(), it);
-        values[index] = value;
+        updateColumn(values, index, value);
     }
     Entry updateEntry;
     updateEntry.setObject(std::move(values));
@@ -919,7 +932,7 @@ void TablePrecompiled::updateByCondition(const std::string& tableName,
         auto values = entry->getObject<std::vector<std::string>>();
         for (auto& kv : updateValue)
         {
-            values[kv.first] = kv.second;
+            updateColumn(values, kv.first, kv.second);
         }
         entry->setObject(std::move(values));
         _executive->storage().setRow(tableName, tableKeyList[i], std::move(entry.value()));
@@ -1014,7 +1027,7 @@ void TablePrecompiled::updateByConditionV32(const std::string& tableName,
                     auto& values = std::get<1>(entryTuple);
                     for (auto& kv : updateValue)
                     {
-                        values[kv.first] = kv.second;
+                        updateColumn(values, kv.first, kv.second);
                     }
                     storage::Entry entry;
                     entry.setObject(values);
@@ -1037,7 +1050,7 @@ void TablePrecompiled::updateByConditionV32(const std::string& tableName,
                 auto values = entry->getObject<std::vector<std::string>>();
                 for (auto& kv : updateValue)
                 {
-                    values[kv.first] = kv.second;
+                    updateColumn(values, kv.first, kv.second);
                 }
                 entry->setObject(std::move(values));
                 _executive->storage().setRow(tableName, tableKeyList[i], std::move(entry.value()));

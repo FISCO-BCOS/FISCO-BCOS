@@ -78,6 +78,13 @@ public:
     virtual std::string getNextHop(std::string const& _nodeID) = 0;
     virtual std::set<std::string> getAllReachableNode() = 0;
 
+    // Legacy frames omit the source. A direct peer must use its own session.
+    // Forwarded remote routes must arrive from the peer matching the active next hop.
+    bool acceptsSource(std::string const& peer, std::string const& source)
+    {
+        return !peer.empty() && (source.empty() || source == peer || getNextHop(source) == peer);
+    }
+
     virtual void encode(bcos::bytes& _encodedData) = 0;
     virtual void decode(bcos::bytesConstRef _decodedData) = 0;
 };

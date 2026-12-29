@@ -53,6 +53,7 @@ public:
     }
     ~FakeBlockSync() override {}
 
+    using BlockSync::tryToRequestBlocks;
     void executeWorker() override { BlockSync::executeWorker(); }
     void maintainPeersConnection() override { BlockSync::maintainPeersConnection(); }
     SyncPeerStatus::Ptr syncStatus() { return m_syncStatus; }

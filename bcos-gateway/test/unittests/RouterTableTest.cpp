@@ -10,6 +10,7 @@
 
 #include <bcos-gateway/libp2p/router/RouterTableImpl.h>
 #include <boost/test/unit_test.hpp>
+#include <limits>
 #include <memory>
 
 using namespace bcos::gateway;
@@ -63,6 +64,29 @@ BOOST_AUTO_TEST_CASE(tableNodeIdAndEntries)
     auto reachable = table.getAllReachableNode();
     BOOST_CHECK(reachable.find("nodeA") != reachable.end());
     BOOST_CHECK(reachable.find("nodeB") != reachable.end());
+}
+
+BOOST_AUTO_TEST_CASE(routeSourcesAndDistances)
+{
+    RouterTable table;
+    table.setNodeID("self");
+    std::set<std::string> unreachable;
+    BOOST_REQUIRE(table.update(unreachable, "self", makeEntry("direct", "", 0)));
+    BOOST_CHECK(!table.update(unreachable, "peer", makeEntry("direct", "", -1)));
+    BOOST_CHECK(!table.update(unreachable, "peer", makeEntry("direct", "", 0)));
+    BOOST_CHECK(table.getNextHop("direct").empty());
+    BOOST_CHECK(table.acceptsSource("direct", "direct"));
+    BOOST_CHECK(table.acceptsSource("direct", ""));
+    BOOST_CHECK(!table.acceptsSource("peer", "direct"));
+    BOOST_CHECK(!table.acceptsSource("peer", "unknown"));
+
+    BOOST_REQUIRE(table.update(unreachable, "direct", makeEntry("remote", "", 1)));
+    BOOST_CHECK(table.acceptsSource("direct", "remote"));
+    BOOST_CHECK(!table.acceptsSource("peer", "remote"));
+    BOOST_REQUIRE(table.update(unreachable, "direct",
+        makeEntry("remote", "", std::numeric_limits<int32_t>::max())));
+    BOOST_CHECK(unreachable.contains("remote"));
+    BOOST_CHECK(!table.acceptsSource("direct", "remote"));
 }
 
 BOOST_AUTO_TEST_CASE(encodeDecodeRoundTrip)

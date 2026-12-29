@@ -165,7 +165,8 @@ bytes ContractABICodec::serialise(std::string_view _in)
     bytes ret;
     ret = h256(u256(_in.size())).asBytes();
     ret.resize(ret.size() + (_in.size() + 31) / MAX_BYTE_LENGTH * MAX_BYTE_LENGTH);
-    bytesConstRef(_in.data()).populate(bytesRef(&ret).getCroppedData(32));
+    bytesConstRef(reinterpret_cast<const byte*>(_in.data()), _in.size())
+        .populate(bytesRef(&ret).getCroppedData(32));
     return ret;
 }
 
@@ -174,7 +175,7 @@ void ContractABICodec::deserialize(s256& out, std::size_t _offset)
     validOffset(_offset + MAX_BYTE_LENGTH - 1);
 
     u256 u = fromBigEndian<u256>(data.getCroppedData(_offset, MAX_BYTE_LENGTH));
-    if (u > u256("0x8fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"))
+    if (u > u256("0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"))
     {
         auto r =
             (bcos::u256("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff") - u) +
@@ -219,19 +220,35 @@ void ContractABICodec::deserialize(string32& _out, std::size_t _offset)
 
 void ContractABICodec::deserialize(std::string& _out, std::size_t _offset)
 {
-    validOffset(_offset + MAX_BYTE_LENGTH - 1);
+    if (_offset > data.size() || data.size() - _offset < MAX_BYTE_LENGTH)
+    {
+        validOffset(data.size());
+    }
 
     u256 len = fromBigEndian<u256>(data.getCroppedData(_offset, MAX_BYTE_LENGTH));
-    validOffset(_offset + MAX_BYTE_LENGTH + (std::size_t)len - 1);
-    auto result = data.getCroppedData(_offset + MAX_BYTE_LENGTH, static_cast<size_t>(len));
+    const std::size_t payloadStart = _offset + MAX_BYTE_LENGTH;
+    const std::size_t remaining = data.size() - payloadStart;
+    if (len > u256(remaining))
+    {
+        validOffset(data.size());
+    }
+    auto result = data.getCroppedData(payloadStart, static_cast<size_t>(len));
     _out.assign((const char*)result.data(), result.size());
 }
 
 void ContractABICodec::deserialize(bytes& _out, std::size_t _offset)
 {
-    validOffset(_offset + MAX_BYTE_LENGTH - 1);
+    if (_offset > data.size() || data.size() - _offset < MAX_BYTE_LENGTH)
+    {
+        validOffset(data.size());
+    }
 
     u256 len = fromBigEndian<u256>(data.getCroppedData(_offset, MAX_BYTE_LENGTH));
-    validOffset(_offset + MAX_BYTE_LENGTH + (std::size_t)len - 1);
-    _out = data.getCroppedData(_offset + MAX_BYTE_LENGTH, static_cast<size_t>(len)).toBytes();
+    const std::size_t payloadStart = _offset + MAX_BYTE_LENGTH;
+    const std::size_t remaining = data.size() - payloadStart;
+    if (len > u256(remaining))
+    {
+        validOffset(data.size());
+    }
+    _out = data.getCroppedData(payloadStart, static_cast<size_t>(len)).toBytes();
 }

@@ -40,6 +40,8 @@ BOOST_AUTO_TEST_CASE(ed25519SignVerifyRecoverRoundtrip)
     // verify(shared_ptr<bytes const>, ...) overload
     auto pubBytes = std::make_shared<bytes>(keyPair->publicKey()->data());
     BOOST_CHECK(crypto.verify(pubBytes, hash, ref(*sig)));
+    BOOST_CHECK(!crypto.verify(pubBytes, hash, bytesConstRef(sig->data(), 63)));
+    BOOST_CHECK(!crypto.verify(pubBytes, hash, bytesConstRef{}));
 
     // createKeyPair(secret) reproduces the same public key
     auto reproduced = crypto.createKeyPair(keyPair->secretKey());
@@ -74,6 +76,8 @@ BOOST_AUTO_TEST_CASE(sm2SignVerifyAndCreateKeyPair)
 
     auto pubBytes = std::make_shared<bytes>(keyPair->publicKey()->data());
     BOOST_CHECK(crypto.verify(pubBytes, hash, ref(*sig)));
+    BOOST_CHECK(!crypto.verify(pubBytes, hash, bytesConstRef(sig->data(), 63)));
+    BOOST_CHECK(!crypto.verify(pubBytes, hash, bytesConstRef{}));
 
     auto reproduced = crypto.createKeyPair(keyPair->secretKey());
     BOOST_CHECK(reproduced->publicKey()->data() == keyPair->publicKey()->data());

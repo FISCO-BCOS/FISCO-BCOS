@@ -54,6 +54,10 @@ int8_t bcos::crypto::fast_sm2_sign(const CInputBuffer* raw_private_key,
     BIGNUM* bn = nullptr;
     int8_t ret = WEDPR_ERROR;
     uint8_t publicKeyData[65] = {4};
+    if (!raw_public_key || !raw_public_key->data || raw_public_key->len != sizeof(publicKeyData) - 1)
+    {
+        return WEDPR_ERROR;
+    }
     memcpy(publicKeyData + 1, raw_public_key->data, raw_public_key->len);
     bn = BN_bin2bn((const unsigned char*)publicKeyData, 65, NULL);
     if (bn == nullptr)
@@ -165,8 +169,21 @@ int8_t bcos::crypto::fast_sm2_verify(const CInputBuffer* raw_public_key,
     ECDSA_SIG* signData = NULL;
     int8_t ret = WEDPR_ERROR;
     uint8_t publicKeyData[65] = {4};
+    if (!raw_public_key || !raw_public_key->data || raw_public_key->len != sizeof(publicKeyData) - 1)
+    {
+        return WEDPR_ERROR;
+    }
     memcpy(publicKeyData + 1, raw_public_key->data, raw_public_key->len);
-    BIGNUM* bn = BN_bin2bn((const unsigned char*)publicKeyData, 65, NULL);
+    if (!raw_signature || !raw_signature->data || raw_signature->len != c_R_FIELD_LEN + c_S_FIELD_LEN ||
+        !raw_message_hash || !raw_message_hash->data)
+    {
+        return WEDPR_ERROR;
+    }
+    BIGNUM* bn = BN_bin2bn(publicKeyData, sizeof(publicKeyData), nullptr);
+    if (!bn)
+    {
+        return WEDPR_ERROR;
+    }
     point = EC_POINT_new(sm2Group);
     if (point == NULL)
     {
@@ -215,18 +232,21 @@ int8_t bcos::crypto::fast_sm2_verify(const CInputBuffer* raw_public_key,
         CRYPTO_LOG(WARNING) << "sm2: fast_sm2_verify: error of ECDSA_SIG_new";
         goto done;
     }
-    // takes ownership of r and s
+    // takes ownership of r and s only when ECDSA_SIG_set0 succeeds
     if (!ECDSA_SIG_set0(signData, r, s))
     {
         CRYPTO_LOG(WARNING) << "sm2: fast_sm2_verify: error of ECDSA_SIG_set0";
         goto done;
     }
+    r = NULL;
+    s = NULL;
     if (sm2_do_verify(sm2Key, EVP_sm3(), signData, (const uint8_t*)c_userId, strlen(c_userId),
             (const uint8_t*)raw_message_hash->data, raw_message_hash->len))
     {
         ret = WEDPR_SUCCESS;
     }
 done:
+    BN_free(bn);
     if (sm2Key)
     {
         EC_KEY_free(sm2Key);
@@ -235,9 +255,12 @@ done:
     {
         EC_POINT_free(point);
     }
-    if (signData == NULL)
+    if (r)
     {
         BN_free(r);
+    }
+    if (s)
+    {
         BN_free(s);
     }
     if (signData)
@@ -256,9 +279,15 @@ int8_t bcos::crypto::fast_sm2_derive_public_key(
     EC_POINT* pubPoint = NULL;
     BN_CTX* ctx = NULL;
     char* publicKey = NULL;
-    BIGNUM* privateKey =
-        BN_bin2bn((const unsigned char*)raw_private_key->data, raw_private_key->len, NULL);
-    if (!privateKey)
+    BIGNUM* privateKey = NULL;
+    size_t pubKeyLen = 0;
+    if (!raw_private_key || !raw_private_key->data || raw_private_key->len == 0 ||
+        !output_public_key || !output_public_key->data || output_public_key->len < c_PUBLICKEY_LEN)
+    {
+        return WEDPR_ERROR;
+    }
+    privateKey = BN_bin2bn((const unsigned char*)raw_private_key->data, raw_private_key->len, NULL);
+    if (!privateKey || BN_is_zero(privateKey))
     {
         CRYPTO_LOG(WARNING) << "sm2: fast_sm2_derive_public_key: error of BN_bin2bn for privateKey";
         goto done;
@@ -291,11 +320,13 @@ int8_t bcos::crypto::fast_sm2_derive_public_key(
         CRYPTO_LOG(WARNING) << "sm2: fast_sm2_derive_public_key: error of EC_POINT_mul";
         goto done;
     }
-    if (!EC_POINT_point2buf(
-            sm2Group, pubPoint, POINT_CONVERSION_UNCOMPRESSED, (unsigned char**)&publicKey, ctx))
+    pubKeyLen = EC_POINT_point2buf(
+        sm2Group, pubPoint, POINT_CONVERSION_UNCOMPRESSED, (unsigned char**)&publicKey, ctx);
+    if (pubKeyLen != c_PUBLICKEY_LEN + 1 || !publicKey ||
+        static_cast<unsigned char>(publicKey[0]) != 0x04)
     {
         CRYPTO_LOG(WARNING)
-            << "sm2: fast_sm2_derive_public_key: error of EC_POINT_point2bin for publicKey";
+            << "sm2: fast_sm2_derive_public_key: invalid uncompressed publicKey length";
         goto done;
     }
     // remove the prefix 04

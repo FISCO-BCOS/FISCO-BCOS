@@ -627,6 +627,13 @@ void ContractABICodec::deserialize(std::vector<T>& _out, std::size_t _offset)
     // vector length
     deserialize(length, _offset);
     _offset += MAX_BYTE_LENGTH;
+    // Validate the complete element head before narrowing the count or allocating.
+    constexpr size_t stride = Offset<T>::value * MAX_BYTE_LENGTH;
+    static_assert(stride > 0);
+    if (_offset > data.size() || length > (data.size() - _offset) / stride)
+    {
+        throw std::length_error("ABI array exceeds input");
+    }
     _out.resize(static_cast<std::size_t>(length));
 
     for (std::size_t u = 0; u < static_cast<std::size_t>(length); ++u)

@@ -340,7 +340,16 @@ void WsSession::onReadPacket()
                 {
                     return;
                 }
-                session->onMessage(message);
+                try
+                {
+                    session->onMessage(message);
+                }
+                catch (...)
+                {
+                    // Isolate handler failures inside the shared task group.
+                    WEBSOCKET_SESSION(WARNING) << LOG_DESC("WebSocket message handler failed")
+                                               << LOG_KV("endpoint", session->endPoint());
+                }
             });
         });
     }

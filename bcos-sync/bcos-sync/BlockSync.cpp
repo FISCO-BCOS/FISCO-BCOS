@@ -605,7 +605,8 @@ void BlockSync::tryToRequestBlocks()
         return;
     }
     auto requestToNumber = m_config->knownHighestNumber();
-    m_config->consensus()->notifyHighestSyncingNumber(requestToNumber);
+    // A peer's advertised height is only a download hint. Consensus is notified
+    // by DownloadingQueue once the scheduler commits the next block.
     auto topBlock = m_downloadingQueue->top(true);
     // The block in BlockQueue is not nextBlock(the BlockQueue missing some block)
     if (topBlock)
@@ -641,8 +642,8 @@ void BlockSync::requestBlocks(BlockNumber _from, BlockNumber _to, int32_t blockD
     auto blockSizePerShard = m_config->maxRequestBlocks();
     auto shardNumber = (_to - _from + blockSizePerShard - 1) / blockSizePerShard;
     size_t shard = 0;
-    auto interval = m_syncStatus->peersSize() - 1;
-    interval = (interval == 0) ? 1 : interval;
+    auto const peerCount = m_syncStatus->peersSize();
+    auto interval = peerCount > 1 ? peerCount - 1 : 1;
     // at most request `maxShardPerPeer` shards every time
     for (size_t loop = 0; loop < m_config->maxShardPerPeer() && shard < shardNumber; loop++)
     {
@@ -651,11 +652,8 @@ void BlockSync::requestBlocks(BlockNumber _from, BlockNumber _to, int32_t blockD
         m_syncStatus->foreachPeerRandom(
             [this, &_from, &shard, &interval, &blockSizePerShard, &_to, &findPeer, &shardNumber,
                 blockDataFlag](PeerStatus::Ptr _p) {
-                if (_p->number() < m_config->knownHighestNumber())
-                {
-                    // Only send request to nodes which are not syncing(has max number)
-                    return true;
-                }
+                // Any peer with the requested range can serve it, even if
+                // another peer advertises a higher tip.
                 // BlockNumber from = _from + 1 + shard * blockSizePerShard;
                 // BlockNumber to = std::min((BlockNumber)(from + blockSizePerShard - 1), _to);
 
@@ -664,13 +662,13 @@ void BlockSync::requestBlocks(BlockNumber _from, BlockNumber _to, int32_t blockD
                 /// 23] peer2: [3, 6, 9, 12], [15, 18, 21, 24]
                 BlockNumber from = _from + 1 + (shard % interval) +
                                    (shard / interval) * (blockSizePerShard * interval);
-                BlockNumber to =
-                    std::min((BlockNumber)(from + (blockSizePerShard - 1) * interval), _to);
-                BlockNumber size = (to - from) / interval + 1;
-                if (_p->number() < to || _p->archivedBlockNumber() >= from)
+                BlockNumber to = std::min(
+                    {BlockNumber(from + (blockSizePerShard - 1) * interval), _to, _p->number()});
+                if (to < from || _p->archivedBlockNumber() >= from)
                 {
                     return true;  // to next peer
                 }
+                BlockNumber size = (to - from) / interval + 1;
                 // found a peer
                 findPeer = true;
                 auto blockRequest = m_config->msgFactory()->createBlockRequest();

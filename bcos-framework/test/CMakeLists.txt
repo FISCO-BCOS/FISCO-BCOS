@@ -22,6 +22,7 @@ set(SOURCES unittests/storage2/TestMemoryStorage.cpp
     unittests/storage2/TestAnyStorage.cpp
     unittests/storage/TestCondition.cpp
     unittests/main/main.cpp
+    unittests/interfaces/AMOPRequestTest.cpp
     unittests/interfaces/ExecutorTest.cpp
     unittests/interfaces/DefaultVersionGenesisTest.cpp
     unittests/interfaces/FeaturesTest.cpp

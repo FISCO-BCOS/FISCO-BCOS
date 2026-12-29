@@ -226,30 +226,16 @@ BOOST_AUTO_TEST_CASE(far_future_preprepare_dropped_at_admission)
         "FIB-146 Stage1b: PrePrepare at lastApplied+10000 must be dropped");
 }
 
-// Safety-critical Commit/CheckPoint must bypass Stage 1b (same rationale as
-// Stage 1): never drop messages required for consensus liveness.
-BOOST_AUTO_TEST_CASE(far_future_commit_still_admitted)
+// Commit and CheckPoint remain exempt from backpressure within the active window.
+BOOST_AUTO_TEST_CASE(future_window_applies_to_commit_and_checkpoint)
 {
-    PBFTPipeline::Config cfg;
-    cfg.perPeerCapacity = 100;
-    cfg.lruCapacity = 8;
-    PBFTPipeline pipeline(cfg);
-
+    PBFTPipeline pipeline;
     auto peer = makeLRUPeer("peerCommit");
-    int64_t lastApplied = 100;
-    int64_t maxFuture = 200;
-
-    HashType hashCommit;
-    hashCommit[0] = 0x10;
-    auto farCommit = makeLRUMsg(PacketType::CommitPacket, 99999, peer, hashCommit);
-    BOOST_CHECK_MESSAGE(pipeline.admit(farCommit, lastApplied, maxFuture),
-        "FIB-146 Stage1b: Commit must bypass future-height filter");
-
-    HashType hashChk;
-    hashChk[0] = 0x11;
-    auto farChk = makeLRUMsg(PacketType::CheckPoint, 99999, peer, hashChk);
-    BOOST_CHECK_MESSAGE(pipeline.admit(farChk, lastApplied, maxFuture),
-        "FIB-146 Stage1b: CheckPoint must bypass future-height filter");
+    for (auto type : {PacketType::CommitPacket, PacketType::CheckPoint})
+    {
+        BOOST_CHECK(!pipeline.admit(makeLRUMsg(type, 201, peer, HashType{}), 100, 200));
+        BOOST_CHECK(pipeline.admit(makeLRUMsg(type, 200, peer, HashType{}), 100, 200));
+    }
 }
 
 // Default maxFutureIndex (when caller omits the third arg) must preserve

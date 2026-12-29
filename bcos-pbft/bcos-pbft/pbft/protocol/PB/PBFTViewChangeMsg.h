@@ -62,6 +62,8 @@ public:
     bytesPointer encode(
         bcos::crypto::CryptoSuite::Ptr, bcos::crypto::KeyPairInterface::Ptr) const override;
     void decode(bytesConstRef _data) override;
+    bool verifySignature(bcos::crypto::CryptoSuite::Ptr _cryptoSuite,
+        bcos::crypto::PublicPtr _pubKey) override;
 
     std::string toDebugString() const override
     {
@@ -88,6 +90,7 @@ protected:
     void deserializeToObject() override;
 
 private:
+    bool m_embedded = false;
     std::shared_ptr<RawViewChangeMessage> m_rawViewChange;
     // required and need to be verified
     PBFTProposalInterface::Ptr m_committedProposal;

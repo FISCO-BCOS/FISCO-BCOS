@@ -124,6 +124,11 @@ void ServiceV2::joinRouterTable(
     auto const& entries = _routerTable->routerEntries();
     for (auto const& it : entries)
     {
+        // Only local session events establish a direct route with distance zero.
+        if (it.second->distance() <= 0)
+        {
+            continue;
+        }
         auto dstNodeInfo = it.second->dstNodeInfo();
         // old-node case, without p2pID, try to find locally
         if (dstNodeInfo.p2pID.empty())
@@ -173,8 +178,7 @@ void ServiceV2::onReceiveRouterTableRequest(
         return;
     }
     SERVICE2_LOG(INFO) << LOG_BADGE("onReceiveRouterTableRequest")
-                       << LOG_KV("peer", _session->printP2pID())
-                       << LOG_KV("entrySize", m_routerTable->routerEntries().size());
+                       << LOG_KV("peer", _session->printP2pID());
 
     auto routerTableData = std::make_shared<bytes>();
     m_routerTable->encode(*routerTableData);
@@ -383,10 +387,36 @@ void ServiceV2::onMessage(NetworkException _error, SessionFace::Ptr _session, Me
         // convert short-p2p-id to long-p2p-id when handle the message
         p2pMsg->setDstP2PNodeID(dstNodeP2pID);
         p2pMsg->setSrcP2PNodeID(getRawP2pID(p2pMsg->srcP2PNodeID()));
+        switch (p2pMsg->packetType())
+        {
+        case GatewayMessageType::SyncNodeSeq:
+        case GatewayMessageType::RequestNodeStatus:
+        case GatewayMessageType::ResponseNodeStatus:
+        case GatewayMessageType::PeerToPeerMessage:
+        case GatewayMessageType::BroadcastMessage:
+        {
+            auto peer = _p2pSessionWeakPtr.lock();
+            if (!peer || !m_routerTable->acceptsSource(peer->p2pID(), p2pMsg->srcP2PNodeID()))
+            {
+                return;
+            }
+            break;
+        }
+        default:
+            break;
+        }
         Service::onMessage(_error, _session, _message, _p2pSessionWeakPtr);
         return;
     }
     // forward the message again
+    {
+        auto peer = _p2pSessionWeakPtr.lock();
+        auto const srcNodeP2pID = getRawP2pID(p2pMsg->srcP2PNodeID());
+        if (!peer || !m_routerTable->acceptsSource(peer->p2pID(), srcNodeP2pID))
+        {
+            return;
+        }
+    }
     auto ttl = (int16_t)p2pMsg->ttl();
     if (ttl <= 0)
     {
@@ -594,7 +624,7 @@ void bcos::gateway::ServiceV2::onP2PNodesUnreachable(std::set<std::string> const
     // TODO: async here
     for (auto const& node : _p2pNodeIDs)
     {
-        for (auto const& it : m_unreachableHandlers)
+        for (auto const& it : handlers)
         {
             it(node);
         }
@@ -622,6 +652,7 @@ void bcos::gateway::ServiceV2::tryToUpdateRawP2pInfo(P2PInfo const& p2pInfo)
     {
         return;
     }
+    bcos::UpgradeGuard writeLock(lock);
     m_rawP2pIDInfo.insert(std::make_pair(p2pInfo.rawP2pID, p2pInfo.p2pID));
 }
 
@@ -633,5 +664,6 @@ void bcos::gateway::ServiceV2::tryToUpdateP2pInfo(P2PInfo const& p2pInfo)
     {
         return;
     }
+    bcos::UpgradeGuard writeLock(lock);
     m_p2pIDInfo.insert(std::make_pair(p2pInfo.p2pID, p2pInfo.rawP2pID));
 }

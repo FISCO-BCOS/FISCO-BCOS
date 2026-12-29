@@ -24,6 +24,7 @@
 #include "bcos-crypto/hash/SM3.h"
 #include "bcos-crypto/signature/codec/SignatureDataWithPub.h"
 #include "bcos-crypto/signature/sm2.h"
+#include "bcos-crypto/signature/sm2/SM2KeyPair.h"
 #include "bcos-executor/src/precompiled/common/PrecompiledResult.h"
 #include "bcos-executor/src/precompiled/common/Utilities.h"
 #include "bcos-framework/protocol/Protocol.h"
@@ -164,6 +165,11 @@ void CryptoPrecompiled::sm2Verify(const std::shared_ptr<executor::TransactionExe
         string32 r;
         string32 s;
         codec.decode(_paramData, message, inputPublicKey, r, s);
+        if (inputPublicKey.size() != crypto::SM2_PUBLIC_KEY_LEN)
+        {
+            _callResult->setExecResult(codec.encode(false, Address()));
+            return;
+        }
         auto msgHash = fromString32(message);
         Address account;
         bool verifySuccess = true;

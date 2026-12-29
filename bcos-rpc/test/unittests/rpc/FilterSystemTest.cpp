@@ -59,6 +59,16 @@ public:
 
 BOOST_FIXTURE_TEST_SUITE(FilterSystemTest, FilterTestFixture)
 
+BOOST_AUTO_TEST_CASE(filterCapacityReleasedOnUninstall)
+{
+    auto limited =
+        std::make_shared<Web3FilterSystem>(rpc->groupManager(), groupId, 600000, 10, 1);
+    auto id = task::syncWait(limited->newBlockFilter());
+    BOOST_CHECK_THROW(task::syncWait(limited->newPendingTxFilter()), JsonRpcException);
+    BOOST_REQUIRE(task::syncWait(limited->uninstallFilter(u256(id))));
+    BOOST_CHECK_NO_THROW(task::syncWait(limited->newPendingTxFilter()));
+}
+
 BOOST_AUTO_TEST_CASE(test_new_block_filter)
 {
     // Test inserting a new block filter

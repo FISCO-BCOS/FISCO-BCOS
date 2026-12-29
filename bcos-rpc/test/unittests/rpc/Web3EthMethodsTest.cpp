@@ -10,8 +10,12 @@
 
 #include "../common/RPCFixture.h"
 #include <bcos-rpc/web3jsonrpc/Web3JsonRpcImpl.h>
+#include <bcos-rpc/web3jsonrpc/model/CallRequest.h>
 #include <boost/test/unit_test.hpp>
 #include <future>
+#include <latch>
+#include <mutex>
+#include <thread>
 #include <string_view>
 
 using namespace bcos;
@@ -113,6 +117,69 @@ BOOST_AUTO_TEST_CASE(getTransactionByBlockNumberAndIndex)
 {
     auto resp = call(req("eth_getTransactionByBlockNumberAndIndex", R"(["0x1","0x0"])"));
     BOOST_CHECK(resp.isMember("result") || resp.isMember("error"));
+}
+
+BOOST_AUTO_TEST_CASE(callFactoryErrorsCanPropagate)
+{
+    CallRequest request;
+    request.value = "invalid";
+    BOOST_CHECK_THROW(
+        request.takeToTransaction(m_blockFactory->transactionFactory(), nullptr),
+        std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(batchCompletionSendsOnce)
+{
+    struct DeferredScheduler : FakeScheduler
+    {
+        using FakeScheduler::FakeScheduler;
+        using Completion = std::function<void(Error::Ptr, protocol::TransactionReceipt::Ptr)>;
+        std::vector<Completion> pending;
+
+        void call(protocol::Transaction::Ptr, Completion done) noexcept override
+        {
+            pending.push_back(std::move(done));
+        }
+    };
+    auto deferred = std::make_shared<DeferredScheduler>(m_ledger, m_blockFactory);
+    auto service = std::make_shared<bcos::rpc::NodeService>(
+        m_ledger, deferred, txPool, nullptr, nullptr, m_blockFactory);
+    auto localRpc = factory->buildLocalRpc(groupInfo, service);
+    Json::Value batch(Json::arrayValue);
+    for (int id = 0; id < 4; ++id)
+    {
+        Json::Value request;
+        request["id"] = id;
+        request["jsonrpc"] = "2.0";
+        request["method"] = "eth_call";
+        request["params"][0U]["to"] = "0x1234567890123456789012345678901234567890";
+        request["params"][1U] = "latest";
+        batch.append(std::move(request));
+    }
+    std::mutex mutex;
+    std::vector<bcos::bytes> responses;
+    localRpc->web3JsonRpc()->onRPCRequest(batch.toStyledString(), [&](bcos::bytes value) {
+        std::lock_guard lock(mutex);
+        responses.emplace_back(std::move(value));
+    });
+    BOOST_REQUIRE_EQUAL(deferred->pending.size(), batch.size());
+    std::latch ready(batch.size());
+    {
+        std::vector<std::jthread> workers;
+        for (auto& done : deferred->pending)
+        {
+            workers.emplace_back([&ready, done = std::move(done)] {
+                ready.arrive_and_wait();
+                done({}, std::make_shared<bcostars::protocol::TransactionReceiptImpl>());
+            });
+        }
+    }
+    BOOST_REQUIRE_EQUAL(responses.size(), 1U);
+    Json::Reader reader;
+    Json::Value result;
+    BOOST_REQUIRE(reader.parse(std::string(responses[0].begin(), responses[0].end()), result));
+    BOOST_REQUIRE(result.isArray());
+    BOOST_CHECK_EQUAL(result.size(), batch.size());
 }
 
 BOOST_AUTO_TEST_CASE(callOnSchedulerBackedPath)

@@ -9,13 +9,15 @@ using namespace bcos::rpc;
 using namespace bcos::rpc::filter;
 
 FilterSystem::FilterSystem(GroupManager::Ptr groupManager, std::string groupId,
-    FilterRequestFactory::Ptr factory, int filterTimeout, int maxBlockProcessPerReq)
+    FilterRequestFactory::Ptr factory, int filterTimeout, int maxBlockProcessPerReq,
+    size_t maxFilters)
   : m_filterTimeout(filterTimeout),
     m_maxBlockProcessPerReq(maxBlockProcessPerReq),
     m_groupManager(std::move(groupManager)),
     m_group(std::move(groupId)),
     m_matcher(std::make_shared<LogMatcher>()),
     m_factory(std::move(factory)),
+    m_maxFilters(maxFilters),
     m_filters(CPU_CORES)
 {
     // Trigger a filter cleanup operation every 3s
@@ -26,25 +28,32 @@ FilterSystem::FilterSystem(GroupManager::Ptr groupManager, std::string groupId,
 
 uint64_t FilterSystem::insertFilter(Filter::Ptr filter)
 {
-    static std::mt19937_64 generator(std::random_device{}());
+    std::lock_guard lock(m_filterMutationMutex);
+    if (m_filters.size() >= m_maxFilters)
+    {
+        BOOST_THROW_EXCEPTION(
+            JsonRpcException(JsonRpcError::OperationNotAllowed, "Filter limit reached"));
+    }
+    thread_local std::mt19937_64 generator(std::random_device{}());
     uint64_t id = 0;
     while (true)
     {
         id = generator();
+        filter->setId(id);
+        filter->updateLastAccessTime();
         FilterMap::WriteAccessor accessor;
         if (m_filters.insert(accessor, {KeyType(filter->group(), id), filter}))
         {
             break;
         }
     }
-    filter->setId(id);
-    filter->updateLastAccessTime();
     return id;
 }
 
 void FilterSystem::cleanUpExpiredFilters()
 {
     m_cleanUpTimer->restart();
+    std::lock_guard lock(m_filterMutationMutex);
     if (m_filters.empty())
     {
         return;
@@ -64,9 +73,20 @@ void FilterSystem::cleanUpExpiredFilters()
             break;
         }
     }
-    m_filters.batchRemove(expiredFilters);
+    // Avoid dispatching parallel work while holding the mutation lock.
+    size_t removed = 0;
+    for (auto const& key : expiredFilters)
+    {
+        FilterMap::WriteAccessor accessor;
+        if (m_filters.find(accessor, key) &&
+            currentTime > accessor.value()->lastAccessTime() + m_filterTimeout)
+        {
+            m_filters.remove(accessor);
+            ++removed;
+        }
+    }
     FILTER_LOG(INFO) << LOG_DESC("cleanUpExpiredFilters") << LOG_KV("filters", m_filters.size())
-                     << LOG_KV("erasedFilters", expiredFilters.size())
+                     << LOG_KV("erasedFilters", removed)
                      << LOG_KV("traversedFiltersNum", traversedFiltersNum);
 }
 
@@ -87,7 +107,8 @@ NodeService::Ptr FilterSystem::getNodeService(
 
 task::Task<std::string> FilterSystem::newBlockFilter(std::string_view groupId)
 {
-    auto latestBlockNumber = getLatestBlockNumber(groupId);
+    auto ledger = getNodeService(groupId, "getCurrentBlockNumber")->ledger();
+    auto latestBlockNumber = co_await ledger::getCurrentBlockNumber(*ledger);
     auto filter = std::make_shared<Filter>(
         BlocksSubscription, 0, nullptr, false, latestBlockNumber + 1, groupId);
     auto id = insertFilter(filter);
@@ -98,7 +119,8 @@ task::Task<std::string> FilterSystem::newBlockFilter(std::string_view groupId)
 
 task::Task<std::string> FilterSystem::newPendingTxFilter(std::string_view groupId)
 {
-    auto latestBlockNumber = getLatestBlockNumber(groupId);
+    auto ledger = getNodeService(groupId, "getCurrentBlockNumber")->ledger();
+    auto latestBlockNumber = co_await ledger::getCurrentBlockNumber(*ledger);
     auto filter = std::make_shared<Filter>(
         PendingTransactionsSubscription, 0, nullptr, false, latestBlockNumber + 1, groupId);
     auto id = insertFilter(filter);
@@ -116,7 +138,8 @@ task::Task<std::string> FilterSystem::newFilter(std::string_view groupId, Filter
                             << LOG_KV("toBlock", params->toBlock());
         BOOST_THROW_EXCEPTION(JsonRpcException(InvalidParamsCode(), "invalid block range params"));
     }
-    auto latestBlockNumber = getLatestBlockNumber(groupId);
+    auto ledger = getNodeService(groupId, "getCurrentBlockNumber")->ledger();
+    auto latestBlockNumber = co_await ledger::getCurrentBlockNumber(*ledger);
     auto filter = std::make_shared<Filter>(
         LogsSubscription, 0, params, false, latestBlockNumber + 1, groupId);
     auto id = insertFilter(filter);
@@ -167,7 +190,7 @@ task::Task<Json::Value> FilterSystem::getBlockChangeImpl(
 {
     // getLatestBlockNumber and getBlockHash use the same ledger
     auto ledger = getNodeService(groupId, "getBlockChangeImpl")->ledger();
-    auto latestBlockNumber = getLatestBlockNumber(*ledger);
+    auto latestBlockNumber = co_await ledger::getCurrentBlockNumber(*ledger);
     auto startBlockNumber = filter->startBlockNumber();
 
     if (latestBlockNumber < startBlockNumber)
@@ -198,7 +221,7 @@ task::Task<Json::Value> FilterSystem::getPendingTxChangeImpl(
 {
     // getLatestBlockNumber and getBlockData use the same ledger
     auto ledger = getNodeService(groupId, "getPendingTxChangeImpl")->ledger();
-    auto latestBlockNumber = getLatestBlockNumber(*ledger);
+    auto latestBlockNumber = co_await ledger::getCurrentBlockNumber(*ledger);
     auto startBlockNumber = filter->startBlockNumber();
     if (latestBlockNumber < startBlockNumber)
     {  // Since the last query, no new blocks have been generated
@@ -232,7 +255,7 @@ task::Task<Json::Value> FilterSystem::getLogChangeImpl(std::string_view groupId,
 {
     // getLatestBlockNumber and getLogsInternal use the same ledger
     auto ledger = getNodeService(groupId, "getLogsImpl")->ledger();
-    auto latestBlockNumber = getLatestBlockNumber(*ledger);
+    auto latestBlockNumber = co_await ledger::getCurrentBlockNumber(*ledger);
     auto startBlockNumber = filter->startBlockNumber();
     auto fromBlock = filter->params()->fromBlock();
     auto toBlock = filter->params()->toBlock();
@@ -321,7 +344,7 @@ task::Task<Json::Value> FilterSystem::getLogsImpl(
     }
     else
     {
-        auto latestBlockNumber = getLatestBlockNumber(*ledger);
+        auto latestBlockNumber = co_await ledger::getCurrentBlockNumber(*ledger);
         auto fromBlock = params->fromBlock();
         auto toBlock = params->toBlock();
         if (needCheckRange && !params->checkBlockRange())

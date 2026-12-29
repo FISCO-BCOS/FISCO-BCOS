@@ -42,5 +42,28 @@ BOOST_AUTO_TEST_CASE(referenceConstructorInnerAndSetInner)
     BOOST_CHECK_EQUAL(header.version(), 7U);
 }
 
+BOOST_AUTO_TEST_CASE(validateRootWidths)
+{
+    bcostars::BlockHeader tars;
+    BlockHeaderImpl header(tars);
+    BOOST_CHECK(header.txsRoot() == bcos::crypto::HashType{});
+    for (auto size : {1U, 31U, 33U})
+    {
+        tars.data.txsRoot.assign(size, 1);
+        tars.data.stateRoot.assign(size, 1);
+        tars.data.receiptRoot.assign(size, 1);
+        BOOST_CHECK_THROW(header.txsRoot(), std::invalid_argument);
+        BOOST_CHECK_THROW(header.stateRoot(), std::invalid_argument);
+        BOOST_CHECK_THROW(header.receiptsRoot(), std::invalid_argument);
+    }
+    bcos::crypto::HashType expected(42U);
+    header.setTxsRoot(expected);
+    header.setStateRoot(expected);
+    header.setReceiptsRoot(expected);
+    BOOST_CHECK(header.txsRoot() == expected);
+    BOOST_CHECK(header.stateRoot() == expected);
+    BOOST_CHECK(header.receiptsRoot() == expected);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 }  // namespace bcos::test

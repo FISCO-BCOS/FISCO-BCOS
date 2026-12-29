@@ -114,7 +114,7 @@ void HttpServer::stop()
 void HttpServer::accept()
 {
     // The new connection gets its own strand
-    m_acceptor->async_accept(*(m_ioservicePool->getIOService()),
+    m_acceptor->async_accept(boost::asio::make_strand(*m_ioservicePool->getIOService()),
         boost::beast::bind_front_handler(&HttpServer::onAccept, shared_from_this()));
 }
 
@@ -210,12 +210,9 @@ HttpSession::Ptr HttpServer::buildHttpSession(
 
         auto* httpRespPtr = _httpResp.get();
         session->httpStream()->asyncWrite(
-            *httpRespPtr, [self, _httpResp = std::move(_httpResp)](
+            *httpRespPtr, [session, _httpResp = std::move(_httpResp)](
                               boost::beast::error_code ec, std::size_t bytes_transferred) {
-                if (auto session = self.lock())
-                {
-                    session->onWrite(_httpResp->need_eof(), ec, bytes_transferred);
-                }
+                session->onWrite(_httpResp->need_eof(), ec, bytes_transferred);
             });
     });
 

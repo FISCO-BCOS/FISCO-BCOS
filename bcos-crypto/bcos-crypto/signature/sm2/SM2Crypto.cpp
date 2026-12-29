@@ -71,9 +71,13 @@ std::shared_ptr<bytes> SM2Crypto::sign(
 
 bool SM2Crypto::verify(PublicPtr _pubKey, const HashType& _hash, bytesConstRef _signatureData) const
 {
+    if (!_pubKey || _pubKey->size() != SM2_PUBLIC_KEY_LEN ||
+        _signatureData.size() < SM2_SIGNATURE_LEN)
+    {
+        return false;
+    }
     CInputBuffer publicKey{_pubKey->constData(), _pubKey->size()};
     CInputBuffer messageHash{(const char*)_hash.data(), HashType::SIZE};
-
     auto signatureWithoutPub = bytesConstRef(_signatureData.data(), SM2_SIGNATURE_LEN);
     CInputBuffer signature{(const char*)signatureWithoutPub.data(), signatureWithoutPub.size()};
     auto verifyResult = m_verifier(&publicKey, &messageHash, &signature);

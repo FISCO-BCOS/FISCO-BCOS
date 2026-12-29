@@ -13,6 +13,7 @@
 #include <boost/functional/hash.hpp>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -63,7 +64,8 @@ public:
     using ConstPtr = std::shared_ptr<const FilterSystem>;
 
     FilterSystem(GroupManager::Ptr groupManager, std::string groupId,
-        FilterRequestFactory::Ptr factory, int filterTimeout, int maxBlockProcessPerReq);
+        FilterRequestFactory::Ptr factory, int filterTimeout, int maxBlockProcessPerReq,
+        size_t maxFilters = MAX_TRAVERSE_FILTERS_COUNT);
     virtual ~FilterSystem() { m_cleanUpTimer->stop(); }
 
     // jsonrpc
@@ -127,6 +129,7 @@ public:
 protected:
     bool uninstallFilterImpl(std::string_view groupId, u256 filterID)
     {
+        std::lock_guard lock(m_filterMutationMutex);
         if (decltype(m_filters)::WriteAccessor accessor;
             m_filters.find(accessor, filter::KeyType(groupId, std::move(filterID))))
         {
@@ -159,11 +162,7 @@ protected:
     }
     static int64_t getLatestBlockNumber(bcos::ledger::LedgerInterface& _ledger)
     {
-        int64_t latest = 0;
-        task::wait([](bcos::ledger::LedgerInterface& ledger, int64_t& ret) -> task::Task<void> {
-            ret = co_await ledger::getCurrentBlockNumber(ledger);
-        }(_ledger, latest));
-        return latest;
+        return task::syncWait(ledger::getCurrentBlockNumber(_ledger));
     }
 
     using FilterMap = BucketMap<filter::KeyType, Filter::Ptr, std::hash<filter::KeyType>>;
@@ -174,6 +173,9 @@ protected:
     std::string m_group;
     LogMatcher::Ptr m_matcher;
     FilterRequestFactory::Ptr m_factory;
+    // Serialize capacity checks with insertion, removal and expiry across all buckets.
+    std::mutex m_filterMutationMutex;
+    size_t const m_maxFilters;
     FilterMap m_filters;
     // timer to clear up the expired filter in-period
     std::shared_ptr<Timer> m_cleanUpTimer;

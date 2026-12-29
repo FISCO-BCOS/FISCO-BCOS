@@ -146,7 +146,7 @@ ScaleDecoderStream& ScaleDecoderStream::operator>>(std::string& v)
 
 bool ScaleDecoderStream::hasMore(uint64_t n) const
 {
-    return static_cast<SizeType>(m_currentIndex + n) <= m_span.size();
+    return n <= static_cast<uint64_t>(m_span.size() - m_currentIndex);
 }
 
 uint8_t ScaleDecoderStream::nextByte()
@@ -172,10 +172,13 @@ ScaleDecoderStream::SizeType ScaleDecoderStream::currentIndex() const
 
 ScaleDecoderStream& ScaleDecoderStream::operator>>(u256& v)
 {
-    bytes decodedBigEndianData;
-    byte size = 32;
-    decodedBigEndianData.resize(size);
-    decodedBigEndianData.assign(m_currentIterator, m_currentIterator + size);
+    constexpr size_t size = 32;
+    if (!hasMore(size))
+    {
+        BOOST_THROW_EXCEPTION(ScaleDecodeException()
+                              << errinfo_comment("u256 decode exception for NOT_ENOUGH_DATA"));
+    }
+    bytes decodedBigEndianData(m_currentIterator, m_currentIterator + size);
     m_currentIterator += size;
     m_currentIndex += size;
     v = fromBigEndian<u256>(decodedBigEndianData);

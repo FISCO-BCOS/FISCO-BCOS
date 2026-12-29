@@ -47,6 +47,7 @@ class TestPBFTEngine : public FakePBFTEngine
 public:
     using Ptr = std::shared_ptr<TestPBFTEngine>;
     explicit TestPBFTEngine(PBFTConfig::Ptr _config) : FakePBFTEngine(_config) {}
+    using PBFTEngine::onReceiveCommittedProposalRequest;
     bool testIsValidNewViewMsg(std::shared_ptr<NewViewMsgInterface> _msg)
     {
         return PBFTEngine::isValidNewViewMsg(_msg);
@@ -54,6 +55,78 @@ public:
 };
 
 BOOST_FIXTURE_TEST_SUITE(FIB124NewViewPrePrepareCrosscheckTest, TestPromptFixture)
+
+BOOST_AUTO_TEST_CASE(testCommittedRequestRangeChecks)
+{
+    auto suite = std::make_shared<CryptoSuite>(
+        std::make_shared<Keccak256>(), std::make_shared<Secp256k1Crypto>(), nullptr);
+    auto fakers = createFakers(suite, 4, 10, 4);
+    auto config = fakers.at(0)->pbftConfig();
+    auto engine = std::make_shared<TestPBFTEngine>(config);
+    auto rejected = [&](int64_t start, int64_t count) {
+        auto request = config->pbftMessageFactory()->populateFrom(
+            PacketType::CommittedProposalRequest, start, count);
+        size_t responses = 0;
+        engine->onReceiveCommittedProposalRequest(request, [&](bytesConstRef response) {
+            BOOST_CHECK(response.empty());
+            ++responses;
+        });
+        BOOST_CHECK_EQUAL(responses, 1U);
+    };
+    rejected(-1, 1);
+    rejected(1, 0);
+    rejected(1, -1);
+    rejected(1, config->waterMarkLimit() + 1);
+}
+
+BOOST_AUTO_TEST_CASE(testNewViewEvidence)
+{
+    auto suite = std::make_shared<CryptoSuite>(
+        std::make_shared<Keccak256>(), std::make_shared<Secp256k1Crypto>(), nullptr);
+    auto fakers = createFakers(suite, 4, 10, 4);
+    auto config = fakers.at(0)->pbftConfig();
+    auto engine = std::make_shared<TestPBFTEngine>(config);
+    config->setView(0);
+    config->setToView(1);
+    auto const leader = config->leaderIndexInNewViewPeriod(1);
+    auto committed = config->populateCommittedProposal();
+    BOOST_REQUIRE(committed);
+    ViewChangeMsgList votes;
+    for (IndexType i = 0; i < 3; ++i)
+    {
+        auto vote = config->pbftMessageFactory()->createViewChangeMsg();
+        vote->setVersion(config->pbftMsgDefaultVersion());
+        vote->setView(1);
+        vote->setGeneratedFrom(i);
+        vote->setIndex(committed->index());
+        vote->setHash(committed->hash());
+        vote->setCommittedProposal(committed);
+        fakers.at(i)->pbftConfig()->codec()->encode(vote);
+        votes.emplace_back(vote);
+    }
+    auto validate = [&](IndexType signer, ViewChangeMsgList const& evidence,
+                        PBFTMessageList const& proposals) {
+        auto nv = config->pbftMessageFactory()->createNewViewMsg();
+        nv->setGeneratedFrom(signer);
+        nv->setVersion(config->pbftMsgDefaultVersion());
+        nv->setView(1);
+        nv->setIndex(committed->index());
+        nv->setHash(committed->hash());
+        nv->setViewChangeMsgList(evidence);
+        nv->setPrePrepareList(proposals);
+        auto data = fakers.at(signer)->pbftConfig()->codec()->encode(nv);
+        auto decoded = config->codec()->decode(ref(*data));
+        return engine->testIsValidNewViewMsg(std::dynamic_pointer_cast<NewViewMsgInterface>(decoded));
+    };
+    BOOST_REQUIRE(validate(leader, votes, {}));
+    BOOST_CHECK(!validate((leader + 1) % 4, votes, {}));
+    BOOST_CHECK(!validate(leader, {votes[0], votes[0], votes[2]}, {}));
+    auto missing = config->pbftMessageFactory()->createPBFTMsg();
+    missing->setView(1);
+    BOOST_CHECK(!validate(leader, votes, {missing}));
+    votes.front()->setTimestamp(votes.front()->timestamp() + 1);
+    BOOST_CHECK(!validate(leader, votes, {}));
+}
 
 // FIB-124: A NewView message whose prePrepare for an index WITH viewChange evidence carries
 // a DIFFERENT hash must be rejected.  We build the viewChange evidence with the real keypairs
@@ -152,7 +225,8 @@ BOOST_AUTO_TEST_CASE(testRejectNewViewWithTamperedPrePrepareHash)
 
     auto newViewMsg = std::make_shared<PBFTNewViewMsg>();
     newViewMsg->setView(targetView);
-    newViewMsg->setGeneratedFrom(0);
+    auto const leader = verifierConfig->leaderIndexInNewViewPeriod(targetView);
+    newViewMsg->setGeneratedFrom(leader);
     newViewMsg->setIndex(committedPropFromConfig->index());
     newViewMsg->setHash(committedPropFromConfig->hash());
     newViewMsg->setTimestamp(utcTime());
@@ -162,7 +236,7 @@ BOOST_AUTO_TEST_CASE(testRejectNewViewWithTamperedPrePrepareHash)
     newViewMsg->setPrePrepareList({tamperedPrePrepare});
 
     // PBFTNewViewMsg::encode ignores crypto params (same as ViewChangeMsg). Sign manually.
-    auto leaderKP = fakerMap[0]->keyPair();
+    auto leaderKP = fakerMap.at(leader)->keyPair();
     auto nvPayload = newViewMsg->encode(nullptr, nullptr);
     auto nvHash = cryptoSuite->hashImpl()->hash(*nvPayload);
     auto nvSig = cryptoSuite->signatureImpl()->sign(*leaderKP, nvHash, false);

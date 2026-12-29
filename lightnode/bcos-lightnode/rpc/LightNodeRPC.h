@@ -194,6 +194,10 @@ public:
                     std::vector<bcostars::Transaction> transactions;
 
                     co_await self->remoteLedger().getTransactions(hashes, transactions);
+                    if (transactions.size() != hashes.size())
+                    {
+                        BOOST_THROW_EXCEPTION(std::runtime_error{"Unexpected transaction count"});
+                    }
 
                     Json::Value resp;
                     toJsonResp(self->m_hasher.clone(), transactions[0], resp);
@@ -222,8 +226,15 @@ public:
                 std::vector<bcostars::Transaction> transactions(1);
 
                 co_await remoteLedger.getTransactions(hashes, receipts);
+                if (receipts.size() != hashes.size())
+                {
+                    BOOST_THROW_EXCEPTION(std::runtime_error{"Unexpected receipt count"});
+                }
                 co_await remoteLedger.getTransactions(hashes, transactions);
-
+                if (transactions.size() != hashes.size())
+                {
+                    BOOST_THROW_EXCEPTION(std::runtime_error{"Unexpected transaction count"});
+                }
 
                 Json::Value resp;
                 toJsonResp(self->m_hasher.clone(), receipts[0], transactions[0], txHash, resp);
@@ -366,8 +377,11 @@ public:
                         bcos::concepts::hash::calculate(
                             parentBlock, self->m_hasher.clone(), parentHash);
 
-                        if (::ranges::empty(block.blockHeader.data.parentInfo) ||
-                            (block.blockHeader.data.parentInfo[0].blockNumber !=
+                        if (::ranges::empty(block.blockHeader.data.parentInfo))
+                        {
+                            BOOST_THROW_EXCEPTION(std::runtime_error{"Missing block parent"});
+                        }
+                        if ((block.blockHeader.data.parentInfo[0].blockNumber !=
                                 parentBlock.blockHeader.data.blockNumber) ||
                             !bcos::concepts::bytebuffer::equalTo(
                                 block.blockHeader.data.parentInfo[0].blockHash, parentHash))
@@ -397,7 +411,7 @@ public:
                 toJsonResp(self->m_hasher.clone(), block, resp, onlyHeader);
                 respFunc(nullptr, resp);
             }
-            catch (bcos::Error& error)
+            catch (std::exception& error)
             {
                 self->toErrorResp(error, respFunc);
             }

@@ -1203,6 +1203,20 @@ BOOST_AUTO_TEST_CASE(selectWasmTest)
     }
 }
 
+BOOST_AUTO_TEST_CASE(updateAfterAppendColumns)
+{
+    bcos::protocol::BlockNumber number = 1;
+    auto address = tableTestAddress;
+    creatTable(number++, "t_test", "id", {"item_name", "item_id"}, address);
+    insert(number++, "1", {"test1", "test2"}, address);
+    appendColumns(number++, "t_test", {"v1", "v2"});
+    UpdateFieldTuple field = {"v2", "new"};
+    auto result = updateByKey(number++, "1", {field}, address);
+    BOOST_REQUIRE(result->data().toBytes() == codec->encode(int32_t(1)));
+    EntryTuple expected = {"1", {"test1", "test2", "", "new"}};
+    BOOST_CHECK(selectByKey(number++, "1", address)->data().toBytes() == codec->encode(expected));
+}
+
 BOOST_AUTO_TEST_CASE(updateTest)
 {
     auto callAddress = tableTestAddress;

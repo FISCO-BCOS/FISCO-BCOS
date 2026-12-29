@@ -105,8 +105,13 @@ void AMOPClient::onRecvAMOPRequest(
     std::shared_ptr<boostssl::MessageFace> _msg, std::shared_ptr<WsSession> _session)
 {
     auto seq = _msg->seq();
-    auto amopReq = m_requestFactory->buildRequest(
-        bytesConstRef(_msg->payload()->data(), _msg->payload()->size()));
+    auto amopReq = m_requestFactory->buildRequest();
+    auto payload = _msg->payload();
+    if (!payload || amopReq->decode(bytesConstRef(payload.get())) < 0)
+    {
+        AMOP_CLIENT_LOG(WARNING) << LOG_DESC("Invalid AMOP request");
+        return;
+    }
     AMOP_CLIENT_LOG(DEBUG) << LOG_DESC("onRecvAMOPRequest") << LOG_KV("seq", seq)
                            << LOG_KV("topic", amopReq->topic());
 
@@ -234,8 +239,13 @@ void AMOPClient::onRecvAMOPBroadcast(
     std::shared_ptr<boostssl::MessageFace> _msg, std::shared_ptr<WsSession>)
 {
     auto seq = _msg->seq();
-    auto amopReq = m_requestFactory->buildRequest(
-        bytesConstRef(_msg->payload()->data(), _msg->payload()->size()));
+    auto amopReq = m_requestFactory->buildRequest();
+    auto payload = _msg->payload();
+    if (!payload || amopReq->decode(bytesConstRef(payload.get())) < 0)
+    {
+        AMOP_CLIENT_LOG(WARNING) << LOG_DESC("Invalid AMOP request");
+        return;
+    }
     // broadcast message to the sdks connected to the local node
     broadcastAMOPMessage(amopReq->topic(), _msg);
     // broadcast messsage to sdks connected to other nodes

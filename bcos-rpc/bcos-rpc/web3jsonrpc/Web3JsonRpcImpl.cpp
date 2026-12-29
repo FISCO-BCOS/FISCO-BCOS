@@ -22,6 +22,7 @@
 #include "bcos-rpc/validator/JsonValidator.h"
 #include "bcos-task/Wait.h"
 #include "utils/util.h"
+#include <mutex>
 
 using namespace bcos;
 using namespace bcos::rpc;
@@ -144,7 +145,12 @@ void Web3JsonRpcImpl::handleRequest(
 void Web3JsonRpcImpl::handleBatchRequest(
     Json::Value _request, std::shared_ptr<boostssl::ws::WsSession> _session, const Sender& _sender)
 {
-    auto respJsonValuePtr = std::make_shared<Json::Value>(Json::arrayValue);
+    struct Batch
+    {
+        std::mutex mutex;
+        Json::Value responses{Json::arrayValue};
+    };
+    auto batch = std::make_shared<Batch>();
     auto requestSize = _request.size();
 
     auto startT = utcTime();
@@ -157,14 +163,21 @@ void Web3JsonRpcImpl::handleBatchRequest(
     for (auto& reqItem : _request)
     {
         handleRequest(std::move(reqItem), _session,
-            [respJsonValuePtr, requestSize, _sender, startT](Json::Value response) {
-                respJsonValuePtr->append(std::move(response));
-                if (respJsonValuePtr->size() < requestSize)
+            [batch, requestSize, _sender, startT](Json::Value response) {
                 {
-                    return;
+                    std::lock_guard lock(batch->mutex);
+                    if (batch->responses.size() >= requestSize)
+                    {
+                        return;
+                    }
+                    batch->responses.append(std::move(response));
+                    if (batch->responses.size() != requestSize)
+                    {
+                        return;
+                    }
                 }
-
-                auto respBytes = toBytesResponse(*respJsonValuePtr);
+                // Once full, the batch is immutable. Never hold the mutex while sending.
+                auto respBytes = toBytesResponse(batch->responses);
                 _sender(std::move(respBytes));
 
                 auto endT = utcTime();
@@ -172,7 +185,7 @@ void Web3JsonRpcImpl::handleBatchRequest(
                 {
                     WEB3_LOG(TRACE) << LOG_BADGE("handleBatchRequest") << LOG_DESC("end")
                                     << LOG_KV("costMs", endT - startT)
-                                    << LOG_KV("response", printJson(*respJsonValuePtr));
+                                    << LOG_KV("response", printJson(batch->responses));
                 }
             });
     }

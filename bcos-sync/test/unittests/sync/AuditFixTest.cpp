@@ -256,6 +256,19 @@ BOOST_AUTO_TEST_CASE(testPeerStatusUpdateReorgWindow)
     BOOST_CHECK_EQUAL(peer->number(), 110);
 }
 
+BOOST_AUTO_TEST_CASE(downloadHintDoesNotPauseConsensus)
+{
+    auto cryptoSuite = createTestCryptoSuite();
+    auto gateWay = std::make_shared<FakeGateWay>();
+    auto faker = std::make_shared<SyncFixture>(cryptoSuite, gateWay);
+    faker->init();
+    auto config = faker->syncConfig();
+    config->updateKnownHighestBlock(config->blockNumber() + 1, config->hash());
+    auto before = faker->consensus()->highestSyncingNumber();
+    faker->sync()->tryToRequestBlocks();
+    BOOST_CHECK_EQUAL(faker->consensus()->highestSyncingNumber(), before);
+}
+
 BOOST_AUTO_TEST_CASE(testUpdateKnownMaxBlockInfoRejectInsaneHeight)
 {
     auto cryptoSuite = createTestCryptoSuite();
@@ -279,20 +292,27 @@ BOOST_AUTO_TEST_CASE(testUpdateKnownMaxBlockInfoRejectInsaneHeight)
     syncStatus->updatePeerStatus(peerKey->publicKey(), statusMsg1);
     BOOST_CHECK_EQUAL(config->knownHighestNumber(), currentBlock + 10);
 
-    // peer claims to be insanely far ahead
+    // An out-of-range report must not replace the peer's saved status.
     auto statusMsg2 = msgFactory->createBlockSyncStatusMsg();
-    statusMsg2->setNumber(currentBlock + 50000);
-    auto newHash = cryptoSuite->hashImpl()->hash(bytes{9, 9, 9});
-    statusMsg2->setHash(newHash);
+    statusMsg2->setNumber(currentBlock + PeerStatus::MAX_REASONABLE_BLOCK_NUMBER + 1);
+    statusMsg2->setHash(config->hash());
     statusMsg2->setGenesisHash(config->genesisHash());
-    auto peer = syncStatus->peerStatus(peerKey->publicKey());
-    peer->update(statusMsg2);
-    // updateKnownMaxBlockInfo is called inside updatePeerStatus (the public method),
-    // but we called peer->update directly — so call updatePeerStatus for the full path
-    syncStatus->updatePeerStatus(peerKey->publicKey(), statusMsg2);
-    // The current code updates knownHighestNumber for any number > current highest.
-    // The fix (FIB-27) would reject insane heights. We verify the API works without crash.
-    BOOST_CHECK_GE(config->knownHighestNumber(), currentBlock + 10);
+    BOOST_CHECK(!syncStatus->updatePeerStatus(peerKey->publicKey(), statusMsg2));
+    BOOST_CHECK_EQUAL(config->knownHighestNumber(), currentBlock + 10);
+    BOOST_CHECK_EQUAL(syncStatus->peerStatus(peerKey->publicKey())->number(), currentBlock + 10);
+
+    // Recompute the target on a reorg and when the highest peer disconnects.
+    auto other = cryptoSuite->signatureImpl()->generateKeyPair();
+    statusMsg2->setNumber(currentBlock + 3);
+    BOOST_REQUIRE(syncStatus->updatePeerStatus(other->publicKey(), statusMsg2));
+    statusMsg1->setNumber(currentBlock + 7);
+    BOOST_REQUIRE(syncStatus->updatePeerStatus(peerKey->publicKey(), statusMsg1));
+    BOOST_CHECK_EQUAL(config->knownHighestNumber(), currentBlock + 7);
+    syncStatus->deletePeer(peerKey->publicKey());
+    BOOST_CHECK_EQUAL(config->knownHighestNumber(), currentBlock + 3);
+    syncStatus->deletePeer(other->publicKey());
+    BOOST_CHECK_EQUAL(config->knownHighestNumber(), currentBlock);
+    BOOST_CHECK(config->knownLatestHash() == config->hash());
 }
 
 // ---------------------------------------------------------------------------

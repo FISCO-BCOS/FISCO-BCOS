@@ -79,6 +79,7 @@ void testRequestAndDownloadBlock(CryptoSuite::Ptr _cryptoSuite)
     }
     BOOST_CHECK(newerPeer->consensus()->ledgerConfig()->blockNumber() == maxBlock);
     BOOST_CHECK(lowerPeer->consensus()->ledgerConfig()->blockNumber() == maxBlock);
+    BOOST_CHECK_EQUAL(lowerPeer->consensus()->highestSyncingNumber(), maxBlock);
 }
 
 bool checkPeer(std::vector<SyncFixture::Ptr> const& _peerList, size_t _expectedPeerSize)

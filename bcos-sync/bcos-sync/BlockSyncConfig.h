@@ -76,7 +76,7 @@ public:
     void setGenesisHash(bcos::crypto::HashType const& _hash);
 
     bcos::protocol::BlockNumber blockNumber() const { return m_blockNumber; }
-    bcos::crypto::HashType const& hash() const;
+    bcos::crypto::HashType hash() const;
 
     bcos::protocol::BlockNumber nextBlock() const { return m_nextBlock; }
     bcos::protocol::BlockNumber applyingBlock() const { return m_applyingBlock; }
@@ -85,7 +85,11 @@ public:
         bcos::protocol::BlockNumber _blockNumber, bcos::crypto::HashType const& _hash);
 
     bcos::protocol::BlockNumber knownHighestNumber();
-    bcos::crypto::HashType const& knownLatestHash();
+    bcos::crypto::HashType knownLatestHash();
+
+    // Recompute the download target when a peer retracts a height or disconnects.
+    void refreshKnownHighestBlock(
+        bcos::protocol::BlockNumber _peerNumber, bcos::crypto::HashType const& _peerHash);
 
     // Atomically update known highest block number and hash (monotonically increasing)
     void updateKnownHighestBlock(
@@ -173,8 +177,6 @@ public:
     }
 
 protected:
-    void setHash(bcos::crypto::HashType const& _hash);
-
     // Note: this only be called after block on-chain successfully
     virtual bcos::protocol::NodeType determineNodeType();
     bool existNode(bcos::consensus::ConsensusNodeList const& _nodeList, SharedMutex& _lock,

@@ -21,6 +21,7 @@
 #pragma once
 #include "bcos-boostssl/websocket/WsSession.h"
 #include "bcos-rpc/jsonrpc/Common.h"
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -49,8 +50,16 @@ public:
     static constexpr std::string_view SUBSCRIBE_LOGS = "logs";
 
 
-    Web3Subscribe(std::weak_ptr<Web3JsonRpcImpl> _web3JsonRpcImpl)
-      : m_web3JsonRpcImpl(std::move(_web3JsonRpcImpl))
+    // Bound retained sessions and per-block notification fan-out.
+    static constexpr size_t DEFAULT_MAX_SUBSCRIPTIONS = 10000;
+    static constexpr size_t DEFAULT_MAX_SUBSCRIPTIONS_PER_ENDPOINT = 1024;
+
+    Web3Subscribe(std::weak_ptr<Web3JsonRpcImpl> _web3JsonRpcImpl,
+        size_t maxSubscriptions = DEFAULT_MAX_SUBSCRIPTIONS,
+        size_t maxPerEndpoint = DEFAULT_MAX_SUBSCRIPTIONS_PER_ENDPOINT)
+      : m_maxSubscriptions(maxSubscriptions),
+        m_maxPerEndpoint(maxPerEndpoint),
+        m_web3JsonRpcImpl(std::move(_web3JsonRpcImpl))
     {
         WEB3_LOG(INFO) << LOG_KV("[NEWOBJ][Web3Subscribe]", this);
     }
@@ -111,6 +120,8 @@ public:
 
 private:
     std::mutex m_mutex;
+    size_t const m_maxSubscriptions;
+    size_t const m_maxPerEndpoint;
 
     // WsSession endpoint -> subscription id
     std::unordered_map<std::string, std::unordered_set<std::string>> m_endpoint2SubscriptionIds;

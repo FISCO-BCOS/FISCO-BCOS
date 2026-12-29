@@ -38,7 +38,7 @@ public:
     explicit KeyImpl(bytes data) : m_keyData(std::move(data)) {}
     KeyImpl(size_t _keySize, bytesConstRef data)
     {
-        if (data.size() < _keySize)
+        if (data.size() != _keySize)
         {
             BOOST_THROW_EXCEPTION(InvalidKey() << errinfo_comment(
                                       "invalidKey, the key size: " + std::to_string(data.size()) +

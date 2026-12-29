@@ -194,6 +194,20 @@ BOOST_AUTO_TEST_CASE(testValidateBalanceIncludesGasCost)
         BOOST_CHECK(result == TransactionStatus::InsufficientFunds);
     }
 
+    // Case 4: gasLimit * gasPrice overflows u256 to 0 (2^17 * 2^239 = 2^256 == 0 mod 2^256)
+    // Must still be rejected via u512 arithmetic instead of wrapping totalRequired to 0.
+    {
+        auto tx = fakeInvalidateTransacton(inputStr, 0);
+        auto txImpl = std::dynamic_pointer_cast<bcostars::protocol::TransactionImpl>(tx);
+        txImpl->mutableInner().type =
+            static_cast<uint8_t>(bcos::protocol::TransactionType::Web3Transaction);
+        txImpl->mutableInner().data.gasLimit = 131072;  // 2^17
+        txImpl->mutableInner().data.gasPrice =
+            "0x800000000000000000000000000000000000000000000000000000000000";  // 2^239
+        auto result = task::syncWait(txpoolConfig->txValidator()->validateBalance(*tx, ledger));
+        BOOST_CHECK(result == TransactionStatus::InsufficientFunds);
+    }
+
     std::cout << "#### testValidateBalanceIncludesGasCost finish" << std::endl;
 }
 

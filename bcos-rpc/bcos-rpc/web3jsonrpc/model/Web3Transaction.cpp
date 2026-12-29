@@ -428,6 +428,10 @@ bcos::Error::UniquePtr decodeTransaction(
             return error;
         }
 
+        if (in.empty())
+        {
+            return BCOS_ERROR_UNIQUE_PTR(InputTooShort, "Missing transaction destination");
+        }
         if (in[0] == BYTES_HEAD_BASE)
         {
             out.to = std::nullopt;
@@ -486,6 +490,10 @@ bcos::Error::UniquePtr decodeTransaction(
             return decodeError;
         }
 
+        if (in.empty())
+        {
+            return BCOS_ERROR_UNIQUE_PTR(InputTooShort, "Missing transaction destination");
+        }
         if (in[0] == BYTES_HEAD_BASE)
         {
             out.to = std::nullopt;
@@ -501,7 +509,10 @@ bcos::Error::UniquePtr decodeTransaction(
             out.to.emplace(addr);
         }
 
-        decodeError = decodeItems(in, out.value, out.data);
+        if (decodeError = decodeItems(in, out.value, out.data); decodeError != nullptr)
+        {
+            return decodeError;
+        }
         if (withSignature)
         {
             if (decodeError = decodeItems(in, out.signatureV, out.signatureR, out.signatureS);

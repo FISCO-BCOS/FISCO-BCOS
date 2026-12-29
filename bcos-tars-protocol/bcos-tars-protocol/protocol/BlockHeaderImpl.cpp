@@ -28,6 +28,7 @@
 #include <boost/endian/conversion.hpp>
 #include <range/v3/view/any_view.hpp>
 #include <range/v3/view/transform.hpp>
+#include <stdexcept>
 
 DERIVE_BCOS_EXCEPTION(EmptyBlockHeaderHash);
 
@@ -84,32 +85,35 @@ bcostars::protocol::BlockHeaderImpl::parentInfo() const
            });
 }
 
+namespace
+{
+bcos::crypto::HashType readRoot(const auto& root)
+{
+    if (root.empty())
+    {
+        return {};
+    }
+    if (root.size() != bcos::crypto::HashType::SIZE)
+    {
+        BOOST_THROW_EXCEPTION(std::invalid_argument("Invalid block header root length"));
+    }
+    return bcos::crypto::HashType(reinterpret_cast<const bcos::byte*>(root.data()), root.size());
+}
+}  // namespace
+
 bcos::crypto::HashType bcostars::protocol::BlockHeaderImpl::txsRoot() const
 {
-    if (!m_inner()->data.txsRoot.empty())
-    {
-        return *(reinterpret_cast<const bcos::crypto::HashType*>(m_inner()->data.txsRoot.data()));
-    }
-    return {};
+    return readRoot(m_inner()->data.txsRoot);
 }
 
 bcos::crypto::HashType bcostars::protocol::BlockHeaderImpl::stateRoot() const
 {
-    if (!m_inner()->data.stateRoot.empty())
-    {
-        return *(reinterpret_cast<const bcos::crypto::HashType*>(m_inner()->data.stateRoot.data()));
-    }
-    return {};
+    return readRoot(m_inner()->data.stateRoot);
 }
 
 bcos::crypto::HashType bcostars::protocol::BlockHeaderImpl::receiptsRoot() const
 {
-    if (!m_inner()->data.receiptRoot.empty())
-    {
-        return *(
-            reinterpret_cast<const bcos::crypto::HashType*>(m_inner()->data.receiptRoot.data()));
-    }
-    return {};
+    return readRoot(m_inner()->data.receiptRoot);
 }
 
 bcos::u256 bcostars::protocol::BlockHeaderImpl::gasUsed() const

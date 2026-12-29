@@ -25,6 +25,9 @@
 #include "bcos-gateway/libnetwork/SocketFace.h"
 #include "bcos-utilities/ThreadPool.h"
 #include "bcos-utilities/testutils/TestPromptFixture.h"
+#include "bcos-gateway/libnetwork/PeerBlacklist.h"
+#include <boost/asio/ssl/verify_context.hpp>
+#include <openssl/x509_vfy.h>
 #include <boost/test/unit_test.hpp>
 
 using namespace bcos;
@@ -62,9 +65,38 @@ public:
     {
         m_run = true;
     }
+    using Host::newVerifyCallback;
     bool callTryAcquireHandshakeSlot() { return tryAcquireHandshakeSlot(); }
     void callReleaseHandshakeSlot() { releaseHandshakeSlot(); }
 };
+
+BOOST_AUTO_TEST_CASE(leafAdmissionDoesNotDependOnBasicConstraints)
+{
+    auto host = std::make_shared<FakeHost_FIB186>(
+        std::make_shared<Keccak256>(), std::make_shared<FakeASIO_FIB186>());
+    auto extract = [](X509*, std::string& key) {
+        key.assign(128, 'A');
+        return true;
+    };
+    host->setSSLContextPubHandler(extract);
+    host->setSSLContextPubHandlerWithoutExtInfo(extract);
+    host->setPeerBlacklist(
+        std::make_shared<PeerBlacklist>(std::set<std::string>{std::string(128, 'A')}, true));
+    auto id = std::make_shared<std::string>();
+    auto verify = host->newVerifyCallback(id);
+    std::unique_ptr<X509, decltype(&X509_free)> cert(X509_new(), X509_free);
+    std::unique_ptr<X509_STORE_CTX, decltype(&X509_STORE_CTX_free)> context(
+        X509_STORE_CTX_new(), X509_STORE_CTX_free);
+    BOOST_REQUIRE(cert && context);
+    X509_STORE_CTX_set_current_cert(context.get(), cert.get());
+    ba::ssl::verify_context ctx(context.get());
+    X509_STORE_CTX_set_error_depth(context.get(), 1);
+    BOOST_CHECK(verify(true, ctx));
+    BOOST_CHECK(id->empty());
+    X509_STORE_CTX_set_error_depth(context.get(), 0);
+    BOOST_CHECK(!verify(true, ctx));
+    BOOST_CHECK(!id->empty());
+}
 
 // FIB-186: the global concurrent-handshake cap rejects once the total limit is hit. It is global,
 // not per-IP: a churn attacker rotates source addresses, so a per-IP cap only raises the bar from

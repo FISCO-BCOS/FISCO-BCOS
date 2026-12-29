@@ -75,6 +75,21 @@ std::set<P2pID> S(std::initializer_list<std::string> _l)
 }
 }  // namespace
 
+BOOST_AUTO_TEST_CASE(sourceMembershipIncludesGroupAndGateway)
+{
+    ExposedPeersRouterTable table;
+    table.batchInsertNodeList("A", {makeGroupNodeInfo("group1", {"n1"})});
+    BOOST_CHECK(table.acceptsSource("group1", "n1", "A"));
+    BOOST_CHECK(!table.acceptsSource("group2", "n1", "A"));
+    BOOST_CHECK(!table.acceptsSource("group1", "n2", "A"));
+    BOOST_CHECK(!table.acceptsSource("group1", "n1", "B"));
+    table.batchInsertNodeList("A", {makeGroupNodeInfo("group2", {"n2"})}, true);
+    BOOST_CHECK(!table.acceptsSource("group1", "n1", "A"));
+    BOOST_CHECK(table.acceptsSource("group2", "n2", "A"));
+    table.removeP2PIDFromGroupNodeList("A");
+    BOOST_CHECK(!table.acceptsSource("group2", "n2", "A"));
+}
+
 // The removed peer disappears from every (group, node) it held; co-located peers are untouched; a
 // (group, node) whose only holder was the removed peer is pruned to empty.
 BOOST_AUTO_TEST_CASE(TargetedRemovalMatchesFullScan)

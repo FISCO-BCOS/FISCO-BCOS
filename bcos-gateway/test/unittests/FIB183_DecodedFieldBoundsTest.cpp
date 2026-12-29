@@ -19,6 +19,7 @@
  */
 
 #include "bcos-gateway/Gateway.h"
+#include "bcos-gateway/libnetwork/Common.h"
 #include "bcos-gateway/libp2p/P2PMessage.h"
 #include "bcos-gateway/libp2p/P2PMessageV2.h"
 #include "bcos-gateway/libp2p/ServiceV2.h"
@@ -136,6 +137,27 @@ BOOST_AUTO_TEST_CASE(ShortRouterSeqPayloadIsDropped)
     }
 
     service->stop();
+}
+
+BOOST_AUTO_TEST_CASE(V2HeaderStopsAtFrameBoundary)
+{
+    P2PMessageV2 original;
+    original.setVersion(1);
+    original.setSrcP2PNodeID("odd");
+    bytes encoded;
+    BOOST_REQUIRE(original.encode(encoded));
+    P2PMessageV2 decoded;
+    BOOST_REQUIRE_EQUAL(decoded.decode(bytesConstRef(&encoded)), static_cast<int32_t>(encoded.size()));
+    BOOST_CHECK_EQUAL(decoded.srcP2PNodeID(), "odd");
+    BOOST_CHECK(decoded.dstP2PNodeID().empty());
+
+    // Bytes after the declared frame cannot complete the first header.
+    BOOST_REQUIRE(encoded.size() < 256);
+    for (auto missing : {1U, 2U})
+    {
+        encoded[3] = static_cast<bcos::byte>(encoded.size() - missing);
+        BOOST_CHECK_EQUAL(decoded.decode(bytesConstRef(&encoded)), MessageDecodeStatus::MESSAGE_ERROR);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

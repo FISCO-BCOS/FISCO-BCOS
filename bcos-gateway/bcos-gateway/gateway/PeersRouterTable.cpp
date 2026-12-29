@@ -62,6 +62,19 @@ std::set<P2pID> PeersRouterTable::queryP2pIDs(
     return it2->second;
 }
 
+bool PeersRouterTable::acceptsSource(
+    const std::string& group, const std::string& node, const P2pID& peer) const
+{
+    ReadGuard lock(x_groupNodeList);
+    auto groupIt = m_groupNodeList.find(group);
+    if (groupIt == m_groupNodeList.end())
+    {
+        return false;
+    }
+    auto nodeIt = groupIt->second.find(node);
+    return nodeIt != groupIt->second.end() && nodeIt->second.contains(peer);
+}
+
 std::set<P2pID> PeersRouterTable::queryP2pIDsByGroupID(const std::string& _groupID) const
 {
     std::set<P2pID> p2pNodeIDList;
@@ -84,20 +97,23 @@ void PeersRouterTable::updatePeerStatus(
     ROUTER_LOG(INFO) << LOG_DESC("updatePeerStatus")
                      << LOG_KV("gatewayUUID", _gatewayNodeStatus->uuid())
                      << LOG_KV("nodeList", nodeList.size());
-    // remove the old nodeList from the groupNodeList
-    removeP2PIDFromGroupNodeList(_p2pID);
-    // insert the new nodeList into the  groupNodeList
-    batchInsertNodeList(_p2pID, nodeList);
+    // Replace the snapshot under a single lock so concurrent source checks see
+    // either the old or the new membership, never the gap between them.
+    batchInsertNodeList(_p2pID, nodeList, true);
     // update the peers status
     updatePeerNodeList(_p2pID, _gatewayNodeStatus);
     // update the gatewayInfo
     updateGatewayInfo(_p2pID, _gatewayNodeStatus);
 }
 
-void PeersRouterTable::batchInsertNodeList(
-    P2pID const& _p2pNodeID, std::vector<GroupNodeInfo::Ptr> const& _nodeList)
+void PeersRouterTable::batchInsertNodeList(P2pID const& _p2pNodeID,
+    std::vector<GroupNodeInfo::Ptr> const& _nodeList, bool replace)
 {
     WriteGuard l(x_groupNodeList);
+    if (replace)
+    {
+        removeGroupNodesLocked(_p2pNodeID);
+    }
     for (auto const& it : _nodeList)
     {
         auto groupID = it->groupID();
@@ -141,6 +157,11 @@ void PeersRouterTable::removeP2PID(const P2pID& _p2pID)
 void PeersRouterTable::removeP2PIDFromGroupNodeList(const P2pID& _p2pID)
 {
     WriteGuard l(x_groupNodeList);
+    removeGroupNodesLocked(_p2pID);
+}
+
+void PeersRouterTable::removeGroupNodesLocked(P2pID const& _p2pID)
+{
     // FIB-186 (vector D): remove only the entries this p2pID actually holds, looked up via the
     // reverse index, instead of scanning the whole forward map. This bounds the WriteLock hold time
     // to O(K) (K = entries the peer holds), so a persistent bulk-disconnect on the teardown thread

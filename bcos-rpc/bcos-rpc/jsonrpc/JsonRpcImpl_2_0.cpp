@@ -557,8 +557,7 @@ void JsonRpcImpl_2_0::sendTransaction(std::string_view groupID, std::string_view
             {
                 auto ledger = nodeService->ledger();
                 ledger->asyncGetTransactionReceiptByHash(txHash, true,
-                    [&respFunc, &jResp](
-                        auto&& error, [[maybe_unused]] auto&& receipt, auto&& merkle) {
+                    [respFunc, jResp = std::move(jResp)](auto&&, auto&&, auto&& merkle) mutable {
                         // ledger logic: if error, return empty merkle
                         // for compatibility
                         JsonRpcImpl_2_0::addProofToResponse(jResp, "txReceiptProof", merkle);
@@ -1471,77 +1470,103 @@ void JsonRpcImpl_2_0::getGroupPeers(std::string_view _groupID, RespFunc _respFun
         });
 }
 
+namespace
+{
+// Both the group view and the operation's arguments must outlive asynchronous ledger reads.
+task::Task<void> runFilterRequest(
+    FilterSystem::Ptr system, std::string group, RespFunc respond, auto operation)
+{
+    Json::Value result;
+    bcos::Error::Ptr error;
+    try
+    {
+        result = co_await operation(*system, group);
+    }
+    catch (const JsonRpcException& e)
+    {
+        error = BCOS_ERROR_PTR(e.code(), e.msg());
+    }
+    catch (const bcos::Error& e)
+    {
+        error = BCOS_ERROR_PTR(e.errorCode(), e.errorMessage());
+    }
+    catch (const std::invalid_argument&)
+    {
+        error = BCOS_ERROR_PTR(JsonRpcError::InvalidParams, "Invalid filter parameters");
+    }
+    catch (...)
+    {
+        RPC_IMPL_LOG(WARNING) << LOG_DESC("Filter request failed")
+                              << LOG_KV("error", boost::current_exception_diagnostic_information());
+        error = BCOS_ERROR_PTR(JsonRpcError::InternalError, "Filter request failed");
+    }
+    respond(std::move(error), result);
+}
+}  // namespace
+
 void JsonRpcImpl_2_0::newBlockFilter(std::string_view _groupID, RespFunc _respFunc)
 {
-    task::wait(
-        [](JsonRpcImpl_2_0* self, std::string_view groupID, RespFunc respFunc) -> task::Task<void> {
-            Json::Value jRes = co_await self->filterSystem().newBlockFilter(groupID);
-            respFunc(nullptr, jRes);
-        }(this, _groupID, std::move(_respFunc)));
+    task::wait(runFilterRequest(m_filterSystem, std::string(_groupID), std::move(_respFunc),
+        [](FilterSystem& system, std::string_view group) {
+            return system.newBlockFilter(group);
+        }));
 }
 
 void JsonRpcImpl_2_0::newPendingTransactionFilter(std::string_view _groupID, RespFunc _respFunc)
 {
-    task::wait(
-        [](JsonRpcImpl_2_0* self, std::string_view groupID, RespFunc respFunc) -> task::Task<void> {
-            Json::Value jRes = co_await self->filterSystem().newPendingTxFilter(groupID);
-            respFunc(nullptr, jRes);
-        }(this, _groupID, std::move(_respFunc)));
+    task::wait(runFilterRequest(m_filterSystem, std::string(_groupID), std::move(_respFunc),
+        [](FilterSystem& system, std::string_view group) {
+            return system.newPendingTxFilter(group);
+        }));
 }
 
 void JsonRpcImpl_2_0::newFilter(
     std::string_view _groupID, const Json::Value& jParams, RespFunc _respFunc)
 {
-    task::wait([&jParams](JsonRpcImpl_2_0* self, std::string_view groupID,
-                   RespFunc respFunc) -> task::Task<void> {
-        Json::Value jRes;
-        auto params = self->filterSystem().requestFactory()->create();
-        params->fromJson(jParams);
-        jRes = co_await self->filterSystem().newFilter(groupID, std::move(params));
-        respFunc(nullptr, jRes);
-    }(this, _groupID, std::move(_respFunc)));
+    task::wait(runFilterRequest(m_filterSystem, std::string(_groupID), std::move(_respFunc),
+        [jParams](FilterSystem& system, std::string_view group) {
+            auto params = system.requestFactory()->create();
+            params->fromJson(jParams);
+            return system.newFilter(group, std::move(params));
+        }));
 }
 
 void JsonRpcImpl_2_0::uninstallFilter(
     std::string_view _groupID, std::string_view filterID, RespFunc _respFunc)
 {
-    task::wait([](JsonRpcImpl_2_0* self, std::string_view groupID, u256 id,
-                   RespFunc respFunc) -> task::Task<void> {
-        Json::Value jRes = co_await self->filterSystem().uninstallFilter(groupID, id);
-        respFunc(nullptr, jRes);
-    }(this, _groupID, fromBigQuantity(filterID), std::move(_respFunc)));
+    task::wait(runFilterRequest(m_filterSystem, std::string(_groupID), std::move(_respFunc),
+        [id = std::string(filterID)](FilterSystem& system, std::string_view group) {
+            return system.uninstallFilter(group, fromBigQuantity(id));
+        }));
 }
 
 void JsonRpcImpl_2_0::getFilterChanges(
     std::string_view _groupID, std::string_view filterID, RespFunc _respFunc)
 {
-    task::wait([](JsonRpcImpl_2_0* self, std::string_view groupID, u256 id,
-                   RespFunc respFunc) -> task::Task<void> {
-        Json::Value jRes = co_await self->filterSystem().getFilterChanges(groupID, id);
-        respFunc(nullptr, jRes);
-    }(this, _groupID, fromBigQuantity(filterID), std::move(_respFunc)));
+    task::wait(runFilterRequest(m_filterSystem, std::string(_groupID), std::move(_respFunc),
+        [id = std::string(filterID)](FilterSystem& system, std::string_view group) {
+            return system.getFilterChanges(group, fromBigQuantity(id));
+        }));
 }
 
 void JsonRpcImpl_2_0::getFilterLogs(
     std::string_view _groupID, std::string_view filterID, RespFunc _respFunc)
 {
-    task::wait([](JsonRpcImpl_2_0* self, std::string_view groupID, u256 id,
-                   RespFunc respFunc) -> task::Task<void> {
-        Json::Value jRes = co_await self->filterSystem().getFilterLogs(groupID, id);
-        respFunc(nullptr, jRes);
-    }(this, _groupID, fromBigQuantity(filterID), std::move(_respFunc)));
+    task::wait(runFilterRequest(m_filterSystem, std::string(_groupID), std::move(_respFunc),
+        [id = std::string(filterID)](FilterSystem& system, std::string_view group) {
+            return system.getFilterLogs(group, fromBigQuantity(id));
+        }));
 }
 
 void JsonRpcImpl_2_0::getLogs(
     std::string_view _groupID, const Json::Value& jParams, RespFunc _respFunc)
 {
-    task::wait([](JsonRpcImpl_2_0* self, std::string_view groupID, const Json::Value& jParams,
-                   RespFunc respFunc) -> task::Task<void> {
-        auto params = self->filterSystem().requestFactory()->create();
-        params->fromJson(jParams);
-        Json::Value jRes = co_await self->filterSystem().getLogs(groupID, std::move(params));
-        respFunc(nullptr, jRes);
-    }(this, _groupID, jParams, std::move(_respFunc)));
+    task::wait(runFilterRequest(m_filterSystem, std::string(_groupID), std::move(_respFunc),
+        [jParams](FilterSystem& system, std::string_view group) {
+            auto params = system.requestFactory()->create();
+            params->fromJson(jParams);
+            return system.getLogs(group, std::move(params));
+        }));
 }
 
 void JsonRpcImpl_2_0::execCall(

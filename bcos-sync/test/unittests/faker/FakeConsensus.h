@@ -76,7 +76,11 @@ public:
 
     LedgerConfig::Ptr ledgerConfig() { return m_ledgerConfig; }
 
-    void notifyHighestSyncingNumber(bcos::protocol::BlockNumber) override {}
+    void notifyHighestSyncingNumber(bcos::protocol::BlockNumber number) override
+    {
+        m_highestSyncingNumber = number;
+    }
+    BlockNumber highestSyncingNumber() const { return m_highestSyncingNumber.load(); }
 
     void asyncGetConsensusStatus(std::function<void(Error::Ptr, std::string)>) override {}
     void notifyConnectedNodes(
@@ -84,6 +88,7 @@ public:
     {}
 
 private:
+    std::atomic<BlockNumber> m_highestSyncingNumber{0};
     std::atomic_bool m_checkBlockResult = {true};
     LedgerConfig::Ptr m_ledgerConfig;
     ThreadPool::Ptr m_taskPool;

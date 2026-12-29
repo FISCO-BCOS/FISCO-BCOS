@@ -340,6 +340,20 @@ BOOST_AUTO_TEST_CASE(testSM2Verify)
     BOOST_CHECK(verifySucc == true);
     BOOST_CHECK(accountAddress.hex() == keyPair->address(smHashImpl).hex());
 
+    for (auto length : {0U, 63U, 65U})
+    {
+        bytes key(length, 0);
+        in = fixture.m_abi->abiIn(fixture.m_sm2VerifyFunction, codec::toString32(hash), key,
+            codec::toString32(signatureStruct->r()), codec::toString32(signatureStruct->s()));
+        parameters = std::make_shared<PrecompiledExecResult>();
+        parameters->m_input = bytesConstRef(&in);
+        execResult = fixture.m_cryptoPrecompiled->call(fixture.m_executive, parameters);
+        out = execResult->execResult();
+        BOOST_REQUIRE(fixture.m_abi->abiOut(bytesConstRef(&out), verifySucc, accountAddress));
+        BOOST_CHECK(!verifySucc);
+        BOOST_CHECK(accountAddress == Address());
+    }
+
     // mismatch case
     in = fixture.m_abi->abiIn(fixture.m_sm2VerifyFunction, codec::toString32(mismatchHash),
         *signatureStruct->pub(), codec::toString32(signatureStruct->r()),

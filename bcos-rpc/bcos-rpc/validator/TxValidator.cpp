@@ -79,6 +79,10 @@ task::Task<protocol::TransactionStatus> TxValidator::checkSenderBalance(
 
     if (!skipBalanceCheck)
     {
+        if (_tx.gasLimit() < 0)
+        {
+            co_return protocol::TransactionStatus::InsufficientFunds;
+        }
         // effectiveGasPrice() handles both legacy (gasPrice field) and EIP-1559 (maxFeePerGas)
         const auto txGasPrice = protocol::effectiveGasPrice(_tx);
 
@@ -92,14 +96,16 @@ task::Task<protocol::TransactionStatus> TxValidator::checkSenderBalance(
         }
 
         auto txValue = u256(_tx.value());
-        auto gasCost = (_tx.gasLimit() > 0) ? u256(_tx.gasLimit()) * txGasPrice : u256(0);
-        auto totalRequired = txValue + gasCost;
-        if (balanceValue < totalRequired || balanceValue == 0)
+        auto gasCost512 =
+            (_tx.gasLimit() > 0) ? (u512(_tx.gasLimit()) * u512(txGasPrice)) : u512(0);
+        auto totalRequired512 = u512(txValue) + gasCost512;
+        if (u512(balanceValue) < totalRequired512 || balanceValue == 0)
         {
             BCOS_LOG(TRACE) << LOG_BADGE("ValidateTransactionWithState")
                             << LOG_DESC("InsufficientFunds") << LOG_KV("sender", sender)
                             << LOG_KV("balance", balanceValue) << LOG_KV("txValue", txValue)
-                            << LOG_KV("gasCost", gasCost) << LOG_KV("totalRequired", totalRequired);
+                            << LOG_KV("gasCost", gasCost512)
+                            << LOG_KV("totalRequired", totalRequired512);
             co_return protocol::TransactionStatus::InsufficientFunds;
         }
     }
