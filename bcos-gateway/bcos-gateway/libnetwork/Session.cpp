@@ -426,10 +426,7 @@ void Session::drop(DisconnectReason _reason)
     }
     // Wake and unregister any send parked on the shared inbound channel, so a full global queue
     // cannot pin this dropped session (and its host session-cap slot).
-    if (m_inboundSendCancel)
-    {
-        m_inboundSendCancel->cancel();
-    }
+    m_inboundSendCancel->cancel();
 
     // Fail queued zero-copy sends via postCallback (off caller's stack; pool kept alive by
     // Session's Host keepalive). In-flight writeLoop batch callbacks are settled by writeLoop.
@@ -532,27 +529,17 @@ void Session::drop(DisconnectReason _reason)
         }
     }
 
-    // Serialize close()+async_shutdown onto socket's own io_context regardless of haveNetwork()
-    // (Host::stop clears network admission but leaves pool threads running). Inline close is
-    // reserved for an explicitly quiesced socket executor. Lambda captures only socket: whether
-    // it executes on socket executor or is dropped by pool teardown, it never touches Session,
-    // Host or ssl::stream from a foreign thread; ~IOServicePool also drains queued jobs pre-stop.
-    if (m_socketExecutorQuiesced.load(std::memory_order_acquire))
+    // Serialize close()+async_shutdown onto socket's own io_context regardless of haveNetwork().
+    // Lambda captures only socket (never Session/Host); ~IOServicePool drains queued jobs pre-stop.
+    try
     {
-        closeSocket(socket, _reason, m_shutDownTimeThres);
+        boost::asio::post(
+            socket->ioService(), [sock = socket, _reason, threshold = m_shutDownTimeThres]() {
+                closeSocket(sock, _reason, threshold);
+            });
     }
-    else
-    {
-        try
-        {
-            boost::asio::post(
-                socket->ioService(), [sock = socket, _reason, threshold = m_shutDownTimeThres]() {
-                    closeSocket(sock, _reason, threshold);
-                });
-        }
-        catch (...)
-        {}
-    }
+    catch (...)
+    {}
 }
 
 void Session::closeSocket(
@@ -564,25 +551,10 @@ void Session::closeSocket(
     }
     try
     {
-        if (_reason == DisconnectRequested || _reason == DuplicatePeer || _reason == ClientQuit ||
-            _reason == UserReason)
-        {
-            SESSION_LOG(DEBUG) << "[drop] closing remote " << socket->remoteEndpoint()
-                               << LOG_KV("reason", reasonOf(_reason))
-                               << LOG_KV("endpoint", socket->nodeIPEndpoint());
-        }
-        else
-        {
-            SESSION_LOG(DEBUG) << "[drop] closing remote " << socket->remoteEndpoint()
-                               << LOG_KV("reason", reasonOf(_reason))
-                               << LOG_KV("endpoint", socket->nodeIPEndpoint());
-        }
-
-        /// if get Host object failed, close the socket directly
-        if (socket->isConnected())
-        {
-            socket->close();
-        }
+        SESSION_LOG(DEBUG) << "[drop] closing remote " << socket->remoteEndpoint()
+                           << LOG_KV("reason", reasonOf(_reason))
+                           << LOG_KV("endpoint", socket->nodeIPEndpoint());
+        socket->close();
         auto shutdown_timer = std::make_shared<boost::asio::steady_timer>(
             socket->ioService(), std::chrono::milliseconds(_shutDownTimeThres));
         /// async wait for shutdown
@@ -815,7 +787,7 @@ task::Task<std::optional<Message>> fastSendMessageWithResponse(
                 catch (std::exception const& e)
                 {
                     SESSION_LOG(WARNING) << LOG_DESC("async_wait exception")
-                                         << LOG_KV("what", boost::diagnostic_information(e));
+                                         << LOG_KV("message", boost::diagnostic_information(e));
                 }
             });
         handler->startTime = utcSteadyTime();
@@ -1099,10 +1071,6 @@ bcos::gateway::SessionCallbackManager& bcos::gateway::Session::sessionCallbackMa
 {
     return m_sessionCallbackManager;
 }
-void bcos::gateway::Session::setInboundChannel(std::shared_ptr<InboundChannel> _channel)
-{
-    m_inboundChannel = std::move(_channel);
-}
 void bcos::gateway::Session::setCloseHandler(
     std::function<void(NetworkException, SessionFace::Ptr)> _handler)
 {
@@ -1167,7 +1135,7 @@ std::shared_ptr<SessionFace> bcos::gateway::SessionFactory::createSession(
     std::shared_ptr<Session> session =
         std::make_shared<Session>(_socket, _server, m_sessionRecvBufferSize);
     session->setHostInfo(m_hostInfo);
-    session->setInboundChannel(inboundChannel());
+    session->m_inboundChannel = inboundChannel();
     session->setAllowMaxMsgSize(m_allowMaxMsgSize);
     session->setMaxReadDataSize(m_maxReadDataSize);
     session->setMaxSendDataSize(m_maxSendDataSize);

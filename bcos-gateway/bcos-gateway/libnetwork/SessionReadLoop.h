@@ -77,8 +77,7 @@ task::Task<void> Session::readLoop()
     // and runs inline once network is down.
     task::Channel<InboundMessage>::Poster producerPoster =
         [hostKeepAlive, server = &m_server.get(), socket = m_socket](std::function<void()> wake) {
-            bool networkUp = hostKeepAlive ? hostKeepAlive->haveNetwork() :
-                                             (server != nullptr && server->haveNetwork());
+            bool networkUp = hostKeepAlive ? hostKeepAlive->haveNetwork() : server->haveNetwork();
             if (networkUp && socket)
             {
                 boost::asio::post(socket->ioService(), std::move(wake));

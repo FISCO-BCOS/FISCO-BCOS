@@ -35,10 +35,6 @@ public:
 
     void add(std::thread thread)
     {
-        if (!thread.joinable())
-        {
-            return;
-        }
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_threads.push_back(std::move(thread));
@@ -63,10 +59,7 @@ private:
                 thread = std::move(m_threads.front());
                 m_threads.pop_front();
             }
-            if (thread.joinable())
-            {
-                thread.join();
-            }
+            thread.join();
         }
     }
 
@@ -99,14 +92,11 @@ IOServicePool::IOServicePool(size_t _workerNum, std::string_view _threadName)
                     ioService->run();
                     break;
                 }
-                catch (const std::exception& e)
-                {
-                    BCOS_LOG(ERROR)
-                        << LOG_DESC("IOServicePool run exception") << LOG_KV("what", e.what());
-                }
                 catch (...)
                 {
-                    BCOS_LOG(ERROR) << LOG_DESC("IOServicePool run unknown exception");
+                    BCOS_LOG(ERROR)
+                        << LOG_DESC("IOServicePool run exception")
+                        << LOG_KV("what", boost::current_exception_diagnostic_information());
                 }
             }
         });
@@ -142,26 +132,14 @@ IOServicePool::~IOServicePool()
         drains.push_back(p->get_future());
         try
         {
-            boost::asio::post(ctx.ioService->get_executor(), [p]() {
-                try
-                {
-                    p->set_value();
-                }
-                catch (...)
-                {}
-            });
+            boost::asio::post(ctx.ioService->get_executor(), [p]() { p->set_value(); });
         }
         catch (...)
         {}
     }
     for (auto& future : drains)
     {
-        try
-        {
-            (void)future.wait_until(deadline);
-        }
-        catch (...)
-        {}
+        future.wait_until(deadline);
     }
 
     for (auto& ctx : m_contexts)
@@ -175,18 +153,11 @@ IOServicePool::~IOServicePool()
     threads.reserve(m_contexts.size());
     for (auto& ctx : m_contexts)
     {
-        if (ctx.thread.joinable())
-        {
-            threads.emplace_back(std::move(ctx.thread));
-        }
+        threads.emplace_back(std::move(ctx.thread));
     }
 
     for (auto& thread : threads)
     {
-        if (!thread.joinable())
-        {
-            continue;
-        }
         if (thread.get_id() == selfId)
         {
             try

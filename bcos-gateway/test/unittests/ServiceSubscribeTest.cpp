@@ -163,7 +163,7 @@ BOOST_AUTO_TEST_CASE(fullQueueBackpressuresProducer)
     {
         ++expectedTotal;
     }
-    BOOST_CHECK_EQUAL(channel->size(), Service::DEFAULT_INBOUND_QUEUE_SIZE);
+    BOOST_CHECK_EQUAL(channel->stats().count, Service::DEFAULT_INBOUND_QUEUE_SIZE);
 
     auto third = std::async(std::launch::async, [channel, session, seq]() {
         return task::syncWait(
@@ -310,11 +310,11 @@ BOOST_AUTO_TEST_CASE(gatewayRegistersStandardHandlersAndStopCancelsQueue)
     auto session = makeP2PSession();
     auto channel = service->inboundChannel();
     BOOST_CHECK(channel->push(makeInbound(session, GatewayMessageType::PeerToPeerMessage, 9)));
-    BOOST_CHECK_EQUAL(channel->size(), 1);
+    BOOST_CHECK_EQUAL(channel->stats().count, 1);
 
     service->stop();
     BOOST_CHECK(channel->closed());
-    BOOST_CHECK_EQUAL(channel->size(), 0);
+    BOOST_CHECK_EQUAL(channel->stats().count, 0);
 
     gateway->stop();
     host->stop();
@@ -742,7 +742,7 @@ public:
     {
         handshakeServer(ec, std::move(key), std::move(socket));
     }
-    std::size_t acceptQueueSizeForTest() const { return m_acceptChannel->size(); }
+    std::size_t acceptQueueSizeForTest() const { return m_acceptChannel->stats().count; }
     bool acceptQueueClosedForTest() const { return m_acceptChannel->closed(); }
 };
 

@@ -136,12 +136,7 @@ void Host::startAccept()
                 m_acceptChannel->cancel(std::make_exception_ptr(
                     NetworkException(P2PExceptionType::Disconnect, "HostAcceptLaunchFailed")));
             }
-            try
-            {
-                m_acceptLoopExitPromise.set_value();
-            }
-            catch (...)
-            {}
+            m_acceptLoopExitPromise.set_value();
             HOST_LOG(ERROR) << LOG_DESC("accept loop launch failed")
                             << LOG_KV("what", boost::current_exception_diagnostic_information());
         }
@@ -984,29 +979,19 @@ void Host::stop()
     // only the completed accept lets the loop observe stop and exit, releasing it.
     // Posted to the acceptor's io_context (asio objects are not thread-safe, and stop() runs off
     // the pool thread); the ASIOInterface copy keeps the acceptor alive until the cancel runs.
-    if (initiated)
+    if (initiated && m_asioInterface && m_asioInterface->acceptor())
     {
-        if (auto asioInterface = m_asioInterface;
-            asioInterface && asioInterface->acceptor() != nullptr)
+        try
         {
-            try
-            {
-                // evaluate the executor BEFORE the move below: the evaluation order of post()'s
-                // arguments is unspecified, so moving asioInterface into the lambda first would
-                // leave a null shared_ptr for the acceptor() call
-                auto executor = asioInterface->acceptor()->get_executor();
-                boost::asio::post(executor, [asioInterface = std::move(asioInterface)]() {
-                    asioInterface->cancelAcceptor();
-                });
-            }
-            catch (...)
-            {
-                // stop() also runs from ~Host, which must not throw. Bounded wait below (off pool
-                // threads) diagnoses a lost cancel instead of silently leaking the Host graph.
-                HOST_LOG(WARNING) << LOG_DESC("cancel acceptor on stop failed")
-                                  << LOG_KV(
-                                         "what", boost::current_exception_diagnostic_information());
-            }
+            auto asio = m_asioInterface;
+            auto executor = asio->acceptor()->get_executor();
+            boost::asio::post(executor, [asio]() { asio->cancelAcceptor(); });
+        }
+        catch (...)
+        {
+            // stop() runs from ~Host (noexcept); bounded wait below diagnoses a lost cancel.
+            HOST_LOG(WARNING) << LOG_DESC("cancel acceptor on stop failed")
+                              << LOG_KV("what", boost::current_exception_diagnostic_information());
         }
     }
     // Bounded wait on the single shared_future (multi-waiter safe). NEVER block on an I/O pool

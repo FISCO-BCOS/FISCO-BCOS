@@ -69,12 +69,10 @@ bcos::task::Task<void> backoffSleep(std::shared_ptr<Host> host, uint32_t ms)
         if (host && host->asioInterface())
         {
             (void)co_await task::awaitableSleep(host->asioInterface()->ioContext(), ms);
-            co_return;
         }
     }
     catch (...)
     {}
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 }  // namespace
 
@@ -119,14 +117,7 @@ void Service::start()
         return;
     }
 
-    std::shared_ptr<InboundChannel> channel;
-    std::size_t workerCount = 0;
-    {
-        std::unique_lock lock(x_inboundChannel);
-        ensureInboundChannelLocked();
-        channel = m_inboundChannel;
-        workerCount = m_inboundWorkerCount;
-    }
+    auto [channel, workerCount] = ensureInboundChannel();
 
     auto weakSelf = weak_from_this();
     for (std::size_t i = 0; i < workerCount; ++i)
@@ -217,34 +208,24 @@ void Service::stop()
     }
 }
 
-std::shared_ptr<InboundChannel> Service::createInboundChannel()
-{
-    return std::make_shared<InboundChannel>(
-        [weakSelf = weak_from_this()](std::function<void()> wake) {
-            auto self = weakSelf.lock();
-            if (self && self->m_host && self->m_host->haveNetwork())
-            {
-                self->m_host->asioInterface()->post(std::move(wake));
-            }
-            else
-            {
-                wake();
-            }
-        },
-        DEFAULT_INBOUND_QUEUE_SIZE, DEFAULT_INBOUND_QUEUE_BYTES, inboundMessageBytes);
-}
-
-void Service::ensureInboundChannel()
+std::pair<std::shared_ptr<InboundChannel>, std::size_t> Service::ensureInboundChannel()
 {
     std::unique_lock lock(x_inboundChannel);
-    ensureInboundChannelLocked();
-}
-
-void Service::ensureInboundChannelLocked()
-{
     if (!m_inboundChannel || m_inboundChannel->closed())
     {
-        m_inboundChannel = createInboundChannel();
+        m_inboundChannel = std::make_shared<InboundChannel>(
+            [weakSelf = weak_from_this()](std::function<void()> wake) {
+                auto self = weakSelf.lock();
+                if (self && self->m_host && self->m_host->haveNetwork())
+                {
+                    self->m_host->asioInterface()->post(std::move(wake));
+                }
+                else
+                {
+                    wake();
+                }
+            },
+            DEFAULT_INBOUND_QUEUE_SIZE, DEFAULT_INBOUND_QUEUE_BYTES, inboundMessageBytes);
     }
     if (m_host && m_host->sessionFactory())
     {
@@ -257,6 +238,7 @@ void Service::ensureInboundChannelLocked()
         m_inboundWorkerCount =
             poolWorkers > 0 ? poolWorkers : std::max(1u, std::thread::hardware_concurrency());
     }
+    return {m_inboundChannel, m_inboundWorkerCount};
 }
 
 bcos::task::Task<void> Service::acceptPump(
@@ -317,22 +299,13 @@ bcos::task::Task<void> Service::acceptPump(
 bcos::task::Task<void> Service::workerLoop(
     std::weak_ptr<Service> _weakSelf, std::shared_ptr<InboundChannel> _channel)
 {
-    // Pull one item at a time (work-conserving across workers), and yield back to the pool
-    // executor every budgetPerTurn items so socket IO is never starved when the queue stays full.
-    // Transient scheduling/dispatch exceptions do not retire a worker; only Service stop,
-    // loss of Service or channel close does.
-    constexpr std::size_t budgetPerTurn = 16;
-    auto yieldPoster = [_weakSelf](std::function<void()> fn) {
-        if (auto self = _weakSelf.lock(); self && self->m_host && self->m_host->asioInterface())
-        {
-            self->m_host->asioInterface()->post(std::move(fn));
-        }
-    };
+    // Pull 1 item at a time (work-conserving), yield to pool every 16 items via FireAwaitable
+    // (executor-drop rescue guarantees exactly-once resume even if poster drops the job).
     while (true)
     {
         try
         {
-            for (std::size_t i = 0; i < budgetPerTurn; ++i)
+            for (std::size_t i = 0; i < 16; ++i)
             {
                 InboundMessage inbound = co_await _channel->recv();
                 auto self = _weakSelf.lock();
@@ -340,27 +313,17 @@ bcos::task::Task<void> Service::workerLoop(
                 {
                     co_return;
                 }
-                try
-                {
-                    self->dispatchInbound(std::move(inbound));
-                }
-                catch (...)
-                {
-                    SERVICE_LOG(WARNING)
-                        << LOG_DESC("inbound worker dispatch failed")
-                        << LOG_KV("what", boost::current_exception_diagnostic_information());
-                }
+                self->dispatchInbound(std::move(inbound));
             }
-            // Cooperative yield via FireAwaitable's proven resume protocol (symmetric transfer
-            // before initiation, disarm-before-resume, destructor rescue when executor drops the
-            // posted handler unexecuted). Avoids a bespoke yield state machine in Service.
             (void)co_await task::makeFireAwaitable<boost::system::error_code>(
-                [yieldPoster](auto handler) mutable {
-                    auto sharedHandler =
-                        std::make_shared<std::decay_t<decltype(handler)>>(std::move(handler));
-                    yieldPoster([sharedHandler]() mutable {
-                        (*sharedHandler)(boost::system::error_code{});
-                    });
+                [_weakSelf](auto handler) mutable {
+                    auto h = std::make_shared<std::decay_t<decltype(handler)>>(std::move(handler));
+                    auto self = _weakSelf.lock();
+                    auto asio = (self && self->m_host) ? self->m_host->asioInterface() : nullptr;
+                    if (asio)
+                    {
+                        asio->post([h]() mutable { (*h)(boost::system::error_code{}); });
+                    }
                 },
                 boost::asio::error::operation_aborted);
         }
@@ -371,8 +334,7 @@ bcos::task::Task<void> Service::workerLoop(
             {
                 co_return;
             }
-            SERVICE_LOG(WARNING) << LOG_DESC(
-                                        "inbound worker iteration failed, keeping worker alive")
+            SERVICE_LOG(WARNING) << LOG_DESC("inbound worker iteration failed")
                                  << LOG_KV(
                                         "what", boost::current_exception_diagnostic_information());
             std::this_thread::sleep_for(std::chrono::milliseconds(1));

@@ -459,7 +459,7 @@ BOOST_AUTO_TEST_CASE(doReadTest)
 
         // Bounded pull channel: readLoop pushes into it and a single pull consumer drains it.
         auto channel = std::make_shared<InboundChannel>([](std::function<void()> f) { f(); }, 64);
-        session->setInboundChannel(channel);
+        session->m_inboundChannel = channel;
         session->setCloseHandler([](NetworkException, SessionFace::Ptr) {});
 
         auto counters = std::make_shared<PullReadStats>();
@@ -1283,7 +1283,7 @@ BOOST_AUTO_TEST_CASE(pullReceiveDeliversMessageAndDropNotifiesCloseHandler)
     auto fakeHost = std::make_shared<FakeHost>(std::make_shared<Keccak256>(), fakeAsio, nullptr);
     auto session = std::make_shared<Session>(fakeSocket, *fakeHost, 1024, true);
     auto channel = std::make_shared<InboundChannel>([](std::function<void()> f) { f(); }, 16);
-    session->setInboundChannel(channel);
+    session->m_inboundChannel = channel;
     auto closeError = std::make_shared<std::promise<int>>();
     session->setCloseHandler([closeError](NetworkException e, SessionFace::Ptr) {
         closeError->set_value(e.errorCode());
@@ -1351,14 +1351,14 @@ BOOST_AUTO_TEST_CASE(droppedSessionCancelsParkedSendAndReleasesSlotWhileQueueFul
     auto channel = std::make_shared<InboundChannel>([](std::function<void()> f) { f(); }, 1);
     InboundMessage filler{std::weak_ptr<P2PSession>{}, Message{}};
     BOOST_REQUIRE(channel->push(filler));
-    BOOST_REQUIRE_EQUAL(channel->size(), 1U);
+    BOOST_REQUIRE_EQUAL(channel->stats().count, 1U);
 
     auto sessionFace = fakeHost->startSessionForTest(P2PInfo("selfHash", "selfRaw"), fakeSocket);
     BOOST_REQUIRE(sessionFace != nullptr);
     BOOST_REQUIRE_EQUAL(fakeHost->currentSessionCount(), 1U);
     auto session = std::dynamic_pointer_cast<Session>(sessionFace);
     BOOST_REQUIRE(session != nullptr);
-    session->setInboundChannel(channel);
+    session->m_inboundChannel = channel;
     std::weak_ptr<Session> weakSession = session;
 
     session->startWithPolicy<FakeASIO::ReadPolicy>();
@@ -1377,7 +1377,7 @@ BOOST_AUTO_TEST_CASE(droppedSessionCancelsParkedSendAndReleasesSlotWhileQueueFul
         [&]() { return weakSession.expired() && fakeHost->currentSessionCount() == 0; },
         std::chrono::seconds(2)));
     // Only the original filler remains in the ring; buffered frames 2..4 were never enqueued.
-    BOOST_CHECK_EQUAL(channel->size(), 1U);
+    BOOST_CHECK_EQUAL(channel->stats().count, 1U);
     BOOST_CHECK_EQUAL(channel->stats().producerWaiters, 0U);
 
     channel->cancel();
@@ -1405,7 +1405,7 @@ BOOST_AUTO_TEST_CASE(readLoopKeepsHostAliveAcrossBackpressureAndOwnerRelease)
     BOOST_REQUIRE(sessionFace != nullptr);
     auto session = std::dynamic_pointer_cast<Session>(sessionFace);
     BOOST_REQUIRE(session != nullptr);
-    session->setInboundChannel(channel);
+    session->m_inboundChannel = channel;
     std::weak_ptr<Session> weakSession = session;
 
     session->startWithPolicy<FakeASIO::ReadPolicy>();
@@ -1636,7 +1636,7 @@ BOOST_AUTO_TEST_CASE(serviceStopPostsSocketCloseToExecutorSerializedAfterInFligh
     auto recordingSock = std::make_shared<PoolContextRecordingSocket>(sockIo);
     auto session = std::make_shared<Session>(recordingSock, *host, 4096, true);
     session->m_state.store(Session::State::Running);
-    session->setInboundChannel(service->inboundChannel());
+    session->m_inboundChannel = service->inboundChannel();
 
     auto p2pSession = std::make_shared<P2PSession>();
     p2pSession->setSession(session);

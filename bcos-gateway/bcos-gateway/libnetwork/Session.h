@@ -141,14 +141,6 @@ public:
     void startWithPolicy();
     void disconnect(DisconnectReason _reason) override;
 
-    // Concrete test/executor-state hook (not on SessionFace): marks socket io_context threads as
-    // already joined (or never run) so drop() may close inline instead of posting.
-    void setSocketExecutorQuiesced(bool quiesced)
-    {
-        m_socketExecutorQuiesced.store(quiesced, std::memory_order_release);
-    }
-
-    void setInboundChannel(std::shared_ptr<InboundChannel> _channel);
     void setCloseHandler(std::function<void(NetworkException, SessionFace::Ptr)> _handler) override;
     void setP2PSession(std::weak_ptr<P2PSession> _p2pSession) override;
 
@@ -257,11 +249,9 @@ private:
     // across each co_await.
     task::Task<void> writeLoop();
 
-    // FIB-184: perform the actual SSL/socket teardown (close + graceful async_shutdown). Strict
-    // threading contract: runs on the socket's io_context (posted by drop()) unless the caller
-    // explicitly marked the socket executor quiesced via setSocketExecutorQuiesced(true) (threads
-    // already joined or a fixture that never runs io_context). Takes the socket shared_ptr by value
-    // and never touches Session state, so the posted lambda does not capture Session or Host.
+    // FIB-184: perform the actual SSL/socket teardown (close + graceful async_shutdown). Runs on
+    // the socket's io_context (posted by drop(), drained by ~IOServicePool before pool stop).
+    // Takes the socket shared_ptr by value and never touches Session or Host state.
     static void closeSocket(
         std::shared_ptr<SocketFace> socket, DisconnectReason _reason, uint64_t _shutDownTimeThres);
     bool running() const { return m_state.load(std::memory_order_acquire) == State::Running; }
@@ -371,8 +361,6 @@ public:
     std::atomic<uint64_t> m_lastReadTime{0};
     std::atomic<uint64_t> m_lastWriteTime{0};
     std::shared_ptr<bcos::Timer> m_idleCheckTimer;
-    // Explicitly quiesced socket executor (threads joined or never run) -> drop() closes inline.
-    std::atomic<bool> m_socketExecutorQuiesced{false};
     P2PInfo m_hostInfo;
 
     // FIB-184: opaque guard whose destructor releases the Host session-cap slot. Destroyed with

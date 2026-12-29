@@ -21,6 +21,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <utility>
 
 
 namespace bcos::gateway
@@ -170,9 +171,7 @@ protected:
         std::weak_ptr<Service> _weakSelf, std::shared_ptr<InboundChannel> _channel);
     void dispatchInbound(InboundMessage&& _inbound);
     void onSessionClosed(NetworkException _error, P2PSession::Ptr _p2pSession);
-    void ensureInboundChannel();
-    void ensureInboundChannelLocked();
-    std::shared_ptr<InboundChannel> createInboundChannel();
+    std::pair<std::shared_ptr<InboundChannel>, std::size_t> ensureInboundChannel();
 
     friend class ServiceV2;
 

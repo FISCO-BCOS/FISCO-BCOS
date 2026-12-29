@@ -218,11 +218,9 @@ BOOST_AUTO_TEST_CASE(InFlightReadKeepsSessionAlive)
         "be released (no leak / self-reference cycle)");
 }
 
-// Explicit-quiesced executor close contract: when socket io_context threads are already joined
-// (or a fixture never runs the io_context at all), inline close is required because a posted
-// teardown would never run. Network-down alone (Host::stop without joining pool threads) does NOT
-// take this inline branch; tests opting into inline close mark the executor quiesced explicitly.
-BOOST_AUTO_TEST_CASE(DropClosesSocketInlineWhenNetworkDown)
+// Network-down close serialization: drop() never closes inline on its caller stack even when
+// network is down; closeSocket runs when the socket's own io_context is serviced.
+BOOST_AUTO_TEST_CASE(DropPostsSocketCloseWhenNetworkDown)
 {
     auto hashImpl = std::make_shared<Keccak256>();
     auto fakeSocket = std::make_shared<FakeSocket_Lifetime>();
@@ -234,18 +232,13 @@ BOOST_AUTO_TEST_CASE(DropClosesSocketInlineWhenNetworkDown)
     BOOST_REQUIRE(fakeSocket->isConnected());
 
     fakeHost->stopNetwork();
-    // This fixture's socket io_context is deliberately never run (explicitly quiesced executor).
-    session->setSocketExecutorQuiesced(true);
-
     session->drop(DisconnectReason::ClientQuit);
+    BOOST_CHECK_MESSAGE(fakeSocket->isConnected(),
+        "drop() must post closeSocket to the socket io_context, never close inline on caller");
 
-    BOOST_CHECK_MESSAGE(!fakeSocket->isConnected(),
-        "FIB-184: with the network down (io_context threads joined), drop() must close the socket "
-        "inline; a teardown posted to the dead io_context would never run");
-
-    // Drain the shutdown handlers closeSocket() queued (they hold the socket, not the session) so
-    // the fake io_context tears down cleanly.
+    // Service the socket io_context to run the posted closeSocket and its shutdown handlers.
     fakeSocket->ioService().poll();
+    BOOST_CHECK(!fakeSocket->isConnected());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

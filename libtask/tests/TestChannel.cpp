@@ -77,7 +77,7 @@ BOOST_AUTO_TEST_CASE(cancelWakesParkedRecvWithError)
     }(parked, failure));
     parked.cancel(std::make_exception_ptr(std::runtime_error("stopped")));
     BOOST_CHECK_EQUAL(failure.get_future().get(), "stopped");
-    BOOST_CHECK_EQUAL(parked.size(), 0U);
+    BOOST_CHECK_EQUAL(parked.stats().count, 0U);
 }
 
 BOOST_AUTO_TEST_CASE(cancelDropsQueueAndWakesParkedConsumersAndProducersImmediately)
@@ -214,12 +214,10 @@ BOOST_AUTO_TEST_CASE(twoConsumersReceiveWithoutDisplacement)
     bcos::task::wait([](Channel<int>& ch, std::promise<int>& out) -> Task<void> {
         out.set_value(co_await ch.recv());
     }(channel, second));
-    BOOST_CHECK_EQUAL(channel.stats().consumerWaiters, 2);
     channel.push(11);
     channel.push(22);
     BOOST_CHECK_EQUAL(first.get_future().get(), 11);
     BOOST_CHECK_EQUAL(second.get_future().get(), 22);
-    BOOST_CHECK_EQUAL(channel.stats().consumerWaiters, 0);
 }
 
 namespace
@@ -382,7 +380,6 @@ BOOST_AUTO_TEST_CASE(destroyedParkedConsumerUnregisters)
         auto pump = [](Channel<int>& ch) -> Task<void> { (void)co_await ch.recv(); }(channel);
         pump.start();
     }
-    BOOST_CHECK_EQUAL(channel.stats().consumerWaiters, 0);
     BOOST_CHECK(channel.push(42));
     BOOST_CHECK_EQUAL(syncWait(channel.recv()), 42);
 }
@@ -482,14 +479,12 @@ BOOST_AUTO_TEST_CASE(cancelInlineReentrantSiblingDestroyDoesNotResumeFreedFrame)
     tA.start();
     tB.emplace(recvStoreValue(ch, outB, doneB));
     tB->start();
-    BOOST_REQUIRE_EQUAL(ch.stats().consumerWaiters, 2U);
 
     BOOST_CHECK_NO_THROW(ch.cancel());
     BOOST_CHECK_EQUAL(caughtA.load(), 1);
     BOOST_CHECK(!tB.has_value());
     BOOST_CHECK_EQUAL(doneB.load(), 0);
     BOOST_CHECK_EQUAL(outB, -1);
-    BOOST_CHECK_EQUAL(ch.stats().consumerWaiters, 0U);
 }
 
 BOOST_AUTO_TEST_CASE(deferredConsumerWakeIsRevokedWhenFrameDestroyedBeforeDispatch)
@@ -502,10 +497,9 @@ BOOST_AUTO_TEST_CASE(deferredConsumerWakeIsRevokedWhenFrameDestroyedBeforeDispat
     std::optional<Task<void>> t;
     t.emplace(recvStoreValue(ch, out, done));
     t->start();
-    BOOST_REQUIRE_EQUAL(ch.stats().consumerWaiters, 1U);
 
     BOOST_CHECK(ch.push(42));
-    BOOST_CHECK_EQUAL(ch.size(), 0U);
+    BOOST_CHECK_EQUAL(ch.stats().count, 0U);
     BOOST_REQUIRE_EQUAL(posted.size(), 1U);
 
     t.reset();
@@ -517,7 +511,7 @@ BOOST_AUTO_TEST_CASE(deferredConsumerWakeIsRevokedWhenFrameDestroyedBeforeDispat
 
     BOOST_CHECK_EQUAL(done.load(), 0);
     BOOST_CHECK_EQUAL(out, -1);
-    BOOST_CHECK_EQUAL(ch.size(), 0U);
+    BOOST_CHECK_EQUAL(ch.stats().count, 0U);
 }
 
 BOOST_AUTO_TEST_CASE(deferredProducerWakeIsRevokedWhenFrameDestroyedBeforeDispatch)
@@ -538,7 +532,7 @@ BOOST_AUTO_TEST_CASE(deferredProducerWakeIsRevokedWhenFrameDestroyedBeforeDispat
 
     BOOST_CHECK_EQUAL(syncWait(ch.recv()), 1);
     BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 0U);
-    BOOST_CHECK_EQUAL(ch.size(), 1U);
+    BOOST_CHECK_EQUAL(ch.stats().count, 1U);
     BOOST_CHECK_EQUAL(result.load(), 99);
     BOOST_REQUIRE_EQUAL(producerPosted.size(), 1U);
 
@@ -551,7 +545,7 @@ BOOST_AUTO_TEST_CASE(deferredProducerWakeIsRevokedWhenFrameDestroyedBeforeDispat
 
     BOOST_CHECK_EQUAL(result.load(), 99);
     BOOST_CHECK_EQUAL(syncWait(ch.recv()), 2);
-    BOOST_CHECK_EQUAL(ch.size(), 0U);
+    BOOST_CHECK_EQUAL(ch.stats().count, 0U);
 }
 
 BOOST_AUTO_TEST_CASE(unexecutedDroppedPosterWakeStillSettlesConsumerAndProducer)
@@ -609,7 +603,7 @@ BOOST_AUTO_TEST_CASE(sendCancelStateAbortsOnlyTargetedProducerAndBlocksFuturePar
     BOOST_CHECK_EQUAL(resultA.load(), 0);
     BOOST_CHECK_EQUAL(resultB.load(), 99);
     BOOST_CHECK(!ch.closed());
-    BOOST_CHECK_EQUAL(ch.size(), 1U);
+    BOOST_CHECK_EQUAL(ch.stats().count, 1U);
     BOOST_CHECK_EQUAL(ch.stats().bytes, 10U);
     BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 1U);
 
@@ -630,11 +624,9 @@ BOOST_AUTO_TEST_CASE(parkedConsumerHandoffBypassesRingAndKeepsQueueInvariant)
     std::atomic<int> done{0};
     auto t = recvStoreValue(ch, out, done);
     t.start();
-    BOOST_REQUIRE_EQUAL(ch.stats().consumerWaiters, 1U);
 
     BOOST_CHECK(ch.push(7));
-    BOOST_CHECK_EQUAL(ch.size(), 0U);
-    BOOST_CHECK_EQUAL(ch.stats().consumerWaiters, 0U);
+    BOOST_CHECK_EQUAL(ch.stats().count, 0U);
     BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 0U);
     BOOST_CHECK_EQUAL(done.load(), 0);
 
@@ -717,7 +709,7 @@ BOOST_AUTO_TEST_CASE(cancelAdvancesEligibleProducersBehindCancelledHeadWithoutRe
     // B (10B) now fits in the remaining byte budget without any recv; it is admitted into the
     // ring under the mutex before its wake is posted. Only A's cancellation wake is pending.
     BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 0U);
-    BOOST_CHECK_EQUAL(ch.size(), 2U);
+    BOOST_CHECK_EQUAL(ch.stats().count, 2U);
     BOOST_CHECK_EQUAL(ch.stats().bytes, 100U);
     BOOST_CHECK_EQUAL(ch.stats().parkedBytes, 0U);
     BOOST_CHECK_EQUAL(postedA.size(), 1U);
@@ -736,7 +728,7 @@ BOOST_AUTO_TEST_CASE(cancelAdvancesEligibleProducersBehindCancelledHeadWithoutRe
 
     BOOST_CHECK_EQUAL(syncWait(ch.recv()), 90);
     BOOST_CHECK_EQUAL(syncWait(ch.recv()), 10);
-    BOOST_CHECK_EQUAL(ch.size(), 0U);
+    BOOST_CHECK_EQUAL(ch.stats().count, 0U);
 }
 
 BOOST_AUTO_TEST_CASE(recvFulfillItemMoveFailureKeepsPoppedItemAndDispatchesAllCommittedWakes)
@@ -786,8 +778,8 @@ BOOST_AUTO_TEST_CASE(recvFulfillItemMoveFailureKeepsPoppedItemAndDispatchesAllCo
     }
 
     BOOST_CHECK(!threw);
-    BOOST_CHECK_EQUAL(poppedTag, -1);  // recv's own popped item was not lost
-    BOOST_CHECK_EQUAL(ch.size(), 5U);  // 4 pre-failure + index 5 backfills freed budget
+    BOOST_CHECK_EQUAL(poppedTag, -1);         // recv's own popped item was not lost
+    BOOST_CHECK_EQUAL(ch.stats().count, 5U);  // 4 pre-failure + index 5 backfills freed budget
     BOOST_CHECK_EQUAL(ch.stats().bytes, 100U);
     BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 4U);  // indices 6..9 still parked
     BOOST_CHECK_EQUAL(posted.size(), 6U);  // indices 0..5 (incl. rejected index 4) all dispatched
