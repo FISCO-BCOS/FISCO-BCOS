@@ -31,6 +31,7 @@
 #include <bcos-rlp-protocol/EthWithdrawal.h>
 #include <bcos-utilities/DataConvertUtility.h>
 #include <functional>
+#include <limits>
 #include <map>
 
 namespace bcos::devp2p::test
@@ -265,7 +266,8 @@ inline void reencodeOpHeader(sync::Block& _block)
 // Serve eth/68 requests over an established session until the peer disconnects
 // or an unexpected message arrives. Runs on the server thread.
 inline void serveRequests(rlpx::Session& _session, std::vector<sync::Block> const& _chain,
-    std::function<void(rlpx::Session&)> _beforeReply = {})
+    std::function<void(rlpx::Session&)> _beforeReply = {},
+    size_t _maxBodiesPerResponse = std::numeric_limits<size_t>::max())
 {
     std::map<bcos::h256, size_t> byHash;
     for (size_t i = 0; i < _chain.size(); ++i)
@@ -329,6 +331,10 @@ inline void serveRequests(rlpx::Session& _session, std::vector<sync::Block> cons
             response.requestId = request.requestId;
             for (auto const& hash : request.hashes)
             {
+                if (response.bodies.size() == _maxBodiesPerResponse)
+                {
+                    break;
+                }
                 eth::BlockBody body;
                 auto it = byHash.find(hash);
                 if (it != byHash.end())

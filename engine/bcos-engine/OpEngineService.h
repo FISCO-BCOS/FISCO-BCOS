@@ -64,6 +64,7 @@
 
 namespace bcos::engine
 {
+using OpHeadNotifier = std::function<void(bcos::protocol::BlockHeader::ConstPtr)>;
 
 // OpPayloadUndecodable lives in bcos-framework/engine/Errors.h beside its sibling
 // error_info tags; both engine lanes resolve it from there.
@@ -248,6 +249,9 @@ public:
         m_chainViewProvider = std::move(provider);
     }
 
+    // Set before serving requests. The callback enqueues a notification without waiting on I/O.
+    void setHeadNotifier(OpHeadNotifier notifier) { m_headNotifier = std::move(notifier); }
+
 private:
     /// A block the engine could resolve: in the delegate's unfinalized window, or in the
     /// finalized ledger (then `header` is null until loadHeaderOf reads it).
@@ -423,6 +427,7 @@ private:
     std::atomic<std::uint64_t> m_finalizeEpoch{0};
     /// See setChainViewProvider. Set once at wiring, before any request is served.
     ChainViewProvider m_chainViewProvider;
+    OpHeadNotifier m_headNotifier;
 };
 
 }  // namespace bcos::engine

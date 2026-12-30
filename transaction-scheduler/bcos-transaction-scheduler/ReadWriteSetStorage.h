@@ -47,20 +47,18 @@ private:
     }
 
 public:
-    auto readSomeRaw(std::ranges::input_range auto keys, auto&&... args)
+    auto readSomeRaw(std::ranges::input_range auto keys, auto... args)
         -> task::Task<task::AwaitableReturnType<decltype(m_storage.get().readSomeRaw(
-            std::move(keys), std::forward<decltype(args)>(args)...))>>
+            std::move(keys), std::move(args)...))>>
     {
-        co_return co_await m_storage.get().readSomeRaw(
-            std::move(keys), std::forward<decltype(args)>(args)...);
+        co_return co_await m_storage.get().readSomeRaw(std::move(keys), std::move(args)...);
     }
 
-    auto readOneRaw(auto key, auto&&... args)
+    auto readOneRaw(auto key, auto... args)
         -> task::Task<task::AwaitableReturnType<decltype(m_storage.get().readOneRaw(
-            std::move(key), std::forward<decltype(args)>(args)...))>>
+            std::move(key), std::move(args)...))>>
     {
-        co_return co_await m_storage.get().readOneRaw(
-            std::move(key), std::forward<decltype(args)>(args)...);
+        co_return co_await m_storage.get().readOneRaw(std::move(key), std::move(args)...);
     }
 
     // Transaction-visible reads must be tracked so that hasRAWIntersection
@@ -145,14 +143,13 @@ public:
         co_return co_await storage2::writeSome(m_storage.get(), std::move(keyValues));
     }
 
-    task::Task<void> removeOne(auto key, auto&&... args)
+    task::Task<void> removeOne(auto key, auto... args)
     {
         putSet(true, key);
-        co_await storage2::removeOne(
-            m_storage.get(), std::move(key), std::forward<decltype(args)>(args)...);
+        co_await storage2::removeOne(m_storage.get(), std::move(key), std::move(args)...);
     }
 
-    auto removeSome(std::ranges::forward_range auto keys, auto&&... args)
+    auto removeSome(std::ranges::forward_range auto keys, auto... args)
         -> task::Task<task::AwaitableReturnType<std::invoke_result_t<storage2::RemoveSome, Storage&,
             decltype(keys), decltype(args)...>>>
     {
@@ -161,7 +158,7 @@ public:
             putSet(true, key);
         }
         co_return co_await storage2::removeSome(
-            m_storage.get(), std::move(keys), std::forward<decltype(args)>(args)...);
+            m_storage.get(), std::move(keys), std::move(args)...);
     }
 
     // NOTE: range() does not track reads because it returns a lazy iterator whose
@@ -172,10 +169,10 @@ public:
     // the committed storage directly (bypassing this wrapper). EVM /
     // precompiled / ledger / account paths do not use range either. No read
     // tracking required.
-    auto range(auto&&... args) -> task::Task<
+    auto range(auto... args) -> task::Task<
         storage2::ReturnType<std::invoke_result_t<storage2::Range, Storage&, decltype(args)...>>>
     {
-        co_return co_await storage2::range(m_storage.get(), std::forward<decltype(args)>(args)...);
+        co_return co_await storage2::range(m_storage.get(), std::move(args)...);
     }
 
 

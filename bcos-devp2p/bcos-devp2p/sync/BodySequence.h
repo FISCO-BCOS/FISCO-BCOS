@@ -24,6 +24,7 @@
 #include "../rlpx/Session.h"
 #include "Block.h"
 #include "HeaderChain.h"
+#include <span>
 
 namespace bcos::devp2p::sync
 {
@@ -36,6 +37,8 @@ public:
     // Throws on any protocol violation (request-id mismatch, wrong count).
     std::vector<Block> requestBodies(
         rlpx::Session& _session, std::vector<HeaderWithHash> const& _headers);
+    std::vector<Block> requestBodiesForRange(
+        rlpx::Session& _session, std::span<const HeaderWithHash> _headers);
 
 private:
     uint64_t m_requestId{0};

@@ -99,6 +99,12 @@ bcos::scheduler_v1::MultiVersionScheduler::unfinalizedBlock(
 {
     return checkedSchedulerAt(m_currentIndex.load()).unfinalizedBlock(blockHash);
 }
+bcos::protocol::BlockHeader::ConstPtr
+bcos::scheduler_v1::MultiVersionScheduler::unfinalizedAnnouncedHeader(
+    bcos::crypto::HashType const& blockHash) const
+{
+    return checkedSchedulerAt(m_currentIndex.load()).unfinalizedAnnouncedHeader(blockHash);
+}
 void bcos::scheduler_v1::MultiVersionScheduler::finalizeUpTo(
     bcos::crypto::HashType const& blockHash, std::function<void(Error::Ptr)> callback)
 {

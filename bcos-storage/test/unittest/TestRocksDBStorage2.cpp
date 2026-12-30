@@ -156,6 +156,34 @@ BOOST_AUTO_TEST_CASE(readWriteRemoveSeek)
     }());
 }
 
+BOOST_AUTO_TEST_CASE(readSomeVariableLengthKeys)
+{
+    task::syncWait([this]() -> task::Task<void> {
+        RocksDBStorage2<StateKey, StateValue, StateKeyResolver,
+            bcos::storage2::rocksdb::StateValueResolver>
+            storage(*originRocksDB, StateKeyResolver{}, StateValueResolver{});
+        std::vector<StateKey> keys;
+        std::vector<std::pair<StateKey, StateValue>> rows;
+        for (auto i : std::ranges::views::iota(0, 512))
+        {
+            auto table = fmt::format("{}-{}", std::string((i % 5) + 1, 't'), i % 13);
+            auto key =
+                fmt::format("{}-{}", std::string((i % 61) + 1, static_cast<char>('a' + i % 26)), i);
+            keys.emplace_back(table, key);
+            rows.emplace_back(keys.back(), StateValue{fmt::format("value-{}", i)});
+        }
+        co_await storage2::writeSome(storage, rows);
+
+        auto values = co_await storage2::readSome(storage, keys);
+        BOOST_REQUIRE_EQUAL(values.size(), keys.size());
+        for (auto i : std::ranges::views::iota(0, 512))
+        {
+            BOOST_REQUIRE(values[i].has_value());
+            BOOST_CHECK_EQUAL(values[i]->get(), fmt::format("value-{}", i));
+        }
+    }());
+}
+
 BOOST_AUTO_TEST_CASE(merge)
 {
     task::syncWait([this]() -> task::Task<void> {

@@ -17,8 +17,10 @@
  * @brief Slot selection of MultiVersionScheduler with an unwired OP slot.
  */
 #include "libinitializer/MultiVersionScheduler.h"
+#include <bcos-crypto/hash/Keccak256.h>
 #include <bcos-framework/ledger/AccountTableName.h>
 #include <bcos-framework/testutils/ScopedNodeAddressTableMode.h>
+#include <bcos-tars-protocol/protocol/BlockHeaderFactoryImpl.h>
 #include <boost/test/unit_test.hpp>
 #include <array>
 #include <memory>
@@ -64,6 +66,12 @@ public:
         ++m_windowLookupCount;
         return UnfinalizedBlock{.number = 42, .hash = {}, .parentHash = {}, .header = nullptr};
     }
+    bcos::protocol::BlockHeader::ConstPtr unfinalizedAnnouncedHeader(
+        bcos::crypto::HashType const&) const override
+    {
+        ++m_announcedHeaderCount;
+        return m_announcedHeader;
+    }
     void finalizeUpTo(
         bcos::crypto::HashType const&, std::function<void(Error::Ptr)> callback) override
     {
@@ -71,7 +79,9 @@ public:
         callback(nullptr);
     }
     mutable int m_windowLookupCount = 0;
+    mutable int m_announcedHeaderCount = 0;
     int m_finalizeCount = 0;
+    bcos::protocol::BlockHeader::ConstPtr m_announcedHeader;
     void stop() override { ++m_stopCount; }
     void reset(std::function<void(Error::Ptr)>) override {}
     void getCode(std::string_view, std::function<void(Error::Ptr, bcos::bytes)>) override {}
@@ -224,18 +234,28 @@ BOOST_AUTO_TEST_CASE(callAtBlockAndAdoptProbeReachSelectedScheduler)
     BOOST_CHECK_EQUAL(slots[2]->m_callAtBlockCount, 0);
     BOOST_CHECK_EQUAL(slots[2]->m_adoptCount, 0);
 
-    // Unfinalized-window pair: without the forwarders the defaults answer nullopt / error
-    // and the OP engine would never see OpScheduler's window through this wrapper.
+    // Unfinalized-window hooks: without the forwarders the defaults answer nullopt / nullptr /
+    // error and the OP engine would never see OpScheduler's window through this wrapper.
+    auto cryptoSuite = std::make_shared<bcos::crypto::CryptoSuite>(
+        std::make_shared<bcos::crypto::Keccak256>(), nullptr, nullptr);
+    auto headerFactory = std::make_shared<bcostars::protocol::BlockHeaderFactoryImpl>(cryptoSuite);
+    auto expectedHeader = headerFactory->createBlockHeader();
+    slots[3]->m_announcedHeader = expectedHeader;
+
     auto entry = scheduler->unfinalizedBlock(bcos::crypto::HashType{});
     BOOST_REQUIRE(entry.has_value());
     BOOST_CHECK_EQUAL(entry->number, 42);
+    auto announced = scheduler->unfinalizedAnnouncedHeader(bcos::crypto::HashType{});
+    BOOST_CHECK_EQUAL(announced.get(), expectedHeader.get());
     bool finalized = false;
     scheduler->finalizeUpTo(
         bcos::crypto::HashType{}, [&](bcos::Error::Ptr e) { finalized = e == nullptr; });
     BOOST_CHECK(finalized);
     BOOST_CHECK_EQUAL(slots[3]->m_windowLookupCount, 1);
+    BOOST_CHECK_EQUAL(slots[3]->m_announcedHeaderCount, 1);
     BOOST_CHECK_EQUAL(slots[3]->m_finalizeCount, 1);
     BOOST_CHECK_EQUAL(slots[2]->m_windowLookupCount, 0);
+    BOOST_CHECK_EQUAL(slots[2]->m_announcedHeaderCount, 0);
     BOOST_CHECK_EQUAL(slots[2]->m_finalizeCount, 0);
 }
 
@@ -244,6 +264,7 @@ BOOST_AUTO_TEST_CASE(schedulerWithoutWindowRejectsFinalization)
     auto& scheduler = *slots[2];
     h256 const hash(1);
     BOOST_CHECK(!scheduler.SchedulerInterface::unfinalizedBlock(hash));
+    BOOST_CHECK(scheduler.SchedulerInterface::unfinalizedAnnouncedHeader(hash) == nullptr);
     Error::Ptr error;
     scheduler.SchedulerInterface::finalizeUpTo(
         hash, [&](Error::Ptr result) { error = std::move(result); });

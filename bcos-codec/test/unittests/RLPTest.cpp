@@ -432,6 +432,38 @@ BOOST_AUTO_TEST_CASE(decodeRejectsMalformedInputs)
     }
 }
 
+template <typename Cursor, typename Output>
+concept CanTryDecode = requires(Cursor& cursor, Output& output) { tryDecode(cursor, output); };
+
+static_assert(CanTryDecode<bytesRef, bytesRef>);
+static_assert(CanTryDecode<bytesRef, bytesConstRef>);
+static_assert(CanTryDecode<bytesConstRef, bytesConstRef>);
+static_assert(!CanTryDecode<bytesConstRef, bytesRef>);
+static_assert(std::same_as<decltype(&tryDecodeHeader), RlpResult<Header> (*)(bytesRef&)>);
+static_assert(
+    std::same_as<decltype(&tryDecode<uint64_t>), RlpResult<void> (*)(bytesRef&, uint64_t&)>);
+
+BOOST_AUTO_TEST_CASE(readOnlyCursorBorrowsBytesAndAdvancesLikeWritableCursor)
+{
+    bytes buffer = fromHex("82aabb8180");
+    auto writable = bcos::ref(buffer);
+    bytesConstRef readOnly = writable;
+    bytesRef writableField;
+    bytesConstRef readOnlyField;
+    BOOST_REQUIRE(tryDecode(writable, writableField));
+    BOOST_REQUIRE(tryDecode(readOnly, readOnlyField));
+    BOOST_CHECK(writableField.data() == buffer.data() + 1);
+    BOOST_CHECK(readOnlyField.data() == writableField.data());
+    BOOST_CHECK_EQUAL(readOnlyField.size(), 2);
+
+    uint64_t value = 0;
+    BOOST_REQUIRE(tryDecode(readOnly, value));
+    BOOST_CHECK_EQUAL(value, 128);
+    BOOST_CHECK(readOnly.empty());
+    BOOST_REQUIRE(tryDecode(writable, value));
+    BOOST_CHECK(writable.data() == readOnly.data());
+}
+
 // The non-throwing cores (tryDecodeHeader / tryDecode / decodeExact) are the single home of
 // the canonical rules for the hot ingress paths — pin that they reject the same malformed
 // inputs the throwing wrappers above reject, with the same codes, so a divergence between
@@ -454,10 +486,16 @@ BOOST_AUTO_TEST_CASE(nonThrowingCoresRejectSameMalformedInputs)
     {
         bcos::bytes buffer = fromHex(v.hex);
         auto view = bcos::ref(buffer);
+        bytesConstRef readOnly = view;
         uint64_t value{};
         auto result = tryDecode(view, value);
         BOOST_REQUIRE(!result);
         BOOST_CHECK_EQUAL(result.error().code, static_cast<int32_t>(v.code));
+        auto readOnlyResult = tryDecode(readOnly, value);
+        BOOST_REQUIRE(!readOnlyResult);
+        BOOST_CHECK_EQUAL(readOnlyResult.error().code, result.error().code);
+        BOOST_CHECK(readOnly.data() == view.data());
+        BOOST_CHECK_EQUAL(readOnly.size(), view.size());
     }
 
     struct FixedBytesVector

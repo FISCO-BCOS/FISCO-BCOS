@@ -10,6 +10,7 @@
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-task/Task.h"
 #include <bcos-utilities/LogStream.h>
+#include <concepts>
 #include <ranges>
 
 #define LEDGER_LOG(LEVEL) BCOS_MODULE_LOG(LEDGER, LEVEL) << LOG_BADGE("LEDGER")
@@ -17,29 +18,42 @@
 namespace bcos::ledger
 {
 
+class LedgerInterface;
+
+namespace detail
+{
+template <class Storage>
+concept LedgerReadableStorage = storage2::ReadableStorage<Storage, executor_v1::StateKeyView>;
+
+template <class Storage>
+concept LedgerWritableStorage =
+    storage2::WritableStorage<Storage, executor_v1::StateKey, executor_v1::StateValue>;
+}  // namespace detail
+
 inline constexpr struct FromStorage
 {
 } fromStorage{};
 
 inline constexpr struct BuildGenesisBlock
 {
-    task::Task<bool> operator()(
-        auto& ledger, GenesisConfig const& genesis, ledger::LedgerConfig const& ledgerConfig) const
+    template <class LedgerType>
+        requires requires(LedgerType& ledger, GenesisConfig const& genesis,
+            ledger::LedgerConfig const& config) { ledger.buildGenesisBlock(genesis, config); }
+    task::Task<bool> operator()(LedgerType& ledger, GenesisConfig const& genesis,
+        ledger::LedgerConfig const& ledgerConfig) const
     {
-        co_return co_await tag_invoke(*this, ledger, genesis, ledgerConfig);
+        co_return ledger.buildGenesisBlock(genesis, ledgerConfig);
     }
 } buildGenesisBlock{};
 
 inline constexpr struct PrewriteBlock
 {
-    task::Task<void> operator()(auto& ledger, bcos::protocol::ConstTransactionsPtr transactions,
-        bcos::protocol::Block::ConstPtr block, bool withTransactionsAndReceipts, auto& storage,
+    template <class Storage>
+    task::Task<void> operator()(LedgerInterface& ledger,
+        bcos::protocol::ConstTransactionsPtr transactions, bcos::protocol::Block::ConstPtr block,
+        bool withTransactionsAndReceipts, Storage& storage,
         std::optional<bcos::crypto::HashType> blockHashOverride = std::nullopt,
-        bool writeNonces = true) const
-    {
-        co_await tag_invoke(*this, ledger, std::move(transactions), std::move(block),
-            withTransactionsAndReceipts, storage, blockHashOverride, writeNonces);
-    }
+        bool writeNonces = true) const;
 } prewriteBlockRows{};
 
 // FIB-104: Routes the entire block (header, hash mappings, nonces, current number,
@@ -53,38 +67,29 @@ inline constexpr struct PrewriteBlock
 // PrewriteBlock + StoreTransactionsAndReceipts.
 inline constexpr struct PrewriteBlockToBuffer
 {
-    task::Task<void> operator()(auto& ledger, bcos::protocol::ConstTransactionsPtr transactions,
-        bcos::protocol::Block::ConstPtr block, auto& storage,
-        std::optional<bcos::crypto::HashType> blockHashOverride = std::nullopt,
+    template <class Storage>
+    task::Task<void> operator()(LedgerInterface& ledger,
+        bcos::protocol::ConstTransactionsPtr transactions, bcos::protocol::Block::ConstPtr block,
+        Storage& storage, std::optional<bcos::crypto::HashType> blockHashOverride = std::nullopt,
         bool writeNonces = true,
-        std::optional<std::pair<int64_t, int64_t>> parentTotals = std::nullopt) const
-    {
-        co_await tag_invoke(*this, ledger, std::move(transactions), std::move(block), storage,
-            blockHashOverride, writeNonces, parentTotals);
-    }
+        std::optional<std::pair<int64_t, int64_t>> parentTotals = std::nullopt) const;
 } prewriteBlockToBuffer{};
 
 inline constexpr struct StoreTransactionsAndReceipts
 {
-    task::Task<void> operator()(auto& ledger, bcos::protocol::ConstTransactionsPtr transactions,
-        bcos::protocol::Block::ConstPtr block) const
-    {
-        co_await tag_invoke(*this, ledger, std::move(transactions), std::move(block));
-    }
+    task::Task<void> operator()(LedgerInterface& ledger,
+        bcos::protocol::ConstTransactionsPtr transactions,
+        bcos::protocol::Block::ConstPtr block) const;
 } storeTransactionsAndReceipts{};
 
 inline constexpr struct GetBlockData
 {
     task::Task<protocol::Block::Ptr> operator()(
-        auto& ledger, protocol::BlockNumber blockNumber, int32_t blockFlag) const
-    {
-        co_return co_await tag_invoke(*this, ledger, blockNumber, blockFlag);
-    }
-    task::Task<protocol::Block::Ptr> operator()(auto& storage, protocol::BlockNumber blockNumber,
-        int32_t blockFlag, protocol::BlockFactory& blockFactory) const
-    {
-        co_return co_await tag_invoke(*this, storage, blockNumber, blockFlag, blockFactory);
-    }
+        LedgerInterface& ledger, protocol::BlockNumber blockNumber, int32_t blockFlag) const;
+
+    template <detail::LedgerReadableStorage Storage>
+    task::Task<protocol::Block::Ptr> operator()(Storage& storage, protocol::BlockNumber blockNumber,
+        int32_t blockFlag, protocol::BlockFactory& blockFactory) const;
 } getBlockData{};
 
 struct TransactionCount
@@ -95,112 +100,77 @@ struct TransactionCount
 };
 inline constexpr struct GetTransactionCount
 {
-    task::Task<TransactionCount> operator()(auto& ledger) const
-    {
-        co_return co_await tag_invoke(*this, ledger);
-    }
-    task::Task<TransactionCount> operator()(
-        storage2::ReadableStorage<executor_v1::StateKey> auto& storage,
-        FromStorage fromStorage) const
-    {
-        co_return co_await tag_invoke(*this, storage, fromStorage);
-    }
+    task::Task<TransactionCount> operator()(LedgerInterface& ledger) const;
+
+    template <detail::LedgerReadableStorage Storage>
+    task::Task<TransactionCount> operator()(Storage& storage, FromStorage fromStorage) const;
 } getTransactionCount{};
 
 inline constexpr struct GetCurrentBlockNumber
 {
-    task::Task<protocol::BlockNumber> operator()(auto& ledger) const
-    {
-        co_return co_await tag_invoke(*this, ledger);
-    }
-    task::Task<protocol::BlockNumber> operator()(
-        storage2::ReadableStorage<executor_v1::StateKey> auto& storage,
-        FromStorage fromStorage) const
-    {
-        co_return co_await tag_invoke(*this, storage, fromStorage);
-    }
+    task::Task<protocol::BlockNumber> operator()(LedgerInterface& ledger) const;
+
+    template <detail::LedgerReadableStorage Storage>
+    task::Task<protocol::BlockNumber> operator()(Storage& storage, FromStorage fromStorage) const;
 } getCurrentBlockNumber{};
 
 inline constexpr struct GetBlockHash
 {
-    task::Task<crypto::HashType> operator()(auto& ledger, protocol::BlockNumber blockNumber) const
-    {
-        co_return co_await tag_invoke(*this, ledger, blockNumber);
-    }
+    task::Task<crypto::HashType> operator()(
+        LedgerInterface& ledger, protocol::BlockNumber blockNumber) const;
+
+    template <detail::LedgerReadableStorage Storage>
     task::Task<std::optional<crypto::HashType>> operator()(
-        storage2::ReadableStorage<executor_v1::StateKey> auto& storage,
-        protocol::BlockNumber blockNumber, FromStorage fromStorage) const
-    {
-        co_return co_await tag_invoke(*this, storage, blockNumber, fromStorage);
-    }
+        Storage& storage, protocol::BlockNumber blockNumber, FromStorage fromStorage) const;
 } getBlockHash{};
 
 inline constexpr struct GetBlockNumber
 {
-    task::Task<protocol::BlockNumber> operator()(auto& ledger, crypto::HashType hash) const
-    {
-        co_return co_await tag_invoke(*this, ledger, hash);
-    }
+    task::Task<protocol::BlockNumber> operator()(
+        LedgerInterface& ledger, crypto::HashType hash) const;
+
+    template <detail::LedgerReadableStorage Storage>
     task::Task<std::optional<protocol::BlockNumber>> operator()(
-        storage2::ReadableStorage<executor_v1::StateKey> auto& storage, crypto::HashType hash,
-        FromStorage fromStorage) const
-    {
-        co_return co_await tag_invoke(*this, storage, hash, fromStorage);
-    }
+        Storage& storage, crypto::HashType hash, FromStorage fromStorage) const;
 } getBlockNumber{};
 
 using SystemConfigEntry = std::tuple<std::string, protocol::BlockNumber>;
 inline constexpr struct GetSystemConfig
 {
     task::Task<std::optional<SystemConfigEntry>> operator()(
-        auto& ledger, std::string_view key) const
-    {
-        co_return co_await tag_invoke(*this, ledger, key);
-    }
+        LedgerInterface& ledger, std::string_view key) const;
+
+    template <detail::LedgerReadableStorage Storage>
     task::Task<std::optional<SystemConfigEntry>> operator()(
-        storage2::ReadableStorage<executor_v1::StateKey> auto& storage, std::string_view key,
-        FromStorage /*unused*/) const
+        Storage& storage, std::string_view key) const;
+
+    template <detail::LedgerReadableStorage Storage>
+    task::Task<std::optional<SystemConfigEntry>> operator()(
+        Storage& storage, std::string_view key, FromStorage /*unused*/) const
     {
-        co_return co_await tag_invoke(*this, storage, key);
+        return (*this)(storage, key);
     }
 } getSystemConfig{};
 
 inline constexpr struct GetNodeList
 {
-    task::Task<consensus::ConsensusNodeList> operator()(auto& ledger, std::string_view type) const
-    {
-        co_return co_await tag_invoke(*this, ledger, type);
-    }
+    task::Task<consensus::ConsensusNodeList> operator()(
+        LedgerInterface& ledger, std::string_view type) const;
 
-    task::Task<consensus::ConsensusNodeList> operator()(auto& storage) const
-    {
-        co_return co_await tag_invoke(*this, storage);
-    }
+    template <detail::LedgerReadableStorage Storage>
+    task::Task<consensus::ConsensusNodeList> operator()(Storage& storage) const;
 } getNodeList{};
 
 inline constexpr struct SetNodeList
 {
-    task::Task<void> operator()(
-        storage2::WritableStorage<executor_v1::StateKey, executor_v1::StateValue> auto& storage,
-        std::ranges::input_range auto&& nodeList, auto&&... args) const
-    {
-        co_await tag_invoke(*this, storage, std::forward<decltype(nodeList)>(nodeList),
-            std::forward<decltype(args)>(args)...);
-    }
+    template <detail::LedgerWritableStorage Storage, std::ranges::input_range NodeList>
+    task::Task<void> operator()(Storage& storage, NodeList&& nodeList, bool forceSet = false) const;
 } setNodeList{};
 
 inline constexpr struct GetLedgerConfig
 {
-    task::Task<void> operator()(auto& ledger, LedgerConfig& ledgerConfig) const
-    {
-        co_await tag_invoke(*this, ledger, ledgerConfig);
-    }
-    task::Task<LedgerConfig::Ptr> operator()(auto& ledger) const
-    {
-        auto ledgerConfig = std::make_shared<LedgerConfig>();
-        co_await tag_invoke(*this, ledger, *ledgerConfig);
-        co_return ledgerConfig;
-    }
+    task::Task<void> operator()(LedgerInterface& ledger, LedgerConfig& ledgerConfig) const;
+    task::Task<LedgerConfig::Ptr> operator()(LedgerInterface& ledger) const;
 
     // Read from storage
     task::Task<void> operator()(storage2::ReadableStorage<executor_v1::StateKey> auto& storage,
@@ -221,10 +191,7 @@ inline constexpr struct GetLedgerConfig
 
 inline constexpr struct GetFeatures
 {
-    task::Task<Features> operator()(auto& ledger) const
-    {
-        co_return co_await tag_invoke(*this, ledger);
-    }
+    task::Task<Features> operator()(LedgerInterface& ledger) const;
 } getFeatures{};
 
 inline constexpr struct GetFeature
@@ -233,51 +200,35 @@ inline constexpr struct GetFeature
     /// vs getFeatures' read of every flag). Degrades to false on any read failure, the
     /// same honest scenario-A default as getFeatures' empty-set fallback.
     task::Task<bool> operator()(
-        auto& ledger, Features::Flag flag, protocol::BlockNumber blockNumber) const
-    {
-        co_return co_await tag_invoke(*this, ledger, flag, blockNumber);
-    }
+        LedgerInterface& ledger, Features::Flag flag, protocol::BlockNumber blockNumber) const;
 } getFeature{};
 
 inline constexpr struct GetReceipt
 {
     task::Task<protocol::TransactionReceipt::Ptr> operator()(
-        auto& ledger, crypto::HashType hash) const
-    {
-        co_return co_await tag_invoke(*this, ledger, hash);
-    }
+        LedgerInterface& ledger, crypto::HashType hash) const;
+
+    template <detail::LedgerReadableStorage Storage>
     task::Task<protocol::TransactionReceipt::Ptr> operator()(
-        auto& storage, crypto::HashType hash, protocol::BlockFactory& blockFactory) const
-    {
-        co_return co_await tag_invoke(*this, storage, hash, blockFactory);
-    }
+        Storage& storage, crypto::HashType hash, protocol::BlockFactory& blockFactory) const;
 } getReceipt{};
 
 inline constexpr struct GetTransactions
 {
     task::Task<protocol::TransactionsConstPtr> operator()(
-        auto& ledger, crypto::HashListPtr hashes) const
-    {
-        co_return co_await tag_invoke(*this, ledger, std::move(hashes));
-    }
+        LedgerInterface& ledger, crypto::HashListPtr hashes) const;
 } getTransactions{};
 
 inline constexpr struct GetStorageAt
 {
-    task::Task<std::optional<bcos::storage::Entry>> operator()(auto& ledger,
-        std::string_view address, std::string_view key, bcos::protocol::BlockNumber number) const
-    {
-        co_return co_await tag_invoke(*this, ledger, address, key, number);
-    }
+    task::Task<std::optional<bcos::storage::Entry>> operator()(LedgerInterface& ledger,
+        std::string_view address, std::string_view key, bcos::protocol::BlockNumber number) const;
 } getStorageAt{};
 
 inline constexpr struct GetNonceList
 {
     task::Task<std::shared_ptr<std::map<protocol::BlockNumber, protocol::NonceListPtr>>> operator()(
-        auto& ledger, bcos::protocol::BlockNumber startNumber, int64_t offset) const
-    {
-        co_return co_await tag_invoke(*this, ledger, startNumber, offset);
-    }
+        LedgerInterface& ledger, bcos::protocol::BlockNumber startNumber, int64_t offset) const;
 } getNonceList{};
 
 template <auto& Tag>

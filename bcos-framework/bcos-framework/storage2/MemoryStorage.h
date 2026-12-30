@@ -249,7 +249,7 @@ public:
         }
     }
 
-    auto readOneRaw(const auto& key, auto&&... /*args*/) -> task::Task<DataValue>
+    auto readOneRaw(const auto& key, auto&&... /*args*/) -> task::Immediate<DataValue>
     {
         auto& bucket = this->getBucket(key);
         Lock lock(bucket.mutex, false);
@@ -264,13 +264,13 @@ public:
                     updateLRUAndCheck(bucket, it);
                 }
             }
-            co_return it->value;
+            return it->value;
         }
-        co_return DataValue{};
+        return DataValue{};
     }
 
-    auto readSomeRaw(std::ranges::input_range auto keys, auto&&... args)
-        -> task::Task<std::vector<DataValue>>
+    auto readSomeRaw(std::ranges::input_range auto&& keys, auto&&... args)
+        -> task::Immediate<std::vector<DataValue>>
     {
         std::vector<DataValue> values;
         if constexpr (std::ranges::sized_range<decltype(keys)>)
@@ -279,10 +279,11 @@ public:
         }
         for (auto&& key : keys)
         {
-            values.emplace_back(co_await readOneRaw(
-                std::forward<decltype(key)>(key), std::forward<decltype(args)>(args)...));
+            auto rawValue =
+                readOneRaw(std::forward<decltype(key)>(key), std::forward<decltype(args)>(args)...);
+            values.emplace_back(std::move(rawValue.value()));
         }
-        co_return values;
+        return values;
     }
 
     static std::optional<Value> toOptional(DataValue&& value)
@@ -368,7 +369,7 @@ public:
         return !found;
     }
 
-    void removeSome(std::ranges::input_range auto keys, bool ignoreLogicalDeletion)
+    void removeSome(std::ranges::input_range auto&& keys, bool ignoreLogicalDeletion)
     {
         for (auto&& key : keys)
         {
@@ -378,31 +379,33 @@ public:
         }
     }
 
-    auto readSome(std::ranges::input_range auto keys, auto&&... args)
-        -> task::Task<std::vector<std::optional<Value>>>
+    auto readSome(std::ranges::input_range auto&& keys, auto&&... args)
+        -> task::Immediate<std::vector<std::optional<Value>>>
     {
-        auto rawValues =
-            co_await readSomeRaw(std::move(keys), std::forward<decltype(args)>(args)...);
         std::vector<std::optional<Value>> values;
-        values.reserve(rawValues.size());
-        for (auto& value : rawValues)
+        if constexpr (std::ranges::sized_range<decltype(keys)>)
         {
-            values.emplace_back(toOptional(std::move(value)));
+            values.reserve(std::ranges::size(keys));
         }
-        co_return values;
+        for (auto&& key : keys)
+        {
+            auto rawValue =
+                readOneRaw(std::forward<decltype(key)>(key), std::forward<decltype(args)>(args)...);
+            values.emplace_back(toOptional(std::move(rawValue.value())));
+        }
+        return values;
     }
 
-    auto readOne(auto key, auto&&... args) -> task::Task<std::optional<Value>>
+    auto readOne(auto key, auto&&... args) -> task::Immediate<std::optional<Value>>
     {
-        co_return toOptional(
-            co_await readOneRaw(std::move(key), std::forward<decltype(args)>(args)...));
+        auto rawValue = readOneRaw(std::move(key), std::forward<decltype(args)>(args)...);
+        return toOptional(std::move(rawValue.value()));
     }
 
-    auto existsOne(auto key, auto&&... args) -> task::Task<bool>
+    auto existsOne(auto key, auto&&... args) -> task::Immediate<bool>
     {
-        co_return toOptional(
-            co_await readOneRaw(std::move(key), std::forward<decltype(args)>(args)...))
-            .has_value();
+        auto rawValue = readOneRaw(std::move(key), std::forward<decltype(args)>(args)...);
+        return toOptional(std::move(rawValue.value())).has_value();
     }
 
     task::Immediate<void> writeOne(auto key, auto value)
@@ -446,16 +449,30 @@ public:
         return {true};
     }
 
-    task::Task<void> writeSome(std::ranges::input_range auto keyValues)
+    task::Immediate<void> writeSome(std::ranges::input_range auto&& keyValues)
     {
+        using Range = decltype(keyValues);
+        using Element = std::ranges::range_reference_t<Range>;
+        constexpr bool mayBorrow =
+            std::is_lvalue_reference_v<Range> || std::ranges::borrowed_range<Range>;
+
         for (auto&& [key, value] : keyValues)
         {
             auto& bucket = getBucket(key);
             Lock lock(bucket.mutex, true);
-            writeOne(bucket, std::forward<decltype(key)>(key), std::forward<decltype(value)>(value),
-                false);
+            // Copy elements that may belong to the caller; only consume elements generated
+            // by a view or owned by an rvalue range.
+            if constexpr (mayBorrow && std::is_lvalue_reference_v<Element>)
+            {
+                writeOne(bucket, key, value, false);
+            }
+            else
+            {
+                writeOne(bucket, std::forward<decltype(key)>(key),
+                    std::forward<decltype(value)>(value), false);
+            }
         }
-        co_return;
+        return {};
     }
 
     task::Immediate<void> removeOne(auto key)
@@ -503,17 +520,17 @@ public:
         return {};
     }
 
-    task::Task<void> removeSome(std::ranges::input_range auto keys)
+    task::Immediate<void> removeSome(std::ranges::input_range auto&& keys)
     {
-        removeSome(std::move(keys), false);
-        co_return;
+        removeSome(std::forward<decltype(keys)>(keys), false);
+        return {};
     }
 
-    task::Task<void> removeSome(std::ranges::input_range auto keys, auto... tags)
+    task::Immediate<void> removeSome(std::ranges::input_range auto&& keys, auto... tags)
     {
         constexpr bool physical = contains_tag_v<BYPASS_LOGICAL_DELETE_TYPE, decltype(tags)...>;
-        removeSome(std::move(keys), physical);
-        co_return;
+        removeSome(std::forward<decltype(keys)>(keys), physical);
+        return {};
     }
 
     task::Immediate<void> merge(MemoryStorage& fromStorage)

@@ -120,17 +120,17 @@ public:
         throwReadOnly();
         co_return;
     }
-    task::Task<void> removeOne(bcos::h256 /*key*/, auto&&... /*tags*/)
+    task::Task<void> removeOne(bcos::h256 /*key*/, auto... /*tags*/)
     {
         throwReadOnly();
         co_return;
     }
-    task::Task<void> removeSome(std::ranges::input_range auto /*keys*/, auto&&... /*tags*/)
+    task::Task<void> removeSome(std::ranges::input_range auto /*keys*/, auto... /*tags*/)
     {
         throwReadOnly();
         co_return;
     }
-    task::Task<NoIterator> range(auto&&... /*args*/)
+    task::Task<NoIterator> range(auto... /*args*/)
     {
         throwReadOnly();
         co_return NoIterator{};

@@ -249,7 +249,7 @@ public:
         }
     }
 
-    auto readOneRaw(const auto& key) -> task::Task<storage2::StorageValueType<Value>>
+    auto readOneRaw(auto key) -> task::Task<storage2::StorageValueType<Value>>
     {
         if (m_mutableStorage)
         {
@@ -284,34 +284,34 @@ public:
         co_return co_await backendStorageRef().readOneRaw(key);
     }
 
-    auto readOneRaw(const auto& key, auto... tags) -> task::Task<storage2::StorageValueType<Value>>
+    auto readOneRaw(auto key, auto... tags) -> task::Task<storage2::StorageValueType<Value>>
     {
         constexpr bool bypassMultiLayer = contains_tag_v<BYPASS_MULTILAYER_TYPE, decltype(tags)...>;
         if constexpr (bypassMultiLayer)
         {
             if (m_mutableStorage)
             {
-                co_return co_await m_mutableStorage->readOneRaw(key);
+                co_return co_await m_mutableStorage->readOneRaw(std::move(key));
             }
 
             for (auto& immutableStorage : m_immutableStorages)
             {
-                co_return co_await immutableStorage->readOneRaw(key);
+                co_return co_await immutableStorage->readOneRaw(std::move(key));
             }
 
             if constexpr (withCacheStorage)
             {
                 if (m_cacheStorage)
                 {
-                    co_return co_await m_cacheStorage->readOneRaw(key);
+                    co_return co_await m_cacheStorage->readOneRaw(std::move(key));
                 }
             }
 
-            co_return co_await backendStorageRef().readOneRaw(key);
+            co_return co_await backendStorageRef().readOneRaw(std::move(key));
         }
         else
         {
-            co_return co_await readOneRaw(key);
+            co_return co_await readOneRaw(std::move(key));
         }
     }
 
@@ -328,7 +328,7 @@ public:
         }) | std::ranges::to<std::vector>();
     }
 
-    auto readOne(const auto& key) -> task::Task<task::AwaitableReturnType<
+    auto readOne(auto key) -> task::Task<task::AwaitableReturnType<
         std::invoke_result_t<storage2::ReadOne, MutableStorage&, decltype(key)>>>
     {
         if (m_mutableStorage)
@@ -378,16 +378,14 @@ public:
         co_await storage2::merge(mutableStorage(*this), fromStorage...);
     }
 
-    task::Task<void> removeOne(auto key, auto&&... args)
+    task::Task<void> removeOne(auto key, auto... args)
     {
-        co_await storage2::removeOne(
-            mutableStorage(*this), std::move(key), std::forward<decltype(args)>(args)...);
+        co_await storage2::removeOne(mutableStorage(*this), std::move(key), std::move(args)...);
     }
 
-    task::Task<void> removeSome(std::ranges::input_range auto keys, auto&&... args)
+    task::Task<void> removeSome(std::ranges::input_range auto keys, auto... args)
     {
-        co_await storage2::removeSome(
-            mutableStorage(*this), std::move(keys), std::forward<decltype(args)>(args)...);
+        co_await storage2::removeSome(mutableStorage(*this), std::move(keys), std::move(args)...);
     }
 
     class Iterator
@@ -420,23 +418,19 @@ public:
         }
 
     public:
-        task::Task<void> init(View& view, auto&&... args)
+        task::Task<void> init(View& view, auto... args)
         {
             if (view.m_mutableStorage)
             {
-                m_iterators.emplace_back(co_await storage2::range(*view.m_mutableStorage,
-                                             std::forward<decltype(args)>(args)...),
-                    RangeValue{});
+                m_iterators.emplace_back(
+                    co_await storage2::range(*view.m_mutableStorage, args...), RangeValue{});
             }
             for (auto& storage : view.m_immutableStorages)
             {
-                m_iterators.emplace_back(
-                    co_await storage2::range(*storage, std::forward<decltype(args)>(args)...),
-                    RangeValue{});
+                m_iterators.emplace_back(co_await storage2::range(*storage, args...), RangeValue{});
             }
-            m_iterators.emplace_back(co_await storage2::range(view.backendStorageRef(),
-                                         std::forward<decltype(args)>(args)...),
-                RangeValue{});
+            m_iterators.emplace_back(
+                co_await storage2::range(view.backendStorageRef(), args...), RangeValue{});
             co_await forwardIterators(std::ranges::views::all(m_iterators));
         }
 
@@ -495,10 +489,10 @@ public:
 
     friend BackendStorage& backendStorage(View& view) { return view.backendStorageRef(); }
 
-    task::Task<Iterator> range(auto&&... args)
+    task::Task<Iterator> range(auto... args)
     {
         Iterator iterator;
-        co_await iterator.init(*this, std::forward<decltype(args)>(args)...);
+        co_await iterator.init(*this, std::move(args)...);
         co_return iterator;
     }
 };

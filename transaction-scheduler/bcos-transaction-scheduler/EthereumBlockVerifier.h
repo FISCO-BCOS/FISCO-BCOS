@@ -47,6 +47,7 @@
 #include "bcos-rlp-protocol/EthBlockHeader.h"
 #include "bcos-rlp-protocol/EthPoSHeaderValidation.h"
 #include "bcos-rlp-protocol/EthWithdrawal.h"
+#include "bcos-task/Mutex.h"
 #include "bcos-task/Task.h"
 #include "bcos-transaction-scheduler/BaselineSchedulerMPTHelpers.h"
 #include "bcos-transaction-scheduler/EthereumChainRollback.h"
@@ -1076,7 +1077,7 @@ public:
         // devp2p sync and the Engine external-payload lane. (The lock also keeps its original
         // role —
         // serializing the commit section's [prepare -> merge -> onCommit] triple.)
-        std::unique_lock commitLock(m_commitMutex);
+        auto commitLock = co_await m_commitMutex.lock();
 
         // 1b. Parent-relative consensus validation (EIP-1559 base fee, EIP-4844/7918
         //     excess blob gas, gas-limit bound and minimum, strictly increasing
@@ -1351,7 +1352,7 @@ public:
     task::Task<RollbackResult> rollbackChain(
         GlobalStateStorage& globalStateStorage, protocol::BlockNumber targetNumber)
     {
-        std::unique_lock commitLock(m_commitMutex);
+        auto commitLock = co_await m_commitMutex.lock();
         co_return co_await rollbackChainLocked(globalStateStorage, targetNumber);
     }
 
@@ -1544,7 +1545,7 @@ private:
     // external-payload lane and explicit finalization. The MPTPruner stages the block's
     // counting work on one shared overlay between prepare and onCommit —
     // BaselineSchedulerMPTHelpers.h's serialization contract).
-    std::mutex m_commitMutex;
+    task::Mutex m_commitMutex;
 };
 
 }  // namespace bcos::scheduler_v1

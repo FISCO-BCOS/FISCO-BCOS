@@ -37,6 +37,11 @@ void WsStreamDelegate::close()
     std::visit([](const auto& _stream) { _stream->close(); }, m_stream);
 }
 
+void WsStreamDelegate::abort()
+{
+    std::visit([](const auto& _stream) { _stream->abort(); }, m_stream);
+}
+
 std::string WsStreamDelegate::localEndpoint()
 {
     return std::visit([](const auto& _stream) { return _stream->localEndpoint(); }, m_stream);
