@@ -1407,4 +1407,218 @@ BOOST_AUTO_TEST_CASE(asioDroppedWakesSettleConsumerAndProducer)
     producerCh.cancel();
 }
 
+namespace
+{
+struct RetirementControl
+{
+    std::atomic<bool> started{false};
+    std::atomic<bool> release{false};
+};
+
+struct RetirementPayload
+{
+    using ChannelType = Channel<RetirementPayload>;
+
+    RetirementPayload(RetirementControl* _control, int _tag) : control(_control), tag(_tag) {}
+    RetirementPayload(RetirementPayload&&) noexcept = default;
+    RetirementPayload& operator=(RetirementPayload&&) noexcept = default;
+    RetirementPayload(const RetirementPayload&) = delete;
+    RetirementPayload& operator=(const RetirementPayload&) = delete;
+
+    ~RetirementPayload()
+    {
+        if (tag == 1 && control && !control->started.exchange(true))
+        {
+            control->started.notify_one();
+            control->release.wait(false);
+        }
+    }
+
+    RetirementControl* control;
+    int tag;
+};
+
+struct ReentrantMovePayload
+{
+    using ChannelType = Channel<ReentrantMovePayload>;
+
+    ReentrantMovePayload(ChannelType* _channel, std::atomic<bool>* _armed, int _tag)
+      : channel(_channel), armed(_armed), tag(_tag)
+    {}
+    ReentrantMovePayload(ReentrantMovePayload&& other)
+      : channel(other.channel), armed(other.armed), tag(other.tag)
+    {
+        if (armed->load(std::memory_order_relaxed))
+        {
+            (void)channel->stats();
+        }
+    }
+    ReentrantMovePayload& operator=(ReentrantMovePayload&&) = default;
+    ReentrantMovePayload(const ReentrantMovePayload&) = delete;
+    ReentrantMovePayload& operator=(const ReentrantMovePayload&) = delete;
+
+    ChannelType* channel;
+    std::atomic<bool>* armed;
+    int tag;
+};
+
+struct ThrowingMovePayload
+{
+    ThrowingMovePayload(std::atomic<bool>* _throwOnMove, int _tag)
+      : throwOnMove(_throwOnMove), tag(_tag)
+    {}
+    ThrowingMovePayload(ThrowingMovePayload&& other)
+      : throwOnMove(other.throwOnMove), tag(other.tag)
+    {
+        if (throwOnMove->load(std::memory_order_relaxed))
+        {
+            other.tag = -1;
+            throw std::runtime_error("injected receive move failure");
+        }
+    }
+    ThrowingMovePayload& operator=(ThrowingMovePayload&&) = default;
+    ThrowingMovePayload(const ThrowingMovePayload&) = delete;
+    ThrowingMovePayload& operator=(const ThrowingMovePayload&) = delete;
+
+    std::atomic<bool>* throwOnMove;
+    int tag;
+};
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(receiverBehindRetiringSlotIsMatchedWithOldestProducer)
+{
+    RetirementControl control;
+    RetirementPayload::ChannelType ch(inlinePoster(), 1);
+    RetirementPayload firstValue(&control, 1);
+    BOOST_REQUIRE(ch.push(firstValue));
+    auto producer = ch.send(RetirementPayload(&control, 2));
+    BOOST_REQUIRE(producer.await_suspend(std::noop_coroutine()));
+
+    auto first = ch.recv();
+    bool firstResult = true;
+    std::thread firstThread([&] { firstResult = first.await_suspend(std::noop_coroutine()); });
+    control.started.wait(false);
+    auto second = ch.recv();
+    BOOST_REQUIRE(second.await_suspend(std::noop_coroutine()));
+    control.release.store(true);
+    control.release.notify_one();
+    firstThread.join();
+
+    BOOST_CHECK(!firstResult);
+    BOOST_CHECK(producer.await_resume());
+    BOOST_CHECK_EQUAL(first.await_resume().tag, 1);
+    BOOST_REQUIRE_EQUAL(ch.stats().count, 0U);
+    BOOST_CHECK_EQUAL(second.await_resume().tag, 2);
+}
+
+BOOST_AUTO_TEST_CASE(pushKeepsStateAliveAcrossSizeCallback)
+{
+    std::shared_ptr<Channel<int>> owner;
+    Channel<int>::Poster poster = [&owner](std::function<void()> f) {
+        f();
+        owner.reset();
+    };
+    owner = std::make_shared<Channel<int>>(poster, 1, 0, [&owner](const int&) {
+        owner->cancel();
+        return std::size_t{1};
+    });
+    auto parked = owner->recv();
+    BOOST_REQUIRE(parked.await_suspend(std::noop_coroutine()));
+
+    int value = 7;
+    bool result = owner->push(value);
+    BOOST_CHECK(!result);
+    BOOST_CHECK(!owner);
+    BOOST_CHECK_THROW(parked.await_resume(), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(recvMovesPayloadOutsideMutex)
+{
+    std::atomic<bool> armed{false};
+    ReentrantMovePayload::ChannelType ch(inlinePoster(), 1);
+    ReentrantMovePayload value(&ch, &armed, 11);
+    BOOST_REQUIRE(ch.push(value));
+    armed.store(true);
+
+    auto receive = ch.recv();
+    BOOST_CHECK(!receive.await_suspend(std::noop_coroutine()));
+    BOOST_CHECK_EQUAL(receive.await_resume().tag, 11);
+    BOOST_CHECK_EQUAL(ch.stats().count, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(recvMoveFailureStillRetiresSlotAndAdmitsProducer)
+{
+    std::atomic<bool> throwFirst{false};
+    std::atomic<bool> neverThrow{false};
+    Channel<ThrowingMovePayload> ch(inlinePoster(), 1);
+    ThrowingMovePayload firstValue(&throwFirst, 1);
+    BOOST_REQUIRE(ch.push(firstValue));
+    auto producer = ch.send(ThrowingMovePayload(&neverThrow, 2));
+    BOOST_REQUIRE(producer.await_suspend(std::noop_coroutine()));
+    throwFirst.store(true);
+
+    auto first = ch.recv();
+    BOOST_CHECK(!first.await_suspend(std::noop_coroutine()));
+    BOOST_CHECK_THROW(first.await_resume(), std::runtime_error);
+    BOOST_CHECK(producer.await_resume());
+    BOOST_REQUIRE_EQUAL(ch.stats().count, 1U);
+
+    auto second = ch.recv();
+    BOOST_CHECK(!second.await_suspend(std::noop_coroutine()));
+    BOOST_CHECK_EQUAL(second.await_resume().tag, 2);
+    BOOST_CHECK_EQUAL(ch.stats().count, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(queuedBytesSaturateAndRecoverInBothRemovalOrders)
+{
+    constexpr auto max = std::numeric_limits<std::size_t>::max();
+    auto sizeOf = [](const std::size_t& value) { return value; };
+    Channel<std::size_t> first(inlinePoster(), 2, 0, sizeOf);
+    BOOST_REQUIRE(first.push(std::size_t{max}));
+    BOOST_REQUIRE(first.push(std::size_t{1}));
+    BOOST_CHECK_EQUAL(first.stats().bytes, max);
+    BOOST_CHECK_EQUAL(syncWait(first.recv()), max);
+    BOOST_CHECK_EQUAL(first.stats().bytes, 1U);
+    BOOST_CHECK_EQUAL(syncWait(first.recv()), 1U);
+    BOOST_CHECK_EQUAL(first.stats().bytes, 0U);
+
+    Channel<std::size_t> second(inlinePoster(), 2, 0, sizeOf);
+    BOOST_REQUIRE(second.push(std::size_t{1}));
+    BOOST_REQUIRE(second.push(std::size_t{max}));
+    BOOST_CHECK_EQUAL(second.stats().bytes, max);
+    BOOST_CHECK_EQUAL(syncWait(second.recv()), 1U);
+    BOOST_CHECK_EQUAL(second.stats().bytes, max);
+    BOOST_CHECK_EQUAL(syncWait(second.recv()), max);
+    BOOST_CHECK_EQUAL(second.stats().bytes, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(saturatedParkedBacklogSupportsRepeatedRemoval)
+{
+    constexpr auto max = std::numeric_limits<std::size_t>::max();
+    constexpr std::size_t count = 32;
+    Channel<std::size_t> ch(inlinePoster(), 1, max, [](const std::size_t& value) { return value; });
+    BOOST_REQUIRE(ch.push(0));
+    std::vector<std::optional<Task<void>>> tasks;
+    std::vector<std::shared_ptr<std::atomic<int>>> results;
+    tasks.reserve(count);
+    results.reserve(count);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        results.emplace_back(std::make_shared<std::atomic<int>>(99));
+        tasks.emplace_back(sendSizeResult(ch, max, *results.back()));
+        tasks.back()->start();
+    }
+    BOOST_REQUIRE_EQUAL(ch.stats().producerWaiters, count);
+    BOOST_REQUIRE_EQUAL(ch.stats().parkedBytes, max);
+
+    for (std::size_t i = 0; i + 1 < count; ++i)
+    {
+        tasks[i].reset();
+        BOOST_CHECK_EQUAL(ch.stats().parkedBytes, max);
+    }
+    tasks.back().reset();
+    BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 0U);
+    BOOST_CHECK_EQUAL(ch.stats().parkedBytes, 0U);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

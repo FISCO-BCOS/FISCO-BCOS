@@ -99,10 +99,10 @@ public:
     struct Stats
     {
         std::size_t count = 0;
+        // Byte statistics saturate at SIZE_MAX when their exact total is not representable.
         std::size_t bytes = 0;  // ring queuedBytes only (excludes parked producers/handoffs)
         std::size_t producerWaiters = 0;
         // Bytes held in parked producers' SendAwaitable slots (outside ring bytes above).
-        // Saturates at SIZE_MAX when the aggregate is not representable.
         std::size_t parkedBytes = 0;
     };
 
@@ -128,35 +128,34 @@ public:
     // parked consumer when one is waiting (into that consumer's own slot, bypassing the ring).
     bool push(T& value)
     {
-        auto bytes = m_state->measure(value);
+        auto state = m_state;
+        auto bytes = state->measure(value);
         std::shared_ptr<WaitRecord> consumerWake;
         {
-            std::lock_guard lock(m_state->mutex);
-            if (m_state->closed || !m_state->canEverFit(bytes))
+            std::lock_guard lock(state->mutex);
+            if (state->closed || !state->canEverFit(bytes))
             {
                 return false;
             }
-            if (!m_state->consumerWaiters.empty())
+            if (!state->consumerWaiters.empty())
             {
-                auto* consumer = std::addressof(m_state->consumerWaiters.front());
+                auto* consumer = std::addressof(state->consumerWaiters.front());
                 consumer->value->emplace(std::move(value));
-                m_state->consumerWaiters.pop_front();
+                state->consumerWaiters.pop_front();
                 consumer->record->phase = WaitRecord::Phase::Queued;
                 consumerWake = consumer->record;
             }
             else
             {
-                if (!m_state->hasSpaceFor(bytes) || !m_state->producerWaiters.empty())
+                if (!state->hasSpaceFor(bytes) || !state->producerWaiters.empty())
                 {
                     return false;
                 }
-                m_state->enqueue(value, bytes);
+                state->enqueue(value, bytes);
             }
         }
-        if (consumerWake)
-        {
-            dispatchWake(consumerWake);
-        }
+        dispatchWake(consumerWake);
+        consumerWake.reset();
         return true;
     }
 
@@ -175,14 +174,14 @@ public:
     {
         std::lock_guard lock(m_state->mutex);
         return Stats{.count = m_state->m_count,
-            .bytes = m_state->queuedBytes,
+            .bytes = m_state->queuedBytes.saturated(),
             .producerWaiters = m_state->producerWaiters.size(),
-            .parkedBytes = m_state->parkedBytes};
+            .parkedBytes = m_state->parkedBytes.saturated()};
     }
 
-    // The item is dequeued before await_resume() moves out the result. If that final move throws,
-    // the item is not restored to the ring; use nothrow-move payloads when lossless delivery is
-    // required.
+    // The occupied slot is detached before either receive-side move. If a move throws, the item is
+    // not restored to the ring, but slot retirement, producer reconsideration and wake dispatch
+    // still complete. Use nothrow-move payloads when lossless delivery is required.
     auto recv() { return RecvAwaitable{m_state}; }
     auto send(
         T value, Poster producerPoster = {}, std::shared_ptr<SendCancelState> cancelState = nullptr)
@@ -289,6 +288,42 @@ private:
         std::size_t bytes = 0;
     };
 
+    // Exact base-2^word total; only the public statistic saturates.
+    struct ByteTotal
+    {
+        void add(std::size_t value) noexcept
+        {
+            auto previous = low;
+            low += value;
+            carry += (low < previous);
+        }
+
+        void sub(std::size_t value) noexcept
+        {
+            carry -= (low < value);
+            low -= value;
+        }
+
+        bool canAdd(std::size_t value, std::size_t limit) const noexcept
+        {
+            return carry == 0 && low <= limit && value <= limit - low;
+        }
+
+        std::size_t saturated() const noexcept
+        {
+            return carry != 0 ? std::numeric_limits<std::size_t>::max() : low;
+        }
+
+        void clear() noexcept
+        {
+            low = 0;
+            carry = 0;
+        }
+
+        std::size_t low = 0;
+        std::size_t carry = 0;
+    };
+
     struct State
     {
         using RingList = boost::intrusive::list<RingSlot>;
@@ -324,8 +359,7 @@ private:
 
         bool hasSpaceFor(std::size_t bytes) const
         {
-            return !freeSlots.empty() &&
-                   (maxBytes == 0 || (queuedBytes <= maxBytes && bytes <= maxBytes - queuedBytes));
+            return !freeSlots.empty() && (maxBytes == 0 || queuedBytes.canAdd(bytes, maxBytes));
         }
 
         bool canEverFit(std::size_t bytes) const { return maxBytes == 0 || bytes <= maxBytes; }
@@ -344,7 +378,7 @@ private:
                 throw;
             }
             slot.bytes = bytes;
-            queuedBytes += bytes;
+            queuedBytes.add(bytes);
             queuedSlots.push_back(slot);
             ++m_count;
         }
@@ -353,7 +387,7 @@ private:
         {
             auto& slot = queuedSlots.front();
             queuedSlots.pop_front();
-            queuedBytes -= slot.bytes;
+            queuedBytes.sub(slot.bytes);
             slot.bytes = 0;
             --m_count;
             return slot;
@@ -362,37 +396,45 @@ private:
         void linkProd(ProducerSlot& slot) noexcept
         {
             producerWaiters.push_back(slot);
-            constexpr auto max = std::numeric_limits<std::size_t>::max();
-            parkedBytes = slot.bytes > max - parkedBytes ? max : parkedBytes + slot.bytes;
+            parkedBytes.add(slot.bytes);
         }
 
         void unlinkProd(ProducerSlot& slot) noexcept;
 
-        void accountUnlinkedProducer(std::size_t bytes) noexcept
-        {
-            constexpr auto max = std::numeric_limits<std::size_t>::max();
-            if (parkedBytes != max)
-            {
-                parkedBytes -= bytes;
-                return;
-            }
-            parkedBytes = 0;
-            for (auto const& producer : producerWaiters)
-            {
-                parkedBytes =
-                    producer.bytes > max - parkedBytes ? max : parkedBytes + producer.bytes;
-            }
-        }
-
-        // Move fitting parked producers' items into freed slots before waking them. Strict FIFO:
-        // stops at the first head that still does not fit. Low-watermark hysteresis: when producers
-        // are parked, wait until at least capacity/8 slots are free before waking so a woken
-        // producer refills in one burst instead of ping-ponging on every single pop.
+        // Match waiting consumers first so a receiver cannot park behind a producer during slot
+        // retirement. Then move fitting producers into freed slots in FIFO order. Low-watermark
+        // hysteresis applies only to ring admission: wait for capacity/8 free slots before waking
+        // a refill burst. A throwing producer-to-consumer move rejects that producer and leaves the
+        // consumer parked for the next producer.
         void fulfillProducersLocked(WakeChain& wakes) noexcept
         {
             if (producerWaiters.empty())
             {
                 return;
+            }
+            while (!producerWaiters.empty() && !consumerWaiters.empty())
+            {
+                auto* producer = std::addressof(producerWaiters.front());
+                auto* consumer = std::addressof(consumerWaiters.front());
+                bool ok = true;
+                try
+                {
+                    consumer->value->emplace(std::move(producer->value->value()));
+                }
+                catch (...)
+                {
+                    ok = false;
+                }
+                *producer->ok = ok;
+                unlinkProd(*producer);
+                producer->record->phase = WaitRecord::Phase::Queued;
+                wakes.push(producer->record);
+                if (ok)
+                {
+                    consumerWaiters.pop_front();
+                    consumer->record->phase = WaitRecord::Phase::Queued;
+                    wakes.push(consumer->record);
+                }
             }
             std::size_t const wakeBatch = slots.size() < 16 ? 1 : (slots.size() / 8);
             if (freeSlots.size() < wakeBatch)
@@ -425,13 +467,13 @@ private:
         RingList freeSlots;
         RingList queuedSlots;
         std::size_t m_count = 0;
-        std::size_t queuedBytes = 0;
+        ByteTotal queuedBytes;
         bool closed = false;
         std::exception_ptr closeError;
 
         ProducerList producerWaiters;
         ConsumerList consumerWaiters;
-        std::size_t parkedBytes = 0;
+        ByteTotal parkedBytes;
 
         mutable std::mutex mutex;
     };
@@ -615,13 +657,11 @@ private:
             WakeChain wakes;
             WaitRecord selfRecord(m_state, handle, Poster{});
             RingSlot* retiredSlot = nullptr;
+            std::exception_ptr receiveError;
             {
                 std::lock_guard lock(m_state->mutex);
                 if (m_state->m_count != 0)
                 {
-                    // Keep the ring unchanged if this move throws. Once dequeued, the stable slot
-                    // is retired and recycled outside the mutex before any peer is dispatched.
-                    m_value.emplace(std::move(*m_state->queuedSlots.front().value));
                     retiredSlot = std::addressof(m_state->popFront());
                     selfRecord.phase = WaitRecord::Phase::Queued;
                     m_selfRecord = std::addressof(selfRecord);
@@ -640,6 +680,14 @@ private:
                     return true;
                 }
             }
+            try
+            {
+                m_value.emplace(std::move(*retiredSlot->value));
+            }
+            catch (...)
+            {
+                receiveError = std::current_exception();
+            }
             retiredSlot->value.reset();
             {
                 std::lock_guard lock(selfRecord.state->mutex);
@@ -657,6 +705,10 @@ private:
                     return true;
                 }
                 selfRecord.phase = WaitRecord::Phase::Resuming;
+            }
+            if (receiveError)
+            {
+                m_error = std::move(receiveError);
             }
             m_selfRecord = nullptr;
             return false;
@@ -803,6 +855,7 @@ private:
                 }
             }
             dispatchWake(consumerWake);
+            consumerWake.reset();
             {
                 std::lock_guard lock(selfRecord.state->mutex);
                 if (selfRecord.phase == WaitRecord::Phase::Cancelled)
@@ -846,7 +899,8 @@ private:
             }
 
             retiredSlots.swap(state->queuedSlots);
-            state->m_count = state->queuedBytes = 0;
+            state->m_count = 0;
+            state->queuedBytes.clear();
 
             while (!state->consumerWaiters.empty())
             {
@@ -887,7 +941,7 @@ void Channel<T>::State::unlinkProd(ProducerSlot& slot) noexcept
         return;
     }
     producerWaiters.erase(ProducerList::s_iterator_to(slot));
-    accountUnlinkedProducer(slot.bytes);
+    parkedBytes.sub(slot.bytes);
     slot.record->prodSlot = nullptr;
     if (auto token = slot.cancelState.lock())
     {
