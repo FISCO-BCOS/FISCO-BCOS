@@ -716,9 +716,7 @@ BOOST_AUTO_TEST_CASE(treeAttachFailureRollsBackBothIndexesAndRetries)
                 fixture.multiLayerStorage.pathTo(target), InvalidStorageFinalizationError);
             BOOST_REQUIRE(fixture.multiLayerStorage.contains(parent));
 
-            BOOST_CHECK_NO_THROW(fixture.multiLayerStorage.attach(target, parent, {}));
-            auto discarded = fixture.multiLayerStorage.discardBranch(parent);
-            BOOST_CHECK_EQUAL(discarded.size(), 2U);
+            BOOST_CHECK_NO_THROW(fixture.multiLayerStorage.discardLeaf(parent));
 
             fixture.multiLayerStorage.attach(parent, root, {});
             fixture.multiLayerStorage.attach(target, parent, {});

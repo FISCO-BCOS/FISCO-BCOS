@@ -22,9 +22,14 @@
 #include <bcos-rlp-protocol/BlockHeaderHash.h>
 #include <bcos-rlp-protocol/EthBlockHeader.h>
 #include <bcos-task/Task.h>
+#include <algorithm>
+#include <array>
 #include <limits>
 #include <optional>
+#include <ranges>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace bcos::scheduler_v1
 {
@@ -51,6 +56,16 @@ auto committedView(GlobalStateStorage& storage)
         return storage.forkCommitted();
     }
 }
+
+inline constexpr std::array<std::string_view, 7> kRollbackNumberKeyedTables{
+    ledger::SYS_NUMBER_2_HASH,
+    ledger::SYS_NUMBER_2_BLOCK_HEADER,
+    ledger::SYS_NUMBER_2_TXS,
+    ledger::SYS_BLOCK_NUMBER_2_NONCES,
+    ledger::SYS_NUMBER_2_WITHDRAWALS,
+    ledger::SYS_NUMBER_2_BLOBS,
+    ledger::SYS_ROLLBACK_JOURNAL,
+};
 
 template <class View>
 task::Task<protocol::BlockHeader::Ptr> readCanonicalHeader(View& view,
@@ -92,20 +107,15 @@ task::Task<bool> canonicalTipHasNoSurvivingSuccessor(View& view, bcos::protocol:
     {
         co_return true;
     }
-    auto successor = co_await ledger::getBlockHash(view, tip + 1, ledger::fromStorage);
-    if (successor)
-    {
-        co_return false;
-    }
     auto const key = std::to_string(tip + 1);
-    if (co_await storage2::existsOne(
-            view, executor_v1::StateKeyView{ledger::SYS_NUMBER_2_BLOCK_HEADER, key}))
+    std::vector<executor_v1::StateKey> keys;
+    keys.reserve(kRollbackNumberKeyedTables.size());
+    for (auto table : kRollbackNumberKeyedTables)
     {
-        co_return false;
+        keys.emplace_back(table, key);
     }
-    auto journalExists = co_await storage2::existsOne(
-        view, executor_v1::StateKeyView{ledger::SYS_ROLLBACK_JOURNAL, key});
-    co_return !journalExists;
+    auto rows = co_await storage2::readSome(view, keys);
+    co_return std::ranges::all_of(rows, [](auto const& row) { return !row; });
 }
 
 /// Resolve the active parent view for a block whose parent may be a pending candidate or the

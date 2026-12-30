@@ -1238,19 +1238,24 @@ BOOST_FIXTURE_TEST_CASE(versionedRollbackRejectsAlternateForkTarget, RBVersioned
         EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(
             scheduler, *executor, *blockFactory, nullptr, 4);
 
-        auto alternate = chain.hashes[1];
-        alternate[0] ^= 0x01;
-        storage::Entry alternateHash;
-        alternateHash.set(alternate.asBytes());
-        task::syncWait(storage2::writeOne(backendStorage,
-            StateKey{ledger::SYS_NUMBER_2_HASH, std::string("1")}, std::move(alternateHash)));
-        task::syncWait(storage2::writeOne(backendStorage,
-            StateKey{ledger::SYS_HASH_2_NUMBER, bcos::concepts::bytebuffer::toView(alternate)},
-            storage::Entry{"1"}));
+        auto alternateHeader = chain.headers.front();
+        ++alternateHeader.timestamp;
+        auto const alternateHash = bcos::protocol::ethHeaderHash(alternateHeader);
+        co_await RBWriteHeaderRow(backendStorage, *blockFactory, alternateHeader);
+        co_await RBWriteBlockHash(backendStorage, 1, alternateHash);
 
         auto const genBefore = versionedStorage.generation();
         auto const tipBefore = versionedStorage.finalizedTip();
-        BOOST_CHECK_THROW(co_await verifier.rollbackChain(versionedStorage, 1), RollbackRefused);
+        try
+        {
+            co_await verifier.rollbackChain(versionedStorage, 1);
+            BOOST_FAIL("alternate-fork rollback unexpectedly succeeded");
+        }
+        catch (RollbackRefused const& e)
+        {
+            std::string const message = e.what();
+            BOOST_CHECK(message.find("first removed header") != std::string::npos);
+        }
         BOOST_CHECK_EQUAL(versionedStorage.generation(), genBefore);
         BOOST_CHECK_EQUAL(versionedStorage.finalizedTip(), tipBefore);
         BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(200));
@@ -1299,6 +1304,53 @@ BOOST_FIXTURE_TEST_CASE(versionedBootstrapRejectsAlternatePersistedTip, RBVersio
         BOOST_REQUIRE(accepted.has_value());
         BOOST_CHECK(accepted->rootInitialized);
         BOOST_CHECK(accepted->root == chain.hashes[2]);
+    }());
+}
+
+BOOST_FIXTURE_TEST_CASE(versionedSuccessorRejectsEveryNumberKeyedRow, RBVersionedFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testRBSuccessorRows");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        for (auto table : kRollbackNumberKeyedTables)
+        {
+            RBVersionedFixture fixture;
+            RBChain chain;
+            co_await RBSetupTwoVersionedBlocks(fixture, scheduler, chain);
+            EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(scheduler,
+                *fixture.executor, *fixture.blockFactory,
+                std::make_shared<ledger::mpt::NoopCommitObserver>(), 4);
+            co_await RBWriteCurrentNumber(fixture.backendStorage, 1);
+            task::syncWait(storage2::removeOne(
+                fixture.backendStorage, StateKey{ledger::SYS_NUMBER_2_HASH, std::string("2")}));
+            task::syncWait(storage2::removeOne(fixture.backendStorage,
+                StateKey{ledger::SYS_NUMBER_2_BLOCK_HEADER, std::string("2")}));
+            task::syncWait(storage2::removeOne(
+                fixture.backendStorage, StateKey{ledger::SYS_ROLLBACK_JOURNAL, std::string("2")}));
+            co_await storage2::writeOne(fixture.backendStorage, StateKey{table, std::string("2")},
+                storage::Entry{"surviving"});
+
+            RBVersionedMultiLayerStorage freshTree{fixture.checkpointBackend};
+            auto preSnap = freshTree.finalizedViewSnapshot();
+            BOOST_REQUIRE(preSnap.has_value());
+            BOOST_CHECK_THROW(co_await verifier.rollbackChain(freshTree, 0), RollbackRefused);
+            auto postSnap = freshTree.finalizedViewSnapshot();
+            BOOST_REQUIRE(postSnap.has_value());
+            BOOST_CHECK(!postSnap->rootInitialized);
+            BOOST_CHECK_EQUAL(postSnap->generation, preSnap->generation);
+            auto parent = task::syncWait(scheduler_v1::viewAtParentSnapshot(
+                freshTree, *fixture.blockFactory, chain.hashes[1], 1));
+            BOOST_CHECK(!parent.has_value());
+            postSnap = freshTree.finalizedViewSnapshot();
+            BOOST_REQUIRE(postSnap.has_value());
+            BOOST_CHECK(!postSnap->rootInitialized);
+            BOOST_CHECK_EQUAL(postSnap->generation, preSnap->generation);
+            BOOST_CHECK_EQUAL(
+                co_await RBReadBalance(fixture.backendStorage, chain.recipient), u256(200));
+            BOOST_CHECK(rowInBackend(fixture.backendStorage, table, "2"));
+            auto view = freshTree.finalizedView();
+            BOOST_CHECK_EQUAL(co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage), 1);
+        }
     }());
 }
 
@@ -1420,19 +1472,30 @@ BOOST_FIXTURE_TEST_CASE(versionedRollbackMaxHeightRefusesMissingJournal, RBVersi
             scheduler, *executor, *blockFactory, nullptr, 1);
         constexpr auto kMax = std::numeric_limits<protocol::BlockNumber>::max();
 
-        auto parent = RBBaseHeader(kMax - 1, 1600000000, bcos::h256{}, kGasLimit, RBBaseFee);
+        auto parent = RBBaseHeader(kMax - 1, 1600000000, bcos::h256(1), kGasLimit, RBBaseFee);
         auto const parentHash = bcos::protocol::ethHeaderHash(parent);
         auto head = RBBaseHeader(kMax, 1600000001, parentHash, kGasLimit, RBBaseFee);
         auto const headHash = bcos::protocol::ethHeaderHash(head);
         co_await RBWriteBlockHash(backendStorage, kMax - 1, parentHash);
         co_await RBWriteBlockHash(backendStorage, kMax, headHash);
         co_await RBWriteCurrentNumber(backendStorage, kMax);
+        co_await RBWriteHeaderRow(backendStorage, *blockFactory, parent);
         co_await RBWriteHeaderRow(backendStorage, *blockFactory, head);
 
         RBVersionedMultiLayerStorage freshTree{checkpointBackend};
         auto preSnap = freshTree.finalizedViewSnapshot();
         BOOST_REQUIRE(preSnap.has_value());
-        BOOST_CHECK_THROW(co_await verifier.rollbackChain(freshTree, kMax - 1), RollbackRefused);
+        try
+        {
+            co_await verifier.rollbackChain(freshTree, kMax - 1);
+            BOOST_FAIL("maximum-height rollback unexpectedly succeeded");
+        }
+        catch (RollbackRefused const& e)
+        {
+            std::string const message = e.what();
+            BOOST_CHECK(message.find("rollback journal missing for block " +
+                                     std::to_string(kMax)) != std::string::npos);
+        }
         auto postSnap = freshTree.finalizedViewSnapshot();
         BOOST_REQUIRE(postSnap.has_value());
         BOOST_CHECK(!postSnap->rootInitialized);

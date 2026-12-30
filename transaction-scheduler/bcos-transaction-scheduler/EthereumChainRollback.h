@@ -36,7 +36,7 @@
  *    merged via mergeToBackends (FIFO) or rollbackFinalized (versioned): restore the oldest
  * journaled value of every touched row (lowest block first wins), restore the counters, set
  *    current_number = r, and delete the rolled-back blocks' number-keyed ledger rows
- *    (number->hash, hash->number, header, txs metadata, nonces, withdrawals, journal).
+ *    (number->hash, hash->number, header, txs metadata, nonces, withdrawals, blobs, journal).
  *    The hash->number rows MUST go: the Engine API newPayload idempotence check resolves
  *    a payload's number through them, and a stale row would answer VALID for a block the
  *    canonical chain no longer contains, wedging the CL sync at the ledger hole.
@@ -437,10 +437,10 @@ task::Task<RollbackResult> rollbackCommittedChain(GlobalStateStorage& globalStat
         }
     }
 
-    // Delete the rolled-back blocks' number-keyed ledger rows. The hash->number row goes
-    // too (read the hash first): the Engine API's newPayload idempotence check resolves a
-    // known payload through it and would otherwise report VALID for a block the canonical
-    // chain no longer contains.
+    // Delete every number-keyed row named by kRollbackNumberKeyedTables. The hash->number
+    // row goes too (read the hash first): the Engine API's newPayload idempotence check
+    // resolves a known payload through it and would otherwise report VALID for a block the
+    // canonical chain no longer contains.
     for (protocol::BlockNumber offset = 0; offset < depth; ++offset)
     {
         auto const block = firstRemoved + offset;
@@ -453,23 +453,10 @@ task::Task<RollbackResult> rollbackCommittedChain(GlobalStateStorage& globalStat
                 batch, executor_v1::StateKey{ledger::SYS_HASH_2_NUMBER,
                            std::string_view(hashBinary.data(), hashBinary.size())});
         }
-        co_await storage2::removeOne(
-            batch, executor_v1::StateKey{ledger::SYS_NUMBER_2_HASH, numberStr});
-        co_await storage2::removeOne(
-            batch, executor_v1::StateKey{ledger::SYS_NUMBER_2_BLOCK_HEADER, numberStr});
-        co_await storage2::removeOne(
-            batch, executor_v1::StateKey{ledger::SYS_NUMBER_2_TXS, numberStr});
-        co_await storage2::removeOne(
-            batch, executor_v1::StateKey{ledger::SYS_BLOCK_NUMBER_2_NONCES, numberStr});
-        co_await storage2::removeOne(
-            batch, executor_v1::StateKey{ledger::SYS_NUMBER_2_WITHDRAWALS, numberStr});
-        // Locally built blob blocks carry a sidecar row (EthEngineService's commit);
-        // leaving it behind would let engine_getBlobsV* serve the orphaned block's
-        // blobs for this height after the reorg.
-        co_await storage2::removeOne(
-            batch, executor_v1::StateKey{ledger::SYS_NUMBER_2_BLOBS, numberStr});
-        co_await storage2::removeOne(
-            batch, executor_v1::StateKey{ledger::SYS_ROLLBACK_JOURNAL, numberStr});
+        for (auto table : kRollbackNumberKeyedTables)
+        {
+            co_await storage2::removeOne(batch, executor_v1::StateKey{table, numberStr});
+        }
     }
 
     // The head itself.
