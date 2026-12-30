@@ -24,6 +24,7 @@ std::string generateTestData(int count)
         auto& localHasher = hasher.local();
         for (size_t i = range.begin(); i < range.end(); ++i)
         {
+            localHasher.reset();
             localHasher.update(i);
             std::span<char> view(&buffer[i * Hasher::HASH_SIZE], Hasher::HASH_SIZE);
             localHasher.final(view);

@@ -22,6 +22,7 @@
 #include <boost/algorithm/hex.hpp>
 #include <boost/test/unit_test.hpp>
 #include <boost/test/unit_test_suite.hpp>
+#include <algorithm>
 #include <iterator>
 #include <string>
 
@@ -108,6 +109,7 @@ BOOST_AUTO_TEST_CASE(dynamicRange)
     BOOST_CHECK_NO_THROW(hasher.final(hash));
 
     std::vector<char> hashVec;
+    hasher.reset();
     hasher.update(a);
     BOOST_CHECK_NO_THROW(hasher.final(hashVec));
 
@@ -178,6 +180,80 @@ BOOST_AUTO_TEST_CASE(finalFailurePreservesState)
     bcos::bytes expectedDigest;
     reference.final(expectedDigest);
     BOOST_CHECK_EQUAL(continuedDigest, expectedDigest);
+}
+
+BOOST_AUTO_TEST_CASE(reuseAfterFinalAndReset)
+{
+    openssl::OpenSSL_Keccak256_Hasher hasher;
+    std::string abc = "abc";
+
+    openssl::OpenSSL_Keccak256_Hasher reference;
+    reference.update(abc);
+    bcos::bytes expected;
+    reference.final(expected);
+
+    for (int i = 0; i < 3; ++i)
+    {
+        hasher.reset();
+        hasher.update(abc);
+        bcos::bytes digest;
+        hasher.final(digest);
+        BOOST_CHECK_EQUAL(digest, expected);
+    }
+
+    hasher.reset();
+    hasher.update("partial");
+    hasher.reset();
+    hasher.update(abc);
+    bcos::bytes afterReset;
+    hasher.final(afterReset);
+    BOOST_CHECK_EQUAL(afterReset, expected);
+
+    hasher.reset();
+    hasher.update(abc);
+    bcos::bytes snapshot;
+    hasher.digest(snapshot);
+    BOOST_CHECK_EQUAL(snapshot, expected);
+}
+
+BOOST_AUTO_TEST_CASE(shake256Hash)
+{
+    openssl::OpenSSL_SHAKE256_Hasher hasher;
+    std::string abc = "abc";
+    hasher.update(abc);
+    std::array<std::byte, 32> output;
+    hasher.final(output);
+
+    std::string actualHex;
+    boost::algorithm::hex_lower(reinterpret_cast<char const*>(output.data()),
+        reinterpret_cast<char const*>(output.data()) + output.size(),
+        std::back_inserter(actualHex));
+    BOOST_CHECK_EQUAL(
+        actualHex, "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739");
+}
+
+BOOST_AUTO_TEST_CASE(shake256VariableOutput)
+{
+    std::string abc = "abc";
+    openssl::OpenSSL_SHAKE256_Hasher hasher;
+    hasher.update(abc);
+    std::array<std::byte, 64> output;
+    hasher.final(output, 64);
+
+    std::string actualHex;
+    boost::algorithm::hex_lower(reinterpret_cast<char const*>(output.data()),
+        reinterpret_cast<char const*>(output.data()) + output.size(),
+        std::back_inserter(actualHex));
+    BOOST_CHECK_EQUAL(actualHex,
+        "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739"
+        "d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e4");
+
+    // The default 32-byte output is the prefix of the 64-byte XOF output.
+    hasher.reset();
+    hasher.update(abc);
+    std::array<std::byte, 32> shortOutput;
+    hasher.final(shortOutput);
+    BOOST_CHECK(std::equal(shortOutput.begin(), shortOutput.end(), output.begin()));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

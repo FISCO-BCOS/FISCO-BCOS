@@ -113,6 +113,7 @@ std::vector<bcos::h256> hashingPerf(
 
     for (size_t i = 0; i < _count; i++)
     {
+        hasher.reset();
         hasher.update(_inputData);
         hasher.final(result[i]);
     }

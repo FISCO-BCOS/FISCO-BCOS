@@ -107,7 +107,6 @@ inline std::string derivePayloadId(PayloadAttributes const& attrs, h256 const& p
 {
     using crypto::hasher::openssl::OpenSSL_SHA2_256_Hasher;
     OpenSSL_SHA2_256_Hasher hasher;
-    hasher.init();
 
     auto updateBytes = [&hasher](auto const* data, size_t size) {
         hasher.update(std::span<std::byte const>{reinterpret_cast<std::byte const*>(data), size});
