@@ -1,5 +1,7 @@
 #include "bcos-task/Channel.h"
 #include "bcos-task/Wait.h"
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/test/unit_test.hpp>
 #include <atomic>
 #include <chrono>
@@ -29,8 +31,8 @@ Task<void> sendIntWithFuture(Channel<int>& ch, int value, std::promise<bool>& ou
     out.set_value(co_await ch.send(value));
 }
 
-Task<void> sendIntWithPosterAndFuture(Channel<int>& ch, int value,
-    Channel<int>::Poster poster, std::promise<bool>& out)
+Task<void> sendIntWithPosterAndFuture(
+    Channel<int>& ch, int value, Channel<int>::Poster poster, std::promise<bool>& out)
 {
     out.set_value(co_await ch.send(value, std::move(poster)));
 }
@@ -391,15 +393,15 @@ BOOST_AUTO_TEST_CASE(cancelWakesAllProducersEvenWhenPosterThrows)
         channel.push(1);
         std::promise<bool> first;
         std::promise<bool> second;
-        Channel<int>::Poster producerPoster =
-            [throwFromPoster, &posterCalls](std::function<void()> wake) {
-                ++posterCalls;
-                if (throwFromPoster)
-                {
-                    throw std::runtime_error("poster failure");
-                }
-                wake();
-            };
+        Channel<int>::Poster producerPoster = [throwFromPoster, &posterCalls](
+                                                  std::function<void()> wake) {
+            ++posterCalls;
+            if (throwFromPoster)
+            {
+                throw std::runtime_error("poster failure");
+            }
+            wake();
+        };
         bcos::task::wait(sendIntWithPosterAndFuture(channel, 2, producerPoster, first));
         bcos::task::wait(sendIntWithPosterAndFuture(channel, 3, producerPoster, second));
         BOOST_CHECK_NO_THROW(channel.cancel());
@@ -1034,7 +1036,7 @@ BOOST_AUTO_TEST_CASE(recvFulfillItemMoveFailureKeepsPoppedItemAndDispatchesAllCo
         auto ra = ch.recv();
         try
         {
-            BOOST_CHECK(ra.await_suspend(std::noop_coroutine()));
+            BOOST_CHECK(!ra.await_suspend(std::noop_coroutine()));
             poppedTag = ra.await_resume().tag;
         }
         catch (...)
@@ -1140,6 +1142,269 @@ BOOST_AUTO_TEST_CASE(frameDestroyFulfillMoveFailureStillDispatchesCollectedWakes
     {
         BOOST_CHECK_EQUAL(results[i]->load(), 0);
     }
+}
+
+namespace
+{
+struct MovedFromReentrant
+{
+    using ChannelType = Channel<MovedFromReentrant>;
+
+    MovedFromReentrant(ChannelType* _channel, std::atomic<int>* _destroyed, int _tag)
+      : channel(_channel), destroyed(_destroyed), tag(_tag)
+    {}
+    MovedFromReentrant(MovedFromReentrant&&) noexcept = default;
+    MovedFromReentrant& operator=(MovedFromReentrant&&) noexcept = default;
+    MovedFromReentrant(const MovedFromReentrant&) = delete;
+    MovedFromReentrant& operator=(const MovedFromReentrant&) = delete;
+
+    ~MovedFromReentrant()
+    {
+        if (channel)
+        {
+            (void)channel->closed();
+        }
+        if (destroyed)
+        {
+            destroyed->fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    ChannelType* channel;
+    std::atomic<int>* destroyed;
+    int tag;
+};
+
+Task<void> sendMovedFromReentrant(
+    MovedFromReentrant::ChannelType& ch, MovedFromReentrant value, std::atomic<int>& result)
+{
+    result.store(co_await ch.send(std::move(value)) ? 1 : 0, std::memory_order_release);
+}
+
+Task<void> sendSizeResult(Channel<std::size_t>& ch, std::size_t value, std::atomic<int>& result)
+{
+    result.store(co_await ch.send(value) ? 1 : 0, std::memory_order_release);
+}
+
+Task<void> produceSequence(Channel<int>& ch, int count, std::atomic<int>& sent)
+{
+    for (int i = 0; i < count; ++i)
+    {
+        if (!co_await ch.send(i))
+        {
+            co_return;
+        }
+        sent.store(i + 1, std::memory_order_release);
+    }
+}
+
+Task<void> consumeSequence(
+    Channel<int>& ch, int count, std::atomic<int>& received, std::atomic<int>& mismatches)
+{
+    for (int i = 0; i < count; ++i)
+    {
+        if (co_await ch.recv() != i)
+        {
+            mismatches.fetch_add(1, std::memory_order_relaxed);
+        }
+        received.store(i + 1, std::memory_order_release);
+    }
+}
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(recvRetiresMovedFromPayloadOutsideMutexBeforeProducerRefill)
+{
+    MovedFromReentrant::ChannelType ch(inlinePoster(), 1);
+    std::atomic<int> destroyed{0};
+    MovedFromReentrant filler(&ch, &destroyed, 1);
+    BOOST_REQUIRE(ch.push(filler));
+    filler.channel = nullptr;
+    filler.destroyed = nullptr;
+
+    std::atomic<int> producerResult{99};
+    auto producer = sendMovedFromReentrant(ch, MovedFromReentrant(&ch, nullptr, 2), producerResult);
+    producer.start();
+    BOOST_REQUIRE_EQUAL(ch.stats().producerWaiters, 1U);
+
+    auto first = ch.recv();
+    (void)first.await_suspend(std::noop_coroutine());
+    BOOST_CHECK_EQUAL(destroyed.load(), 1);
+    BOOST_CHECK_EQUAL(producerResult.load(), 1);
+    BOOST_CHECK_EQUAL(first.await_resume().tag, 1);
+    BOOST_CHECK_EQUAL(ch.stats().count, 1U);
+
+    auto second = ch.recv();
+    (void)second.await_suspend(std::noop_coroutine());
+    BOOST_CHECK_EQUAL(second.await_resume().tag, 2);
+    BOOST_CHECK_EQUAL(ch.stats().count, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(pushMeasuresOutsideMutexForRing)
+{
+    Channel<int>* self = nullptr;
+    Channel<int> ch(
+        inlinePoster(), 1, 100, [&self](const int&) { return self->stats().count + 1; });
+    self = &ch;
+
+    BOOST_CHECK(ch.push(7));
+    BOOST_CHECK_EQUAL(syncWait(ch.recv()), 7);
+}
+
+BOOST_AUTO_TEST_CASE(pushMeasuresOutsideMutexForDirectHandoff)
+{
+    Channel<int>* self = nullptr;
+    Channel<int> ch(
+        inlinePoster(), 1, 100, [&self](const int&) { return self->stats().count + 1; });
+    self = &ch;
+    std::atomic<int> done{0};
+    int out = -1;
+    auto consumer = recvStoreValue(ch, out, done);
+    consumer.start();
+
+    BOOST_CHECK(ch.push(9));
+    BOOST_CHECK_EQUAL(done.load(), 1);
+    BOOST_CHECK_EQUAL(out, 9);
+}
+
+BOOST_AUTO_TEST_CASE(sendCancelStateRejectsOverlappingSendWithoutDisplacingFirst)
+{
+    Channel<int> ch(inlinePoster(), 1);
+    BOOST_REQUIRE(ch.push(1));
+    auto token = std::make_shared<Channel<int>::SendCancelState>();
+    std::atomic<int> resultA{99}, resultB{99};
+    std::optional<Task<void>> taskA, taskB;
+    taskA.emplace(sendStoreResult(ch, 2, nullptr, token, resultA));
+    taskB.emplace(sendStoreResult(ch, 3, nullptr, token, resultB));
+    taskA->start();
+    taskB->start();
+
+    BOOST_CHECK_EQUAL(resultA.load(), 99);
+    BOOST_CHECK_EQUAL(resultB.load(), 0);
+    BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 1U);
+    taskB.reset();
+    token->cancel();
+    BOOST_CHECK_EQUAL(resultA.load(), 0);
+    BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 0U);
+    BOOST_CHECK_EQUAL(syncWait(ch.recv()), 1);
+    BOOST_CHECK_EQUAL(ch.stats().count, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(sendCancelStateClearsCompletedRegistration)
+{
+    Channel<int> ch(inlinePoster(), 1);
+    BOOST_REQUIRE(ch.push(1));
+    auto token = std::make_shared<Channel<int>::SendCancelState>();
+    std::atomic<int> resultA{99}, resultB{99};
+    auto taskA = sendStoreResult(ch, 2, nullptr, token, resultA);
+    taskA.start();
+    BOOST_CHECK_EQUAL(syncWait(ch.recv()), 1);
+    BOOST_CHECK_EQUAL(resultA.load(), 1);
+
+    std::optional<Task<void>> taskB;
+    taskB.emplace(sendStoreResult(ch, 3, nullptr, token, resultB));
+    taskB->start();
+    BOOST_CHECK_EQUAL(resultB.load(), 99);
+    BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 1U);
+    taskB.reset();
+    BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 0U);
+    BOOST_CHECK_EQUAL(syncWait(ch.recv()), 2);
+}
+
+BOOST_AUTO_TEST_CASE(parkedBytesSaturateAndRemainCorrectAfterUnlink)
+{
+    constexpr auto max = std::numeric_limits<std::size_t>::max();
+    Channel<std::size_t> ch(inlinePoster(), 1, max, [](const std::size_t& value) { return value; });
+    BOOST_REQUIRE(ch.push(0));
+    std::atomic<int> resultA{99}, resultB{99};
+    std::optional<Task<void>> taskA, taskB;
+
+    taskA.emplace(sendSizeResult(ch, max, resultA));
+    taskB.emplace(sendSizeResult(ch, 1, resultB));
+    taskA->start();
+    taskB->start();
+    BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 2U);
+    BOOST_CHECK_EQUAL(ch.stats().parkedBytes, max);
+
+    taskB.reset();
+    BOOST_CHECK_EQUAL(ch.stats().parkedBytes, max);
+    taskA.reset();
+    BOOST_CHECK_EQUAL(ch.stats().parkedBytes, 0U);
+
+    taskA.emplace(sendSizeResult(ch, max, resultA));
+    taskB.emplace(sendSizeResult(ch, 1, resultB));
+    taskA->start();
+    taskB->start();
+    BOOST_CHECK_EQUAL(ch.stats().parkedBytes, max);
+    taskA.reset();
+    BOOST_CHECK_EQUAL(ch.stats().parkedBytes, 1U);
+    taskB.reset();
+    BOOST_CHECK_EQUAL(ch.stats().parkedBytes, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(inlineDirectHandoffLoopHasBoundedNativeStack)
+{
+    constexpr int count = 100000;
+    Channel<int> ch(inlinePoster(), 1);
+    std::atomic<int> sent{0}, received{0}, mismatches{0};
+    auto consumer = consumeSequence(ch, count, received, mismatches);
+    auto producer = produceSequence(ch, count, sent);
+    consumer.start();
+    producer.start();
+
+    BOOST_CHECK_EQUAL(sent.load(), count);
+    BOOST_CHECK_EQUAL(received.load(), count);
+    BOOST_CHECK_EQUAL(mismatches.load(), 0);
+}
+
+BOOST_AUTO_TEST_CASE(inlineProducerRefillLoopHasBoundedNativeStack)
+{
+    constexpr int count = 100000;
+    Channel<int> ch(inlinePoster(), 1);
+    std::atomic<int> sent{0}, received{0}, mismatches{0};
+    auto producer = produceSequence(ch, count, sent);
+    auto consumer = consumeSequence(ch, count, received, mismatches);
+    producer.start();
+    BOOST_REQUIRE_EQUAL(ch.stats().count, 1U);
+    BOOST_REQUIRE_EQUAL(ch.stats().producerWaiters, 1U);
+    consumer.start();
+
+    BOOST_CHECK_EQUAL(sent.load(), count);
+    BOOST_CHECK_EQUAL(received.load(), count);
+    BOOST_CHECK_EQUAL(mismatches.load(), 0);
+}
+
+BOOST_AUTO_TEST_CASE(asioDroppedWakesSettleConsumerAndProducer)
+{
+    auto consumerIO = std::make_unique<boost::asio::io_context>();
+    Channel<int> consumerCh(
+        [&consumerIO](std::function<void()> f) { boost::asio::post(*consumerIO, std::move(f)); },
+        1);
+    std::atomic<int> consumerDone{0};
+    int out = -1;
+    auto consumer = recvStoreValue(consumerCh, out, consumerDone);
+    consumer.start();
+    BOOST_REQUIRE(consumerCh.push(42));
+    consumerIO->stop();
+    consumerIO.reset();
+    BOOST_CHECK_EQUAL(consumerDone.load(), 1);
+    BOOST_CHECK_EQUAL(out, 42);
+    consumerCh.cancel();
+
+    auto producerIO = std::make_unique<boost::asio::io_context>();
+    Channel<int> producerCh(inlinePoster(), 1);
+    BOOST_REQUIRE(producerCh.push(1));
+    std::atomic<int> producerResult{99};
+    auto producer = sendStoreResult(
+        producerCh, 2,
+        [&producerIO](std::function<void()> f) { boost::asio::post(*producerIO, std::move(f)); },
+        nullptr, producerResult);
+    producer.start();
+    BOOST_REQUIRE_EQUAL(syncWait(producerCh.recv()), 1);
+    producerIO->stop();
+    producerIO.reset();
+    BOOST_CHECK_EQUAL(producerResult.load(), 1);
+    BOOST_CHECK_EQUAL(syncWait(producerCh.recv()), 2);
+    producerCh.cancel();
 }
 
 BOOST_AUTO_TEST_SUITE_END()
