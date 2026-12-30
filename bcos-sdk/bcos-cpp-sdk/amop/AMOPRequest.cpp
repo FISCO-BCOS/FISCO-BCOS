@@ -19,18 +19,7 @@
  */
 #include <bcos-cpp-sdk/amop/AMOPRequest.h>
 #include <boost/asio/detail/socket_ops.hpp>
-
-// check offset length overflow when decode message
-#define OFFSET_CHECK(offset, step, length)                                                  \
-    do                                                                                      \
-    {                                                                                       \
-        if (offset + step > length)                                                         \
-        {                                                                                   \
-            throw std::runtime_error("offset overflow, offset: " + std::to_string(offset) + \
-                                     ",step: " + std::to_string(step) +                     \
-                                     " ,length: " + std::to_string(length));                \
-        }                                                                                   \
-    } while (0)
+#include <boost/endian/conversion.hpp>
 
 using namespace bcos;
 using namespace bcos::protocol;
@@ -67,34 +56,15 @@ int64_t AMOPRequest::decode(bcos::bytesConstRef _data)
         return -1;
     }
 
-    try
-    {
-        std::size_t length = _data.size();
-        std::size_t offset = 0;
-        // decode version
-        auto versionLen = sizeof(m_version) / sizeof(uint8_t);
-        OFFSET_CHECK(offset, versionLen, length);
-        offset += versionLen;
-        m_version =
-            boost::asio::detail::socket_ops::network_to_host_long(*((uint32_t*)_data.data()));
-
-        // decode topicLength
-        OFFSET_CHECK(offset, 2, length);
-        uint16_t topicLen = boost::asio::detail::socket_ops::network_to_host_short(
-            *((uint16_t*)(_data.data() + versionLen)));
-        offset += 2;
-
-        // decode topic
-        OFFSET_CHECK(offset, topicLen, length);
-        m_topic = std::string(_data.data() + offset, _data.data() + offset + topicLen);
-        offset += topicLen;
-
-        // decode data
-        m_data = _data.getCroppedData(offset);
-        return _data.size();
-    }
-    catch (const std::string&)
+    const auto topicLen = boost::endian::load_big_u16(_data.data() + sizeof(uint32_t));
+    if (topicLen > _data.size() - MESSAGE_MIN_LENGTH)
     {
         return -1;
     }
+
+    m_version = boost::endian::load_big_u32(_data.data());
+    const auto* topic = _data.data() + MESSAGE_MIN_LENGTH;
+    m_topic.assign(topic, topic + topicLen);
+    m_data = _data.getCroppedData(MESSAGE_MIN_LENGTH + topicLen);
+    return static_cast<int64_t>(_data.size());
 }

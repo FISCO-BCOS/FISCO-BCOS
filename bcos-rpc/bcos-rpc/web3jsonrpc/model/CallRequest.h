@@ -66,11 +66,11 @@ struct CallRequest
         std::optional<bcos::storage::Entry> const& entry);
 
     /// @param pendingNonce the sender's committed nonce, already awaited by the caller
-    ///        (EthEndpoint::call). Passing it in keeps this function synchronous and noexcept:
+    ///        (EthEndpoint::call). Passing it in keeps this function synchronous:
     ///        the scheduler read must not block the RPC handler thread.
     bcos::protocol::Transaction::Ptr takeToTransaction(
         bcos::protocol::TransactionFactory::Ptr const&, std::optional<std::string> pendingNonce,
-        std::optional<uint64_t> chainBlockGasLimit = std::nullopt) noexcept;
+        std::optional<uint64_t> chainBlockGasLimit = std::nullopt);
 };
 [[maybe_unused]] std::tuple<bool, CallRequest> decodeCallRequest(Json::Value const& _root);
 }  // namespace bcos::rpc

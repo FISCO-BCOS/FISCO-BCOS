@@ -233,6 +233,12 @@ public:
         CompactInteger size{0u};
         *this >> size;
 
+        const auto remaining = static_cast<uint64_t>(m_span.size() - m_currentIndex);
+        if (size > CompactInteger(remaining))
+        {
+            BOOST_THROW_EXCEPTION(ScaleDecodeException()
+                                  << errinfo_comment("exception for NOT_ENOUGH_DATA: vector size"));
+        }
         auto item_count = size.convert_to<size_type>();
         std::vector<mutableT> vec;
         try
@@ -282,6 +288,12 @@ public:
         CompactInteger size{0u};
         *this >> size;
 
+        const auto remaining = static_cast<uint64_t>(m_span.size() - m_currentIndex);
+        if (size > CompactInteger(remaining))
+        {
+            BOOST_THROW_EXCEPTION(ScaleDecodeException()
+                                  << errinfo_comment("exception for NOT_ENOUGH_DATA: map size"));
+        }
         auto item_count = size.convert_to<size_type>();
         std::map<mutableT, mutableF> map;
         for (size_type i = 0u; i < item_count; ++i)
@@ -311,6 +323,12 @@ public:
         CompactInteger size{0u};
         *this >> size;
 
+        const auto remaining = static_cast<uint64_t>(m_span.size() - m_currentIndex);
+        if (size > CompactInteger(remaining))
+        {
+            BOOST_THROW_EXCEPTION(ScaleDecodeException()
+                                  << errinfo_comment("exception for NOT_ENOUGH_DATA: list size"));
+        }
         auto item_count = size.convert_to<size_type>();
 
         std::list<T> lst;

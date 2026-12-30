@@ -63,7 +63,7 @@ std::optional<std::string> CallRequest::nonceFromPendingEntry(
 
 bcos::protocol::Transaction::Ptr CallRequest::takeToTransaction(
     bcos::protocol::TransactionFactory::Ptr const& factory, std::optional<std::string> pendingNonce,
-    std::optional<uint64_t> chainBlockGasLimit) noexcept
+    std::optional<uint64_t> chainBlockGasLimit)
 {
     uint64_t gasLimit = gas.value_or(0);
     // eth_estimateGas omits gas; validation rejects gasLimit==0 ("intrinsic gas too low").
@@ -81,7 +81,7 @@ bcos::protocol::Transaction::Ptr CallRequest::takeToTransaction(
     {
         gasLimit = *chainBlockGasLimit;
     }
-    // The request is consumed by this call (noexcept, single use), so move the optional
+    // The request is consumed by this call (single use), so move the optional
     // strings out rather than copying them through value_or.
     auto tx = factory->createTransaction(1, std::move(this->to), std::move(this->data),
         pendingNonce.value_or(std::string{}), 0, {}, {}, 0, "",

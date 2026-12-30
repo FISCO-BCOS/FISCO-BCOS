@@ -1084,6 +1084,44 @@ BOOST_AUTO_TEST_CASE(updateTest)
     }
 }
 
+BOOST_AUTO_TEST_CASE(updateExistingRowAfterAppendColumnsTest)
+{
+    auto callAddress = tableTestAddress;
+    bcos::protocol::BlockNumber number = 1;
+    creatTable(number++, "t_test", "id", {"item_name", "item_id"}, callAddress);
+
+    // Insert rows before appendColumns so stored vectors only have 2 columns.
+    BOOST_CHECK(insert(number++, "1", {"n1", "id1"}, callAddress)->data().toBytes() ==
+                codec->encode(int32_t(1)));
+    BOOST_CHECK(insert(number++, "2", {"n2", "id2"}, callAddress)->data().toBytes() ==
+                codec->encode(int32_t(1)));
+
+    // Append two new columns (indices 2 and 3).
+    appendColumns(number++, "t_test", {"v1", "v2"});
+
+    // Updating the newly appended column on an existing row by key must resize safely.
+    {
+        UpdateFieldTuple updateField = {"v2", "val2"};
+        auto r = updateByKey(number++, "1", {updateField}, callAddress);
+        BOOST_CHECK(r->data().toBytes() == codec->encode(int32_t(1)));
+        auto sel = selectByKey(number++, "1", callAddress);
+        EntryTuple expected = {"1", {"n1", "id1", "", "val2"}};
+        BOOST_CHECK(sel->data().toBytes() == codec->encode(expected));
+    }
+
+    // Updating the newly appended column on an existing row by condition must resize safely.
+    {
+        ConditionTuple cond = {0, "1"};
+        LimitTuple limit = {0, 10};
+        UpdateFieldTuple updateField = {"v2", "condVal2"};
+        auto r = updateByCondition(number++, {cond}, limit, {updateField}, callAddress);
+        BOOST_CHECK(r->data().toBytes() == codec->encode(int32_t(1)));
+        auto sel = selectByKey(number++, "2", callAddress);
+        EntryTuple expected = {"2", {"n2", "id2", "", "condVal2"}};
+        BOOST_CHECK(sel->data().toBytes() == codec->encode(expected));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(removeTest)
 {
     auto callAddress = tableTestAddress;

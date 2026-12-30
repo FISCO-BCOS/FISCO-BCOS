@@ -411,6 +411,8 @@ private:
     size_t getOffset();
     // check if offset valid and std::length_error will be throw
     void validOffset(std::size_t _offset);
+    void validRange(std::size_t _offset, std::size_t _length);
+    std::size_t resolveDynamicOffset(std::size_t _baseOffset, u256 const& _relOffset);
 
     template <class T>
     std::string toString(const T& _t)
@@ -452,7 +454,7 @@ private:
         {
             u256 dynamicOffset;
             deserialize(dynamicOffset, offset);
-            _offset = static_cast<std::size_t>(dynamicOffset);
+            _offset = resolveDynamicOffset(0, dynamicOffset);
         }
 
         deserialize(_t, _offset);
@@ -600,21 +602,23 @@ bytes ContractABICodec::serialise(const std::tuple<T...>& _in)
 template <class T, std::size_t N>
 void ContractABICodec::deserialize(std::array<T, N>& _out, std::size_t _offset)
 {
+    constexpr std::size_t stride = Offset<T>::value * MAX_BYTE_LENGTH;
+    static_assert(stride > 0);
+    if (_offset > data.size() || N > (data.size() - _offset) / stride)
+    {
+        validOffset(data.size());
+    }
     for (std::size_t u = 0; u < N; ++u)
     {
-        auto thisOffset = _offset;
+        std::size_t thisOffset = _offset + u * stride;
 
         if (ABIDynamicType<
                 typename std::remove_const<typename std::remove_reference<T>::type>::type>::value)
         {  // dynamic type
             // N element offset
-            u256 length;
-            deserialize(length, _offset + u * Offset<T>::value * MAX_BYTE_LENGTH);
-            thisOffset = thisOffset + static_cast<std::size_t>(length);
-        }
-        else
-        {
-            thisOffset = _offset + u * Offset<T>::value * MAX_BYTE_LENGTH;
+            u256 elementOffset;
+            deserialize(elementOffset, thisOffset);
+            thisOffset = resolveDynamicOffset(_offset, elementOffset);
         }
         deserialize(_out[u], thisOffset);
     }
@@ -627,22 +631,26 @@ void ContractABICodec::deserialize(std::vector<T>& _out, std::size_t _offset)
     // vector length
     deserialize(length, _offset);
     _offset += MAX_BYTE_LENGTH;
-    _out.resize(static_cast<std::size_t>(length));
-
-    for (std::size_t u = 0; u < static_cast<std::size_t>(length); ++u)
+    // Validate the complete element head before narrowing the count or allocating.
+    constexpr std::size_t stride = Offset<T>::value * MAX_BYTE_LENGTH;
+    static_assert(stride > 0);
+    if (_offset > data.size() || length > u256((data.size() - _offset) / stride))
     {
-        std::size_t thisOffset = _offset;
+        validOffset(data.size());
+    }
+    const auto elementCount = static_cast<std::size_t>(length);
+    _out.resize(elementCount);
+
+    for (std::size_t u = 0; u < elementCount; ++u)
+    {
+        std::size_t thisOffset = _offset + u * stride;
 
         if (ABIDynamicType<T>::value)
         {  // dynamic type
             // N element offset
             u256 thisEleOffset;
-            deserialize(thisEleOffset, _offset + u * Offset<T>::value * MAX_BYTE_LENGTH);
-            thisOffset += static_cast<std::size_t>(thisEleOffset);
-        }
-        else
-        {
-            thisOffset = _offset + u * Offset<T>::value * MAX_BYTE_LENGTH;
+            deserialize(thisEleOffset, thisOffset);
+            thisOffset = resolveDynamicOffset(_offset, thisEleOffset);
         }
         deserialize(_out[u], thisOffset);
     }
@@ -660,7 +668,7 @@ void ContractABICodec::deserialize(std::tuple<T...>& _out, std::size_t _offset)
             // dynamic
             u256 dynamicOffset;
             deserialize(dynamicOffset, _offset + tupleOffset);
-            localOffset = _offset + static_cast<std::size_t>(dynamicOffset);
+            localOffset = resolveDynamicOffset(_offset, dynamicOffset);
             deserialize(_tupleItem, localOffset);
         }
         else

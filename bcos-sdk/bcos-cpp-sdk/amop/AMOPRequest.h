@@ -34,7 +34,7 @@ public:
 
     // topic field length
     const static size_t TOPIC_MAX_LENGTH = 65535;
-    const static size_t MESSAGE_MIN_LENGTH = 2;
+    const static size_t MESSAGE_MIN_LENGTH = sizeof(uint32_t) + sizeof(uint16_t);
 
 
     std::string topic() const { return m_topic; }

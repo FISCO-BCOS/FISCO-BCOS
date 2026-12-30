@@ -24,7 +24,9 @@
 #include "bcos-gateway/libnetwork/Common.h"
 #include "bcos-utilities/LogStream.h"
 #include "bcos-utilities/ZstdCompress.h"
+#include <boost/endian/conversion.hpp>
 #include <boost/exception/diagnostic_information.hpp>
+#include <limits>
 #include <utility>
 
 // same log tag as the former libp2p message implementation
@@ -107,94 +109,114 @@ bool P2PMessageOptions::encode(bytes& _buffer) const
 ///       dst nodeIDs       : bytes
 int32_t P2PMessageOptions::decode(const bytesConstRef& _buffer)
 {
-    int32_t offset = 0;
-    std::size_t length = _buffer.size();
+    std::size_t offset = 0;
+    const std::size_t length = _buffer.size();
 
-    try
+    if (length < OPTIONS_MIN_LENGTH)
     {
-        checkOffset((offset + OPTIONS_MIN_LENGTH), length);
-
-        // groupID length
-        uint16_t groupIDLength =
-            boost::asio::detail::socket_ops::network_to_host_short(*((uint16_t*)&_buffer[offset]));
-        offset += 2;
-
-        // FIB-67: validate groupID length against protocol maximum
-        if (groupIDLength > MAX_GROUPID_LENGTH)
-        {
-            P2PMSG_LOG(ERROR) << LOG_DESC("decode: groupID length overflow")
-                              << LOG_KV("groupIDLength", groupIDLength);
-            return MessageDecodeStatus::MESSAGE_ERROR;
-        }
-
-        // groupID
-        if (groupIDLength > 0)
-        {
-            checkOffset(offset + groupIDLength, length);
-            m_groupID.assign(&_buffer[offset], &_buffer[offset] + groupIDLength);
-            offset += groupIDLength;
-        }
-
-        // nodeID length
-        checkOffset(offset + 2, length);
-        uint16_t nodeIDLength =
-            boost::asio::detail::socket_ops::network_to_host_short(*((uint16_t*)&_buffer[offset]));
-        offset += 2;
-
-        // FIB-67: validate nodeID length against protocol maximum
-        if (nodeIDLength > MAX_NODEID_LENGTH) [[unlikely]]
-        {
-            P2PMSG_LOG(ERROR) << LOG_DESC("decode: nodeID length overflow")
-                              << LOG_KV("nodeIDLength", nodeIDLength);
-            return MessageDecodeStatus::MESSAGE_ERROR;
-        }
-
-        checkOffset(offset + nodeIDLength, length);
-        m_srcNodeID.clear();
-        m_srcNodeID.insert(
-            m_srcNodeID.begin(), (byte*)&_buffer[offset], (byte*)&_buffer[offset] + nodeIDLength);
-        offset += nodeIDLength;
-
-        checkOffset(offset + 1, length);
-        // dstNodeCount
-        uint8_t dstNodeCount = *((uint8_t*)&_buffer[offset]);
-        offset += 1;
-
-        // FIB-67: validate dstNodeCount against protocol maximum
-        if (dstNodeCount > MAX_DST_NODEID_COUNT) [[unlikely]]
-        {
-            P2PMSG_LOG(ERROR) << LOG_DESC("decode: dstNodeID count overflow")
-                              << LOG_KV("dstNodeCount", dstNodeCount);
-            return MessageDecodeStatus::MESSAGE_ERROR;
-        }
-
-        checkOffset(offset + (static_cast<size_t>(dstNodeCount) * nodeIDLength), length);
-        // dstNodeIDs
-        m_dstNodeIDs.reserve(dstNodeCount);
-        for (size_t i = 0; i < dstNodeCount; i++)
-        {
-            m_dstNodeIDs.emplace_back(
-                (byte*)&_buffer[offset], (byte*)&_buffer[offset] + nodeIDLength);
-            offset += nodeIDLength;
-        }
-
-        checkOffset(offset + 2, length);
-
-        uint16_t moduleID =
-            boost::asio::detail::socket_ops::network_to_host_short(*((uint16_t*)&_buffer[offset]));
-        offset += 2;
-
-        m_moduleID = moduleID;
-    }
-    catch (const std::exception& e)
-    {
-        P2PMSG_LOG(ERROR) << LOG_DESC("decode message error")
-                          << LOG_KV("e", boost::diagnostic_information(e));
-        // invalid packet?
         return MessageDecodeStatus::MESSAGE_ERROR;
     }
 
-    return offset;
+    // groupID length
+    const uint16_t groupIDLength = boost::endian::load_big_u16(_buffer.data() + offset);
+    offset += 2;
+
+    // FIB-67: validate groupID length against protocol maximum
+    if (groupIDLength > MAX_GROUPID_LENGTH || groupIDLength > length - offset) [[unlikely]]
+    {
+        P2PMSG_LOG(ERROR) << LOG_DESC("decode: groupID length overflow")
+                          << LOG_KV("groupIDLength", groupIDLength);
+        return MessageDecodeStatus::MESSAGE_ERROR;
+    }
+
+    // groupID
+    if (groupIDLength > 0)
+    {
+        m_groupID.assign(reinterpret_cast<const char*>(_buffer.data() + offset), groupIDLength);
+        offset += groupIDLength;
+    }
+    else
+    {
+        m_groupID.clear();
+    }
+
+    // nodeID length
+    if (length - offset < 2)
+    {
+        return MessageDecodeStatus::MESSAGE_ERROR;
+    }
+    const uint16_t nodeIDLength = boost::endian::load_big_u16(_buffer.data() + offset);
+    offset += 2;
+
+    // FIB-67: validate nodeID length against protocol maximum
+    if (nodeIDLength > MAX_NODEID_LENGTH || nodeIDLength > length - offset) [[unlikely]]
+    {
+        P2PMSG_LOG(ERROR) << LOG_DESC("decode: nodeID length overflow")
+                          << LOG_KV("nodeIDLength", nodeIDLength);
+        return MessageDecodeStatus::MESSAGE_ERROR;
+    }
+
+    if (nodeIDLength > 0)
+    {
+        m_srcNodeID.assign(_buffer.data() + offset, _buffer.data() + offset + nodeIDLength);
+        offset += nodeIDLength;
+    }
+    else
+    {
+        m_srcNodeID.clear();
+    }
+
+    if (length - offset < 1)
+    {
+        return MessageDecodeStatus::MESSAGE_ERROR;
+    }
+    // dstNodeCount
+    const uint8_t dstNodeCount = *(_buffer.data() + offset);
+    offset += 1;
+
+    // FIB-67: validate dstNodeCount against protocol maximum
+    if (dstNodeCount > MAX_DST_NODEID_COUNT) [[unlikely]]
+    {
+        P2PMSG_LOG(ERROR) << LOG_DESC("decode: dstNodeID count overflow")
+                          << LOG_KV("dstNodeCount", dstNodeCount);
+        return MessageDecodeStatus::MESSAGE_ERROR;
+    }
+
+    const std::size_t dstTotalBytes =
+        static_cast<std::size_t>(dstNodeCount) * static_cast<std::size_t>(nodeIDLength);
+    if (dstTotalBytes > length - offset)
+    {
+        return MessageDecodeStatus::MESSAGE_ERROR;
+    }
+    // dstNodeIDs
+    m_dstNodeIDs.clear();
+    m_dstNodeIDs.reserve(dstNodeCount);
+    for (size_t i = 0; i < dstNodeCount; i++)
+    {
+        if (nodeIDLength > 0)
+        {
+            m_dstNodeIDs.emplace_back(
+                _buffer.data() + offset, _buffer.data() + offset + nodeIDLength);
+            offset += nodeIDLength;
+        }
+        else
+        {
+            m_dstNodeIDs.emplace_back();
+        }
+    }
+
+    if (length - offset < 2)
+    {
+        return MessageDecodeStatus::MESSAGE_ERROR;
+    }
+    m_moduleID = boost::endian::load_big_u16(_buffer.data() + offset);
+    offset += 2;
+
+    if (offset > static_cast<std::size_t>(std::numeric_limits<int32_t>::max())) [[unlikely]]
+    {
+        return MessageDecodeStatus::MESSAGE_ERROR;
+    }
+    return static_cast<int32_t>(offset);
 }
 
 bool Message::encodeHeader(bytes& _buffer) const
@@ -321,14 +343,18 @@ bool Message::tryToCompressPayload(bytes& compressData) const
 
 int32_t Message::decodeHeader(const bytesConstRef& _buffer)
 {
-    int32_t offset = 0;
+    if (_buffer.size() < MESSAGE_HEADER_LENGTH)
+    {
+        return MessageDecodeStatus::MESSAGE_INCOMPLETE;
+    }
+
+    std::size_t offset = 0;
 
     // length field
-    m_length =
-        boost::asio::detail::socket_ops::network_to_host_long(*((uint32_t*)&_buffer[offset]));
+    m_length = boost::endian::load_big_u32(_buffer.data() + offset);
     offset += 4;
 
-    // FIB-66: reject frames where length is less than header size
+    // FIB-66: reject frames where length is less than header size or exceeds max frame size
     if (m_length < MESSAGE_HEADER_LENGTH) [[unlikely]]
     {
         P2PMSG_LOG(WARNING) << LOG_DESC("Invalid frame: length less than header")
@@ -336,10 +362,15 @@ int32_t Message::decodeHeader(const bytesConstRef& _buffer)
                             << LOG_KV("headerLen", MESSAGE_HEADER_LENGTH);
         return MessageDecodeStatus::MESSAGE_ERROR;
     }
+    if (m_length > MAX_MESSAGE_LENGTH) [[unlikely]]
+    {
+        P2PMSG_LOG(WARNING) << LOG_DESC("Illegal p2p message packet") << LOG_KV("length", m_length)
+                            << LOG_KV("maxLen", MAX_MESSAGE_LENGTH);
+        return MessageDecodeStatus::MESSAGE_ERROR;
+    }
 
     // version
-    m_version =
-        boost::asio::detail::socket_ops::network_to_host_short(*((uint16_t*)&_buffer[offset]));
+    m_version = boost::endian::load_big_u16(_buffer.data() + offset);
     offset += 2;
 
     // FIB-66: validate version range
@@ -351,24 +382,31 @@ int32_t Message::decodeHeader(const bytesConstRef& _buffer)
     }
 
     // packetType
-    m_packetType =
-        boost::asio::detail::socket_ops::network_to_host_short(*((uint16_t*)&_buffer[offset]));
+    m_packetType = boost::endian::load_big_u16(_buffer.data() + offset);
     offset += 2;
 
     // seq
-    m_seq = boost::asio::detail::socket_ops::network_to_host_long(*((uint32_t*)&_buffer[offset]));
+    m_seq = boost::endian::load_big_u32(_buffer.data() + offset);
     offset += 4;
 
     // ext
-    m_ext = boost::asio::detail::socket_ops::network_to_host_short(*((uint16_t*)&_buffer[offset]));
+    m_ext = boost::endian::load_big_u16(_buffer.data() + offset);
     offset += 2;
 
     if (m_version <= (uint16_t)(bcos::protocol::ProtocolVersion::V0))
     {
-        return offset;
+        return static_cast<int32_t>(offset);
     }
 
-    // extended header: ttl + srcP2PNodeID + dstP2PNodeID (version > V0)
+    // extended header: ttl(2) + srcP2PNodeIDLen(2) + dstP2PNodeIDLen(2) (version > V0)
+    constexpr std::size_t EXTENDED_HEADER_MIN_LENGTH = MESSAGE_HEADER_LENGTH + 6;
+    if (m_length < EXTENDED_HEADER_MIN_LENGTH) [[unlikely]]
+    {
+        P2PMSG_LOG(WARNING) << LOG_DESC("Invalid frame: length less than extended header")
+                            << LOG_KV("length", m_length)
+                            << LOG_KV("minLen", EXTENDED_HEADER_MIN_LENGTH);
+        return MessageDecodeStatus::MESSAGE_ERROR;
+    }
 
     // The packet was not fully received by the network.
     if (_buffer.size() < m_length)
@@ -376,35 +414,59 @@ int32_t Message::decodeHeader(const bytesConstRef& _buffer)
         return MessageDecodeStatus::MESSAGE_INCOMPLETE;
     }
 
-    auto length = static_cast<int32_t>(_buffer.size());
+    const std::size_t frameLength = static_cast<std::size_t>(m_length);
     // decode ttl
-    checkOffset(offset + 2, length);
-    m_ttl = boost::asio::detail::socket_ops::network_to_host_short(*((uint16_t*)&_buffer[offset]));
-
+    if (frameLength - offset < 2)
+    {
+        return MessageDecodeStatus::MESSAGE_ERROR;
+    }
+    m_ttl = static_cast<int16_t>(boost::endian::load_big_u16(_buffer.data() + offset));
     offset += 2;
-    checkOffset(offset + 2, length);
+
     // decode srcP2PNodeID, the length of srcP2PNodeID is 2-bytes
-    uint16_t srcP2PNodeIDLen =
-        boost::asio::detail::socket_ops::network_to_host_short(*((uint16_t*)&_buffer[offset]));
-
+    if (frameLength - offset < 2)
+    {
+        return MessageDecodeStatus::MESSAGE_ERROR;
+    }
+    const uint16_t srcP2PNodeIDLen = boost::endian::load_big_u16(_buffer.data() + offset);
     offset += 2;
-    checkOffset(offset + srcP2PNodeIDLen, length);
+    if (srcP2PNodeIDLen > frameLength - offset)
+    {
+        return MessageDecodeStatus::MESSAGE_ERROR;
+    }
     if (srcP2PNodeIDLen > 0)
     {
-        m_srcP2PNodeID.assign(&_buffer[offset], &_buffer[offset] + srcP2PNodeIDLen);
+        m_srcP2PNodeID.assign(
+            reinterpret_cast<const char*>(_buffer.data() + offset), srcP2PNodeIDLen);
+        offset += srcP2PNodeIDLen;
     }
-    offset += srcP2PNodeIDLen;
+    else
+    {
+        m_srcP2PNodeID.clear();
+    }
+
     // decode dstP2PNodeID, the length of dstP2PNodeID is 2-bytes
-    uint16_t dstP2PNodeIDLen =
-        boost::asio::detail::socket_ops::network_to_host_short(*((uint16_t*)&_buffer[offset]));
+    if (frameLength - offset < 2)
+    {
+        return MessageDecodeStatus::MESSAGE_ERROR;
+    }
+    const uint16_t dstP2PNodeIDLen = boost::endian::load_big_u16(_buffer.data() + offset);
     offset += 2;
-    checkOffset(offset + dstP2PNodeIDLen, length);
+    if (dstP2PNodeIDLen > frameLength - offset)
+    {
+        return MessageDecodeStatus::MESSAGE_ERROR;
+    }
     if (dstP2PNodeIDLen > 0)
     {
-        m_dstP2PNodeID.assign(&_buffer[offset], &_buffer[offset] + dstP2PNodeIDLen);
+        m_dstP2PNodeID.assign(
+            reinterpret_cast<const char*>(_buffer.data() + offset), dstP2PNodeIDLen);
+        offset += dstP2PNodeIDLen;
     }
-    offset += dstP2PNodeIDLen;
-    return offset;
+    else
+    {
+        m_dstP2PNodeID.clear();
+    }
+    return static_cast<int32_t>(offset);
 }
 
 int32_t Message::decode(const bytesConstRef& _buffer)
@@ -438,8 +500,8 @@ int32_t Message::decode(const bytesConstRef& _buffer)
     }
     if (hasOptions())
     {
-        // encode options
-        auto optionsOffset = m_options.decode(_buffer.getCroppedData(offset));
+        // decode options strictly within this frame's length boundary
+        auto optionsOffset = m_options.decode(_buffer.getCroppedData(offset, m_length - offset));
         if (optionsOffset < 0)
         {
             return MessageDecodeStatus::MESSAGE_ERROR;

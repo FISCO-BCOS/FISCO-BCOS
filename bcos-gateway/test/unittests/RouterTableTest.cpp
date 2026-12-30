@@ -10,6 +10,7 @@
 
 #include <bcos-gateway/libp2p/router/RouterTableImpl.h>
 #include <boost/test/unit_test.hpp>
+#include <limits>
 #include <memory>
 
 using namespace bcos::gateway;
@@ -106,6 +107,39 @@ BOOST_AUTO_TEST_CASE(factoryBuildsFromEncoded)
     auto built = factory.createRouterTable(bcos::ref(encoded));
     BOOST_REQUIRE(built);
     BOOST_CHECK_EQUAL(built->routerEntries().size(), 1U);
+}
+
+BOOST_AUTO_TEST_CASE(rejectNegativeAndSpoofedRemoteDistances)
+{
+    RouterTable table;
+    table.setNodeID("self");
+    table.setUnreachableDistance(10);
+
+    std::set<std::string> unreachable;
+    // Establish a legitimate 2-hop route to nodeTarget via peerGood.
+    BOOST_CHECK(table.update(unreachable, "peerGood", makeEntry("nodeTarget", "peerGood", 1)));
+    BOOST_CHECK_EQUAL(table.getNextHop("nodeTarget"), "peerGood");
+
+    // Negative distance (including INT32_MIN) must be rejected and must not hijack routing.
+    BOOST_CHECK(!table.update(unreachable, "peerEvil", makeEntry("nodeTarget", "peerEvil", -1)));
+    BOOST_CHECK(!table.update(unreachable, "peerEvil",
+        makeEntry("nodeTarget", "peerEvil", std::numeric_limits<int32_t>::min())));
+    BOOST_CHECK_EQUAL(table.getNextHop("nodeTarget"), "peerGood");
+
+    // Remote peer advertising distance == 0 must be rejected (cannot forge direct link).
+    BOOST_CHECK(!table.update(unreachable, "peerEvil", makeEntry("nodeTarget", "peerEvil", 0)));
+    BOOST_CHECK_EQUAL(table.getNextHop("nodeTarget"), "peerGood");
+
+    // Local direct link (_generatedFrom == m_nodeID) with distance == 0 remains valid.
+    BOOST_CHECK(table.update(unreachable, "self", makeEntry("peerDirect", "", 0)));
+    BOOST_CHECK(table.getNextHop("peerDirect").empty());
+    BOOST_CHECK(table.getAllReachableNode().contains("peerDirect"));
+
+    // INT32_MAX distance saturates cleanly to unreachableDistance without signed overflow.
+    BOOST_CHECK(table.update(unreachable, "peerGood",
+        makeEntry("nodeFar", "peerGood", std::numeric_limits<int32_t>::max())));
+    BOOST_CHECK(!table.getAllReachableNode().contains("nodeFar"));
+    BOOST_CHECK(table.getNextHop("nodeFar").empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
