@@ -1152,6 +1152,19 @@ Task<void> receiveRetirementResult(RetirementPayload::ChannelType& ch, std::prom
     }
 }
 
+Task<void> sendRetirementResult(
+    RetirementPayload::ChannelType& ch, RetirementPayload value, std::promise<bool>& result)
+{
+    try
+    {
+        result.set_value(co_await ch.send(std::move(value)));
+    }
+    catch (...)
+    {
+        result.set_exception(std::current_exception());
+    }
+}
+
 struct PosterCopyProbe
 {
     PosterCopyProbe(Channel<int>** _channel, std::atomic<bool>* _armed)
@@ -1181,6 +1194,24 @@ struct ProducerPosterCleanupProbe
     Channel<int>* channel;
 };
 
+struct PosterDestroySender
+{
+    PosterDestroySender(std::optional<Task<void>>* _sender, std::atomic<bool>* _armed)
+      : sender(_sender), armed(_armed)
+    {}
+    void operator()(std::function<void()> f) { f(); }
+    ~PosterDestroySender()
+    {
+        if (armed->load(std::memory_order_relaxed) && sender)
+        {
+            sender->reset();
+        }
+    }
+
+    std::optional<Task<void>>* sender;
+    std::atomic<bool>* armed;
+};
+
 struct PosterConcurrencyControl
 {
     PosterConcurrencyControl()
@@ -1189,9 +1220,14 @@ struct PosterConcurrencyControl
         {
             count.store(0, std::memory_order_relaxed);
         }
+        for (auto& id : invocationIds)
+        {
+            id.store(std::numeric_limits<std::size_t>::max(), std::memory_order_relaxed);
+        }
     }
 
     std::array<std::atomic<int>, 64> active;
+    std::array<std::atomic<std::size_t>, 2> invocationIds;
     std::atomic<std::size_t> nextId{0};
     std::atomic<int> calls{0};
     std::atomic<bool> duplicate{false};
@@ -1211,7 +1247,11 @@ struct StatefulPoster
 
     void operator()(std::function<void()> f)
     {
-        control->calls.fetch_add(1, std::memory_order_relaxed);
+        auto callIndex = control->calls.fetch_add(1, std::memory_order_relaxed);
+        if (static_cast<std::size_t>(callIndex) < control->invocationIds.size())
+        {
+            control->invocationIds[callIndex].store(id, std::memory_order_release);
+        }
         if (id < control->active.size() &&
             control->active[id].fetch_add(1, std::memory_order_acq_rel) != 0)
         {
@@ -1272,6 +1312,54 @@ BOOST_AUTO_TEST_CASE(receiverBehindRetiringSlotIsMatchedWithOldestProducer)
     BOOST_CHECK_EQUAL(ch.stats().count, 0U);
 }
 
+BOOST_AUTO_TEST_CASE(retirementReconsidersEligibleProducersBeforePayloadCleanup)
+{
+    RetirementControl control;
+    RetirementPayload::ChannelType ch(
+        inlinePoster(), 2, 1, [](const RetirementPayload&) { return std::size_t{1}; });
+    RetirementPayload firstValue(&control, 1);
+    BOOST_REQUIRE(ch.push(firstValue));
+
+    std::promise<bool> producerBResult;
+    std::promise<bool> producerCResult;
+    auto producerBFuture = producerBResult.get_future();
+    auto producerCFuture = producerCResult.get_future();
+    auto producerB = sendRetirementResult(ch, RetirementPayload(&control, 2), producerBResult);
+    auto producerC = sendRetirementResult(ch, RetirementPayload(&control, 3), producerCResult);
+    producerB.start();
+    producerC.start();
+    BOOST_REQUIRE_EQUAL(ch.stats().producerWaiters, 2U);
+
+    auto first = ch.recv();
+    bool firstResult = true;
+    std::thread firstThread([&] { firstResult = first.await_suspend(std::noop_coroutine()); });
+    RetirementJoinGuard joinGuard(control, firstThread);
+    control.started.wait(false);
+
+    std::promise<int> secondResult;
+    auto secondFuture = secondResult.get_future();
+    auto secondTask = receiveRetirementResult(ch, secondResult);
+    secondTask.start();
+    bool secondCompleted =
+        secondFuture.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    bool producerBCompleted =
+        producerBFuture.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    bool producerCCompleted =
+        producerCFuture.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    joinGuard.join();
+
+    BOOST_CHECK(!firstResult);
+    BOOST_CHECK(secondCompleted);
+    BOOST_CHECK(producerBCompleted);
+    BOOST_CHECK(producerCCompleted);
+    BOOST_CHECK(producerBFuture.get());
+    BOOST_CHECK(producerCFuture.get());
+    BOOST_CHECK_EQUAL(first.await_resume().tag, 1);
+    BOOST_CHECK_EQUAL(secondFuture.get(), 2);
+    BOOST_CHECK_EQUAL(syncWait(ch.recv()).tag, 3);
+    BOOST_CHECK_EQUAL(ch.stats().count, 0U);
+}
+
 BOOST_AUTO_TEST_CASE(consumerPosterCopyDoesNotRunUnderMutex)
 {
     std::atomic<bool> armed{false};
@@ -1313,6 +1401,25 @@ BOOST_AUTO_TEST_CASE(producerRegistrationFailureReleasesPosterOutsideLocks)
     BOOST_CHECK_EQUAL(ch.stats().count, 1U);
 }
 
+BOOST_AUTO_TEST_CASE(preparedPosterCleanupRevokesInitiatingSender)
+{
+    Channel<int> ch(inlinePoster(), 1);
+    BOOST_REQUIRE(ch.push(0));
+    auto token = std::make_shared<Channel<int>::SendCancelState>();
+    token->cancel();
+    std::atomic<bool> armed{false};
+    std::atomic<int> result{99};
+    std::optional<Task<void>> sender;
+    sender.emplace(sendStoreResult(ch, 1, PosterDestroySender(&sender, &armed), token, result));
+    armed.store(true);
+    sender->start();
+
+    BOOST_CHECK(!sender.has_value());
+    BOOST_CHECK_EQUAL(result.load(), 99);
+    BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 0U);
+    BOOST_CHECK_EQUAL(ch.stats().count, 1U);
+}
+
 BOOST_AUTO_TEST_CASE(concurrentConsumerDispatchUsesPrivatePosterInstances)
 {
     auto control = std::make_shared<PosterConcurrencyControl>();
@@ -1332,6 +1439,7 @@ BOOST_AUTO_TEST_CASE(concurrentConsumerDispatchUsesPrivatePosterInstances)
     BOOST_CHECK(firstResult);
     BOOST_CHECK(secondResult);
     BOOST_CHECK_EQUAL(control->calls.load(), 2);
+    BOOST_CHECK(control->invocationIds[0].load() != control->invocationIds[1].load());
     BOOST_CHECK(!control->duplicate.load());
     BOOST_CHECK_EQUAL(first.await_resume() + second.await_resume(), 3);
 }

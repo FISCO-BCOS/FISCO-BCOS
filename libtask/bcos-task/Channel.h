@@ -121,6 +121,7 @@ public:
     // this token from parking. Safe to trigger from any thread; exactly-once settled.
     struct SendCancelState;
 
+    // sizeOf may be invoked concurrently by multiple push/send calls and must be thread-safe.
     Channel(Poster consumerPoster, std::size_t maxCount, std::size_t maxBytes = 0,
         std::function<std::size_t(const T&)> sizeOf = nullptr)
       : m_state(std::make_shared<State>(
@@ -683,6 +684,7 @@ private:
                     retiredSlot = std::addressof(m_state->popFront());
                     selfRecord.phase = WaitRecord::Phase::Queued;
                     m_selfRecord = std::addressof(selfRecord);
+                    m_state->fulfillProducersLocked(wakes);
                 }
                 else if (m_state->closed)
                 {
@@ -694,6 +696,7 @@ private:
                     m_state->matchProducerLocked(m_value, wakes);
                     selfRecord.phase = WaitRecord::Phase::Queued;
                     m_selfRecord = std::addressof(selfRecord);
+                    m_state->fulfillProducersLocked(wakes);
                 }
                 else
                 {
@@ -707,6 +710,7 @@ private:
             if (retiredSlot)
             {
                 m_value.emplace(std::move(*retiredSlot->value));
+                dispatchWakes(wakes);
                 retiredSlot->value.reset();
                 {
                     std::lock_guard lock(selfRecord.state->mutex);
@@ -794,7 +798,6 @@ private:
                     {
                         m_selfRecord->phase = WaitRecord::Phase::Cancelled;
                     }
-                    return;
                 }
                 if (!m_node.record)
                 {
@@ -831,6 +834,19 @@ private:
             };
 
             WaitRecord selfRecord(m_state, handle, {});
+            struct SelfCleanup
+            {
+                SendAwaitable& self;
+                WaitRecord& record;
+                ~SelfCleanup()
+                {
+                    std::lock_guard lock(record.state->mutex);
+                    if (record.phase != WaitRecord::Phase::Cancelled)
+                    {
+                        self.m_selfRecord = nullptr;
+                    }
+                }
+            } selfCleanup{*this, selfRecord};
             std::shared_ptr<WaitRecord> consumerWake;
             std::shared_ptr<Poster> preparedPoster;
             std::shared_ptr<WaitRecord> preparedRecord;
@@ -843,6 +859,30 @@ private:
                 consumerWake = consumer->record;
                 selfRecord.phase = WaitRecord::Phase::Queued;
                 m_selfRecord = std::addressof(selfRecord);
+            };
+            auto armSelf = [&] {
+                selfRecord.phase = WaitRecord::Phase::Queued;
+                m_selfRecord = std::addressof(selfRecord);
+            };
+            auto finishSelf = [&] {
+                std::lock_guard lock(selfRecord.state->mutex);
+                if (selfRecord.phase == WaitRecord::Phase::Cancelled)
+                {
+                    return true;
+                }
+                selfRecord.phase = WaitRecord::Phase::Resuming;
+                m_selfRecord = nullptr;
+                return false;
+            };
+            auto disarmSelf = [&] {
+                std::lock_guard lock(selfRecord.state->mutex);
+                if (selfRecord.phase == WaitRecord::Phase::Cancelled)
+                {
+                    return true;
+                }
+                selfRecord.phase = WaitRecord::Phase::Parked;
+                m_selfRecord = nullptr;
+                return false;
             };
 
             for (int attempt = 0; attempt < 2; ++attempt)
@@ -896,8 +936,17 @@ private:
                         }
                     }
                 }
+                if (attempt > 0 && (action == Action::Closed || action == Action::Enqueue))
+                {
+                    armSelf();
+                }
                 preparedRecord.reset();
                 preparedPoster.reset();
+                if (attempt > 0 && (action == Action::Closed || action == Action::Enqueue) &&
+                    finishSelf())
+                {
+                    return true;
+                }
 
                 if (action == Action::Direct)
                 {
@@ -911,24 +960,35 @@ private:
                 {
                     return true;
                 }
-                if (m_poster)
+                try
                 {
-                    preparedPoster = std::make_shared<Poster>(std::move(m_poster));
+                    armSelf();
+                    if (m_poster)
+                    {
+                        preparedPoster = std::make_shared<Poster>(std::move(m_poster));
+                    }
+                    preparedRecord = std::make_shared<WaitRecord>(
+                        m_state, handle, std::move(preparedPoster), &m_node);
                 }
-                preparedRecord = std::make_shared<WaitRecord>(
-                    m_state, handle, std::move(preparedPoster), &m_node);
-            }
-            dispatchWake(consumerWake);
-            consumerWake.reset();
-            {
-                std::lock_guard lock(selfRecord.state->mutex);
-                if (selfRecord.phase == WaitRecord::Phase::Cancelled)
+                catch (...)
+                {
+                    if (finishSelf())
+                    {
+                        return true;
+                    }
+                    throw;
+                }
+                if (disarmSelf())
                 {
                     return true;
                 }
-                selfRecord.phase = WaitRecord::Phase::Resuming;
             }
-            m_selfRecord = nullptr;
+            dispatchWake(consumerWake);
+            consumerWake.reset();
+            if (finishSelf())
+            {
+                return true;
+            }
             return false;
         }
 
