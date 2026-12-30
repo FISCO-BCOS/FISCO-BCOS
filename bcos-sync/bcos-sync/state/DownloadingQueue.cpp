@@ -625,6 +625,9 @@ void DownloadingQueue::commitBlockState(bcos::protocol::Block::Ptr _block)
             // reset the config for the consensus and the blockSync module
             // broadcast the status to all the peers
             // clear the expired cache
+            // The consensus watermark cannot decrease. A failed commit must not advance it.
+            downloadingQueue->m_config->consensus()->notifyHighestSyncingNumber(
+                blockHeader->number());
             downloadingQueue->finalizeBlock(_block, _ledgerConfig);
             auto executedBlock = downloadingQueue->m_config->executedBlock();
             if (executedBlock < blockHeader->number())

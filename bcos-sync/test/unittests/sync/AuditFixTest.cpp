@@ -26,7 +26,9 @@
 #include <bcos-utilities/testutils/TestPromptFixture.h>
 #include <boost/test/unit_test.hpp>
 #include <atomic>
+#include <set>
 #include <thread>
+#include <vector>
 
 using namespace bcos;
 using namespace bcos::sync;
@@ -621,6 +623,355 @@ BOOST_AUTO_TEST_CASE(testTimeFieldRoundTrip)
             std::make_shared<BlockSyncStatusImpl>(bytesConstRef(encoded->data(), encoded->size()));
         BOOST_CHECK_EQUAL(decoded->time(), 0);
     }
+}
+
+BOOST_AUTO_TEST_CASE(testKnownHighestWatermarkDecreasesOnPeerDisconnectAndReorg)
+{
+    auto cryptoSuite = createTestCryptoSuite();
+    auto gateWay = std::make_shared<FakeGateWay>();
+    auto faker = std::make_shared<SyncFixture>(cryptoSuite, gateWay);
+    faker->init();
+    auto config = faker->syncConfig();
+    auto syncStatus = faker->sync()->syncStatus();
+    auto msgFactory = std::make_shared<BlockSyncMsgFactoryImpl>();
+
+    auto const baseHeight = config->blockNumber();
+    auto peer1 = cryptoSuite->signatureImpl()->generateKeyPair();
+    auto peer2 = cryptoSuite->signatureImpl()->generateKeyPair();
+    auto hash1 = cryptoSuite->hashImpl()->hash(bytes{0x11});
+    auto hash2 = cryptoSuite->hashImpl()->hash(bytes{0x22});
+    auto hash3 = cryptoSuite->hashImpl()->hash(bytes{0x33});
+
+    auto makeStatus = [&](BlockNumber num, HashType const& h) {
+        auto s = msgFactory->createBlockSyncStatusMsg();
+        s->setNumber(num);
+        s->setHash(h);
+        s->setGenesisHash(config->genesisHash());
+        return s;
+    };
+
+    // Peer1 advertises base+50, peer2 advertises base+20.
+    BOOST_CHECK(
+        syncStatus->updatePeerStatus(peer1->publicKey(), makeStatus(baseHeight + 50, hash1)));
+    BOOST_CHECK(
+        syncStatus->updatePeerStatus(peer2->publicKey(), makeStatus(baseHeight + 20, hash2)));
+    {
+        auto [num, hash] = config->knownHighestBlock();
+        BOOST_CHECK_EQUAL(num, baseHeight + 50);
+        BOOST_CHECK(hash == hash1);
+    }
+
+    // Peer1 lowers its height within reorg window: watermark must drop accordingly.
+    BOOST_CHECK(
+        syncStatus->updatePeerStatus(peer1->publicKey(), makeStatus(baseHeight + 45, hash3)));
+    {
+        auto [num, hash] = config->knownHighestBlock();
+        BOOST_CHECK_EQUAL(num, baseHeight + 45);
+        BOOST_CHECK(hash == hash3);
+    }
+
+    // Peer1 disconnects: watermark must drop to peer2's height.
+    syncStatus->deletePeer(peer1->publicKey());
+    {
+        auto [num, hash] = config->knownHighestBlock();
+        BOOST_CHECK_EQUAL(num, baseHeight + 20);
+        BOOST_CHECK(hash == hash2);
+    }
+
+    // Peer2 disconnects: watermark must drop back to local blockNumber.
+    syncStatus->deletePeer(peer2->publicKey());
+    {
+        auto [num, hash] = config->knownHighestBlock();
+        BOOST_CHECK_EQUAL(num, baseHeight);
+    }
+}
+
+namespace
+{
+struct CapturedBlockRequest
+{
+    PublicPtr peer;
+    BlockNumber number;
+    size_t size;
+    size_t interval;
+};
+
+class CapturingFrontService : public FakeFrontService
+{
+public:
+    using FakeFrontService::FakeFrontService;
+
+    void sendMessageByNodeIDByOwnedPayload(
+        int /*moduleID*/, NodeIDPtr _nodeID, bytesPointer _payload) override
+    {
+        BlockRequestImpl req(bytesConstRef(_payload->data(), _payload->size()));
+        captured.push_back(CapturedBlockRequest{
+            std::move(_nodeID), req.number(), req.size(), req.blockInterval()});
+    }
+
+    std::vector<CapturedBlockRequest> captured;
+};
+
+class OrderedSyncPeerStatus : public SyncPeerStatus
+{
+public:
+    explicit OrderedSyncPeerStatus(BlockSyncConfig::Ptr _config)
+      : SyncPeerStatus(std::move(_config))
+    {}
+
+    void setOrder(std::vector<PublicPtr> _order) { m_order = std::move(_order); }
+
+    void foreachPeerRandom(std::function<bool(PeerStatus::Ptr)> const& _f) const override
+    {
+        for (auto const& id : m_order)
+        {
+            auto peer = peerStatus(id);
+            if (peer && !_f(peer))
+            {
+                break;
+            }
+        }
+    }
+
+private:
+    std::vector<PublicPtr> m_order;
+};
+
+class RequestBlocksTestSync : public FakeBlockSync
+{
+public:
+    using FakeBlockSync::FakeBlockSync;
+
+    void setSyncStatus(SyncPeerStatus::Ptr _status) { m_syncStatus = std::move(_status); }
+    void callRequestBlocks(BlockNumber _from, BlockNumber _to, bool _isArchive = false)
+    {
+        BlockSync::requestBlocks(_from, _to,
+            _isArchive ? bcos::ledger::FULL_BLOCK :
+                         (bcos::ledger::TRANSACTIONS | bcos::ledger::HEADER),
+            _isArchive);
+    }
+    void callTryToRequestBlocks() { BlockSync::tryToRequestBlocks(); }
+    BlockNumber maxRequestNumberForTest() const { return m_maxRequestNumber.load(); }
+};
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(testRequestBlocksRetainsUnassignedPartialShardBothPeerOrders)
+{
+    auto cryptoSuite = createTestCryptoSuite();
+    auto msgFactory = std::make_shared<BlockSyncMsgFactoryImpl>();
+
+    auto const verifyCoverage = [&](BlockNumber delta, bool lowPeerFirst, bool twoHighPeers) {
+        auto gateWay = std::make_shared<FakeGateWay>();
+        constexpr BlockNumber kLocalHeight = 10;
+        auto faker = std::make_shared<SyncFixture>(cryptoSuite, gateWay, kLocalHeight);
+        faker->init();
+
+        auto capturingFront = std::make_shared<CapturingFrontService>(faker->nodeID());
+        auto origCfg = faker->syncConfig();
+        auto config = std::make_shared<BlockSyncConfig>(faker->nodeID(), origCfg->ledger(),
+            origCfg->txpool(), origCfg->blockFactory(), origCfg->txResultFactory(), capturingFront,
+            origCfg->scheduler(), origCfg->consensus(), msgFactory, origCfg->nodeTimeMaintenance());
+        config->setGenesisHash(origCfg->genesisHash());
+        config->resetBlockInfo(kLocalHeight, origCfg->hash());
+        BOOST_REQUIRE_EQUAL(config->maxRequestBlocks(), 8U);
+
+        auto ioPool = std::make_shared<bcos::IOServicePool>(1, "testSyncPartial");
+        auto sync =
+            std::make_shared<RequestBlocksTestSync>(config, *ioPool->getIOService(), ioPool);
+        auto orderedStatus = std::make_shared<OrderedSyncPeerStatus>(config);
+        sync->setSyncStatus(orderedStatus);
+
+        auto peerLow = cryptoSuite->signatureImpl()->generateKeyPair();
+        auto peerHigh1 = cryptoSuite->signatureImpl()->generateKeyPair();
+        auto peerThird = cryptoSuite->signatureImpl()->generateKeyPair();
+
+        auto makeStatus = [&](BlockNumber num, uint8_t tag) {
+            auto s = msgFactory->createBlockSyncStatusMsg();
+            s->setNumber(num);
+            s->setHash(cryptoSuite->hashImpl()->hash(bytes{tag}));
+            s->setGenesisHash(config->genesisHash());
+            return s;
+        };
+
+        BlockNumber const lowHeight = kLocalHeight + std::min<BlockNumber>(3, delta);
+        BlockNumber const thirdHeight = twoHighPeers ? (kLocalHeight + delta) : kLocalHeight;
+
+        // 3 peers -> interval = 2, shard size = 8, target = H + delta.
+        BOOST_REQUIRE(
+            orderedStatus->updatePeerStatus(peerLow->publicKey(), makeStatus(lowHeight, 1)));
+        BOOST_REQUIRE(orderedStatus->updatePeerStatus(
+            peerHigh1->publicKey(), makeStatus(kLocalHeight + delta, 2)));
+        BOOST_REQUIRE(
+            orderedStatus->updatePeerStatus(peerThird->publicKey(), makeStatus(thirdHeight, 3)));
+
+        if (lowPeerFirst)
+        {
+            orderedStatus->setOrder(
+                {peerLow->publicKey(), peerHigh1->publicKey(), peerThird->publicKey()});
+        }
+        else
+        {
+            orderedStatus->setOrder(
+                {peerHigh1->publicKey(), peerThird->publicKey(), peerLow->publicKey()});
+        }
+
+        sync->callRequestBlocks(kLocalHeight, kLocalHeight + delta);
+
+        std::set<BlockNumber> covered;
+        size_t totalRequested = 0;
+        for (auto const& req : capturingFront->captured)
+        {
+            BOOST_REQUIRE_GT(req.size, 0U);
+            BlockNumber const step = (req.size <= 1) ? 1 : static_cast<BlockNumber>(req.interval);
+            if (req.size > 1)
+            {
+                BOOST_CHECK_EQUAL(req.interval, 2U);
+            }
+            for (size_t i = 0; i < req.size; ++i)
+            {
+                BlockNumber const h = req.number + static_cast<BlockNumber>(i) * step;
+                if (req.peer->data() == peerLow->publicKey()->data())
+                {
+                    BOOST_CHECK_LE(h, lowHeight);
+                }
+                BOOST_CHECK_MESSAGE(covered.insert(h).second,
+                    "duplicate requested block height: " + std::to_string(h) +
+                        " (delta=" + std::to_string(delta) + ")");
+                ++totalRequested;
+            }
+        }
+
+        // Union of requested heights must cover every height in [H+1, H+delta] before any timeout.
+        BOOST_CHECK_EQUAL(totalRequested, static_cast<size_t>(delta));
+        BOOST_CHECK_EQUAL(covered.size(), static_cast<size_t>(delta));
+        for (BlockNumber h = kLocalHeight + 1; h <= kLocalHeight + delta; ++h)
+        {
+            BOOST_CHECK_MESSAGE(covered.contains(h),
+                "missing block height " + std::to_string(h) + " (delta=" + std::to_string(delta) +
+                    (lowPeerFirst ? ", lowPeerFirst)" : ", highPeerFirst)"));
+        }
+
+        sync->stop();
+    };
+
+    // Original asymmetric single-high-peer split remainder case at delta=16.
+    verifyCoverage(/*delta=*/16, /*lowPeerFirst=*/true, /*twoHighPeers=*/false);
+    verifyCoverage(/*delta=*/16, /*lowPeerFirst=*/false, /*twoHighPeers=*/false);
+
+    // Exact strided-shard coverage across partial, full, and multi-group deltas (2, 8, 16, 18)
+    // in both peer orders with sufficient serving capacity.
+    for (BlockNumber delta : {BlockNumber{2}, BlockNumber{8}, BlockNumber{16}, BlockNumber{18}})
+    {
+        verifyCoverage(delta, /*lowPeerFirst=*/true, /*twoHighPeers=*/true);
+        verifyCoverage(delta, /*lowPeerFirst=*/false, /*twoHighPeers=*/true);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(testInFlightBatchReplansOnHighestPeerDisconnectBeforeTimeout)
+{
+    auto cryptoSuite = createTestCryptoSuite();
+    auto msgFactory = std::make_shared<BlockSyncMsgFactoryImpl>();
+    auto gateWay = std::make_shared<FakeGateWay>();
+    constexpr BlockNumber kLocalHeight = 10;
+    auto faker = std::make_shared<SyncFixture>(cryptoSuite, gateWay, kLocalHeight);
+    faker->init();
+
+    auto capturingFront = std::make_shared<CapturingFrontService>(faker->nodeID());
+    auto origCfg = faker->syncConfig();
+    auto config = std::make_shared<BlockSyncConfig>(faker->nodeID(), origCfg->ledger(),
+        origCfg->txpool(), origCfg->blockFactory(), origCfg->txResultFactory(), capturingFront,
+        origCfg->scheduler(), origCfg->consensus(), msgFactory, origCfg->nodeTimeMaintenance());
+    config->setGenesisHash(origCfg->genesisHash());
+    config->resetBlockInfo(kLocalHeight, origCfg->hash());
+
+    auto ioPool = std::make_shared<bcos::IOServicePool>(1, "testSyncReplan");
+    auto sync = std::make_shared<RequestBlocksTestSync>(config, *ioPool->getIOService(), ioPool);
+    auto orderedStatus = std::make_shared<OrderedSyncPeerStatus>(config);
+    sync->setSyncStatus(orderedStatus);
+
+    auto peerHigh = cryptoSuite->signatureImpl()->generateKeyPair();
+    auto peerSurvivor = cryptoSuite->signatureImpl()->generateKeyPair();
+    auto makeStatus = [&](BlockNumber num, uint8_t tag) {
+        auto s = msgFactory->createBlockSyncStatusMsg();
+        s->setNumber(num);
+        s->setHash(cryptoSuite->hashImpl()->hash(bytes{tag}));
+        s->setGenesisHash(config->genesisHash());
+        return s;
+    };
+
+    // Start with PeerHigh at H+16 and PeerSurvivor at H+4. Put PeerHigh first so it serves
+    // the initial in-flight batch through H+16.
+    auto hashHigh = cryptoSuite->hashImpl()->hash(bytes{0xA1});
+    auto hashSurvivor = cryptoSuite->hashImpl()->hash(bytes{0xB2});
+    auto sHigh = makeStatus(kLocalHeight + 16, 0xA1);
+    sHigh->setHash(hashHigh);
+    auto sSurvivor = makeStatus(kLocalHeight + 4, 0xB2);
+    sSurvivor->setHash(hashSurvivor);
+    BOOST_REQUIRE(orderedStatus->updatePeerStatus(peerHigh->publicKey(), sHigh));
+    BOOST_REQUIRE(orderedStatus->updatePeerStatus(peerSurvivor->publicKey(), sSurvivor));
+    orderedStatus->setOrder({peerHigh->publicKey(), peerSurvivor->publicKey()});
+
+    // Archive download while Idle must NOT enter normal syncing state or change m_maxRequestNumber.
+    sync->callRequestBlocks(0, 4, /*_isArchive=*/true);
+    BOOST_CHECK(!sync->isSyncing());
+    BOOST_CHECK_EQUAL(sync->maxRequestNumberForTest(), 0);
+    capturingFront->captured.clear();
+
+    // Launch a normal download batch via tryToRequestBlocks(): requests are now in flight to H+16.
+    sync->callTryToRequestBlocks();
+    BOOST_REQUIRE(sync->isSyncing());
+    BOOST_CHECK_EQUAL(sync->maxRequestNumberForTest(), kLocalHeight + 16);
+    BOOST_REQUIRE(!capturingFront->captured.empty());
+
+    // Archive download while a normal batch is in flight must leave batch target untouched.
+    capturingFront->captured.clear();
+    sync->callRequestBlocks(0, 4, /*_isArchive=*/true);
+    BOOST_CHECK(sync->isSyncing());
+    BOOST_CHECK_EQUAL(sync->maxRequestNumberForTest(), kLocalHeight + 16);
+    capturingFront->captured.clear();
+
+    // PeerHigh disconnects before answering (and BEFORE any download timeout).
+    orderedStatus->deletePeer(peerHigh->publicKey());
+    orderedStatus->setOrder({peerSurvivor->publicKey()});
+    {
+        auto [highestNum, highestHash] = config->knownHighestBlock();
+        BOOST_CHECK_EQUAL(highestNum, kLocalHeight + 4);
+        BOOST_CHECK(highestHash == hashSurvivor);
+    }
+
+    // Immediate next tryToRequestBlocks() must invalidate the stale H+16 batch and replan a
+    // replacement request to PeerSurvivor covering [H+1, H+4] before any timeout.
+    sync->callTryToRequestBlocks();
+    BOOST_CHECK(sync->isSyncing());
+    BOOST_CHECK_EQUAL(sync->maxRequestNumberForTest(), kLocalHeight + 4);
+    BOOST_REQUIRE(!capturingFront->captured.empty());
+
+    std::set<BlockNumber> replanned;
+    for (auto const& req : capturingFront->captured)
+    {
+        BOOST_CHECK(req.peer->data() == peerSurvivor->publicKey()->data());
+        BlockNumber const step = (req.size <= 1) ? 1 : static_cast<BlockNumber>(req.interval);
+        for (size_t i = 0; i < req.size; ++i)
+        {
+            replanned.insert(req.number + static_cast<BlockNumber>(i) * step);
+        }
+    }
+    BOOST_CHECK_EQUAL(replanned.size(), 4U);
+    for (BlockNumber h = kLocalHeight + 1; h <= kLocalHeight + 4; ++h)
+    {
+        BOOST_CHECK(replanned.contains(h));
+    }
+
+    // If the last surviving peer also disconnects, tryToRequestBlocks() cleanly leaves syncing.
+    capturingFront->captured.clear();
+    orderedStatus->deletePeer(peerSurvivor->publicKey());
+    orderedStatus->setOrder({});
+    sync->callTryToRequestBlocks();
+    BOOST_CHECK(!sync->isSyncing());
+    BOOST_CHECK_EQUAL(sync->maxRequestNumberForTest(), 0);
+    BOOST_CHECK(capturingFront->captured.empty());
+
+    sync->stop();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

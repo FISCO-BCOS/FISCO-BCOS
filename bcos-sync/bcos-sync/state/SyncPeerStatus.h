@@ -63,7 +63,7 @@ public:
         return m_archivedNumber;
     }
 
-    bcos::crypto::HashType const& hash() const
+    bcos::crypto::HashType hash() const
     {
         std::lock_guard<std::mutex> lock(x_mutex);
         return m_hash;
@@ -104,7 +104,7 @@ public:
         bcos::crypto::PublicPtr _peer, BlockSyncStatusInterface::ConstPtr _peerStatus);
     virtual void deletePeer(bcos::crypto::PublicPtr _peer);
 
-    void foreachPeerRandom(std::function<bool(PeerStatus::Ptr)> const&) const;
+    virtual void foreachPeerRandom(std::function<bool(PeerStatus::Ptr)> const&) const;
     void foreachPeer(std::function<bool(PeerStatus::Ptr)> const&) const;
     std::shared_ptr<bcos::crypto::NodeIDs> peers();
     size_t peersSize() const
@@ -116,6 +116,7 @@ public:
 
 protected:
     virtual void updateKnownMaxBlockInfo(BlockSyncStatusInterface::ConstPtr const& _peerStatus);
+    void refreshKnownMaxBlockInfoLocked();
 
 private:
     std::map<bcos::crypto::PublicPtr, PeerStatus::Ptr, bcos::crypto::KeyCompare> m_peersStatus;

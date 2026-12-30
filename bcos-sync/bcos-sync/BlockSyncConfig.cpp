@@ -95,8 +95,11 @@ void BlockSyncConfig::setApplyingBlock(bcos::protocol::BlockNumber _number)
 
 void BlockSyncConfig::resetBlockInfo(BlockNumber _blockNumber, bcos::crypto::HashType const& _hash)
 {
-    m_blockNumber = _blockNumber;
-    setHash(_hash);
+    {
+        WriteGuard lock(x_hash);
+        m_blockNumber = _blockNumber;
+        m_hash = _hash;
+    }
     m_nextBlock = m_blockNumber + 1;
     updateKnownHighestBlock(_blockNumber, _hash);
     if (_blockNumber > m_executedBlock)
@@ -105,16 +108,10 @@ void BlockSyncConfig::resetBlockInfo(BlockNumber _blockNumber, bcos::crypto::Has
     }
 }
 
-HashType const& BlockSyncConfig::hash() const
+HashType BlockSyncConfig::hash() const
 {
     ReadGuard lock(x_hash);
     return m_hash;
-}
-
-void BlockSyncConfig::setHash(HashType const& _hash)
-{
-    WriteGuard lock(x_hash);
-    m_hash = _hash;
 }
 
 BlockNumber BlockSyncConfig::knownHighestNumber()
@@ -123,10 +120,33 @@ BlockNumber BlockSyncConfig::knownHighestNumber()
     return m_knownHighestNumber;
 }
 
-HashType const& BlockSyncConfig::knownLatestHash()
+HashType BlockSyncConfig::knownLatestHash()
 {
     ReadGuard lock(x_knownLatestStatus);
     return m_knownLatestHash;
+}
+
+std::pair<BlockNumber, HashType> BlockSyncConfig::knownHighestBlock() const
+{
+    ReadGuard lock(x_knownLatestStatus);
+    return {m_knownHighestNumber, m_knownLatestHash};
+}
+
+void BlockSyncConfig::refreshKnownHighestBlock(BlockNumber _peerNumber, HashType const& _peerHash)
+{
+    ReadGuard localLock(x_hash);
+    WriteGuard lock(x_knownLatestStatus);
+    auto const localNumber = m_blockNumber.load();
+    if (_peerNumber > localNumber)
+    {
+        m_knownHighestNumber = _peerNumber;
+        m_knownLatestHash = _peerHash;
+    }
+    else
+    {
+        m_knownHighestNumber = localNumber;
+        m_knownLatestHash = (localNumber == 0 && m_hash == HashType()) ? m_genesisHash : m_hash;
+    }
 }
 
 void BlockSyncConfig::updateKnownHighestBlock(BlockNumber _number, HashType const& _hash)

@@ -28,6 +28,7 @@
 #include <json/json.h>
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <range/v3/view/single.hpp>
 #include <ranges>
 #include <string>
@@ -469,8 +470,13 @@ void BlockSync::onPeerStatus(NodeIDPtr _nodeID, BlockSyncMsgInterface::Ptr _sync
     {
         return;
     }
+    auto const prevHighest = m_config->knownHighestNumber();
     auto statusMsg = m_config->msgFactory()->createBlockSyncStatusMsg(_syncMsg);
     m_syncStatus->updatePeerStatus(_nodeID, statusMsg);
+    if (m_config->knownHighestNumber() < prevHighest)
+    {
+        notify();
+    }
     BLKSYNC_LOG(DEBUG) << LOG_DESC("PeerStatus") << LOG_KV("peer", _nodeID->shortHex())
                        << LOG_KV("number", statusMsg->number())
                        << LOG_KV("hash", statusMsg->hash().abridged());
@@ -593,6 +599,7 @@ void BlockSync::downloadFinish()
 
 void BlockSync::leaveSyncing(std::string_view _reason)
 {
+    m_maxRequestNumber.store(0);
     if (m_state.exchange(SyncState::Idle) != SyncState::Downloading)
     {
         return;
@@ -612,17 +619,30 @@ void BlockSync::tryToRequestBlocks()
     {
         return;
     }
-    if (m_maxRequestNumber <= m_config->blockNumber() ||
-        m_maxRequestNumber <= m_config->executedBlock())
+    auto const knownHighest = m_config->knownHighestNumber();
+    if (isSyncing())
     {
-        downloadFinish();
+        auto const maxReq = m_maxRequestNumber.load();
+        if (maxReq <= m_config->blockNumber() || maxReq <= m_config->executedBlock())
+        {
+            downloadFinish();
+        }
+        else if (maxReq > knownHighest)
+        {
+            // The highest peer disconnected or retracted below the in-flight batch target.
+            // Invalidate this batch now so surviving peers receive replacement requests
+            // immediately instead of stalling until downloadTimeout expires.
+            m_downloadingTimer->stop();
+            leaveSyncing("target_decreased");
+        }
     }
     if (!shouldSyncing() || isSyncing())
     {
         return;
     }
-    auto requestToNumber = m_config->knownHighestNumber();
-    m_config->consensus()->notifyHighestSyncingNumber(requestToNumber);
+    auto requestToNumber = knownHighest;
+    // A peer's advertised height is only a download hint. Consensus is notified
+    // by DownloadingQueue once the scheduler commits the next block.
     auto topBlock = m_downloadingQueue->top(true);
     // The block in BlockQueue is not nextBlock(the BlockQueue missing some block)
     if (topBlock)
@@ -630,8 +650,7 @@ void BlockSync::tryToRequestBlocks()
         auto topBlockHeader = topBlock->blockHeader();
         if (topBlockHeader && topBlockHeader->number() >= m_config->nextBlock())
         {
-            requestToNumber =
-                std::min(m_config->knownHighestNumber(), (topBlockHeader->number() - 1));
+            requestToNumber = std::min(knownHighest, (topBlockHeader->number() - 1));
         }
     }
     auto currentNumber = m_config->blockNumber();
@@ -648,99 +667,173 @@ void BlockSync::tryToRequestBlocks()
         currentNumber, requestToNumber, bcos::ledger::TRANSACTIONS | bcos::ledger::HEADER);
 }
 
-void BlockSync::requestBlocks(BlockNumber _from, BlockNumber _to, int32_t blockDataFlag)
+void BlockSync::requestBlocks(
+    BlockNumber _from, BlockNumber _to, int32_t blockDataFlag, bool _isArchive)
 {
     BLKSYNC_LOG(DEBUG) << LOG_BADGE("Download") << LOG_BADGE("requestBlocks")
-                       << LOG_KV("from", _from) << LOG_KV("to", _to);
-    if (m_state.exchange(SyncState::Downloading) != SyncState::Downloading)
+                       << LOG_KV("from", _from) << LOG_KV("to", _to)
+                       << LOG_KV("archive", _isArchive);
+
+    auto const blockSizePerShard = std::max<size_t>(m_config->maxRequestBlocks(), 1);
+    auto const peerCount = m_syncStatus->peersSize();
+    auto const interval = static_cast<BlockNumber>(peerCount > 1 ? peerCount - 1 : 1);
+    size_t const maxShardBudget = m_config->maxShardPerPeer() * std::max<size_t>(peerCount, 1);
+
+    // Precompute every nonempty strided shard across full groups and any trailing partial group
+    // within the request budget, and retain unassigned shard tails when a peer can only serve a
+    // prefix so a higher peer covers the rest in the same round before any timeout.
+    struct ShardRange
     {
-        auto number = m_config->blockNumber();
-        auto highest = m_config->knownHighestNumber();
-        m_syncStartMs = utcSteadyTime();
-        m_syncStartNumber = number;
-        BLKSYNC_LOG(INFO) << LOG_DESC("SyncStarted") << LOG_KV("number", number)
-                          << LOG_KV("highest", highest) << LOG_KV("lag", highest - number)
-                          << LOG_KV("peers", m_syncStatus->peersSize());
-    }
-    m_downloadingTimer->start();
-
-    auto blockSizePerShard = m_config->maxRequestBlocks();
-    auto shardNumber = (_to - _from + blockSizePerShard - 1) / blockSizePerShard;
-    size_t shard = 0;
-    auto interval = m_syncStatus->peersSize() - 1;
-    interval = (interval == 0) ? 1 : interval;
-    // at most request `maxShardPerPeer` shards every time
-    for (size_t loop = 0; loop < m_config->maxShardPerPeer() && shard < shardNumber; loop++)
+        BlockNumber from;
+        BlockNumber to;  // inclusive, aligned to from + k * interval
+        bool isRemainder = false;
+    };
+    auto const groupSpan = static_cast<BlockNumber>(blockSizePerShard) * interval;
+    auto const maxSpan = static_cast<BlockNumber>(blockSizePerShard - 1) * interval;
+    std::deque<ShardRange> pendingShards;
+    for (BlockNumber groupBase = _from + 1;
+        groupBase <= _to && pendingShards.size() < maxShardBudget;)
     {
-        bool findPeer = false;
-        // shard: [from, to]
-        m_syncStatus->foreachPeerRandom(
-            [this, &_from, &shard, &interval, &blockSizePerShard, &_to, &findPeer, &shardNumber,
-                blockDataFlag](PeerStatus::Ptr _p) {
-                if (_p->number() < m_config->knownHighestNumber())
-                {
-                    // Only send request to nodes which are not syncing(has max number)
-                    return true;
-                }
-                // BlockNumber from = _from + 1 + shard * blockSizePerShard;
-                // BlockNumber to = std::min((BlockNumber)(from + blockSizePerShard - 1), _to);
-
-                /// example: _from=0, interval=3, blockSizePerShard=4, _to=unlimited, then loop
-                /// twice peer0: [1, 4, 7, 10], [13, 16, 19, 22] peer1: [2, 5, 8, 11], [14, 17, 20,
-                /// 23] peer2: [3, 6, 9, 12], [15, 18, 21, 24]
-                BlockNumber from = _from + 1 + (shard % interval) +
-                                   (shard / interval) * (blockSizePerShard * interval);
-                BlockNumber to =
-                    std::min((BlockNumber)(from + (blockSizePerShard - 1) * interval), _to);
-                BlockNumber size = (to - from) / interval + 1;
-                if (_p->number() < to || _p->archivedBlockNumber() >= from)
-                {
-                    return true;  // to next peer
-                }
-                // found a peer
-                findPeer = true;
-                auto blockRequest = m_config->msgFactory()->createBlockRequest();
-                blockRequest->setBlockDataFlag(blockDataFlag);
-                if (size <= 1) [[unlikely]]
-                {
-                    blockRequest->setNumber(from);
-                    blockRequest->setSize(to - from + 1);
-                }
-                else [[likely]]
-                {
-                    blockRequest->setNumber(from);
-                    blockRequest->setSize(size);
-                    blockRequest->setBlockInterval(interval);
-                }
-                auto encodedData = blockRequest->encode();
-                // owned payload -> zero-copy through the front/gateway coroutine fast path
-                m_config->frontService()->sendMessageByNodeIDByOwnedPayload(
-                    ModuleID::BlockSync, _p->nodeId(), std::move(encodedData));
-
-                m_maxRequestNumber = std::max(m_maxRequestNumber.load(), to);
-                m_config->blockStat().add(BlockSyncConfig::Requests);
-
-                BLKSYNC_LOG(DEBUG) << LOG_BADGE("Download") << LOG_BADGE("Request")
-                                   << LOG_DESC("BlockRequested") << LOG_KV("from", from)
-                                   << LOG_KV("to", to) << LOG_KV("peer", _p->nodeId()->shortHex())
-                                   << LOG_KV("interval", blockRequest->blockInterval())
-                                   << LOG_KV("curNum", m_config->blockNumber())
-                                   << LOG_KV("peerArchived", _p->archivedBlockNumber())
-                                   << LOG_KV("maxRequestNumber", m_maxRequestNumber)
-                                   << LOG_KV("node", m_config->nodeID()->shortHex());
-
-                ++shard;  // shard move
-                return shard < shardNumber;
-            });
-        if (!findPeer)
+        BlockNumber const groupShards = std::min(interval, _to - groupBase + 1);
+        if (!pendingShards.empty() &&
+            pendingShards.size() + static_cast<size_t>(groupShards) > maxShardBudget)
         {
-            BlockNumber from = _from + shard * blockSizePerShard;
-            BlockNumber to = std::min((BlockNumber)(from + blockSizePerShard - 1), _to);
-            BLKSYNC_LOG(WARNING) << LOG_BADGE("Download") << LOG_BADGE("Request")
-                                 << LOG_DESC("Couldn't find any peers to request blocks")
-                                 << LOG_KV("from", from) << LOG_KV("to", to);
+            // Do not start a trailing strided group whose residue classes cannot all fit in
+            // this batch's request budget; a partial group would leave self-inflicted holes
+            // inside [from+1, batchMaxRequested] and stall until downloadTimeout.
             break;
         }
+        for (BlockNumber offset = 0; offset < interval && pendingShards.size() < maxShardBudget;
+            ++offset)
+        {
+            BlockNumber const from = groupBase + offset;
+            if (from > _to)
+            {
+                break;
+            }
+            BlockNumber const rawTo = (_to - from > maxSpan) ? (from + maxSpan) : _to;
+            BlockNumber const snappedTo = from + ((rawTo - from) / interval) * interval;
+            pendingShards.push_back(ShardRange{from, snappedTo, false});
+        }
+        if (_to - groupBase < groupSpan)
+        {
+            break;
+        }
+        groupBase += groupSpan;
+    }
+
+    size_t pendingRemainders = 0;
+    BlockNumber batchMaxRequested = 0;
+
+    // Run up to `maxShardPerPeer` passes for fresh shards, then finish any split remainders
+    // whose prefix was already requested in this round.
+    for (size_t loop = 0;
+        !pendingShards.empty() && (loop < m_config->maxShardPerPeer() || pendingRemainders > 0);
+        ++loop)
+    {
+        bool const remaindersOnly = loop >= m_config->maxShardPerPeer();
+        bool findPeer = false;
+        m_syncStatus->foreachPeerRandom([this, &pendingShards, &pendingRemainders,
+                                            &batchMaxRequested, interval, remaindersOnly, &findPeer,
+                                            blockDataFlag, _isArchive](PeerStatus::Ptr _p) {
+            auto it = std::find_if(pendingShards.begin(), pendingShards.end(),
+                [&_p, remaindersOnly](ShardRange const& s) {
+                    return (!remaindersOnly || s.isRemainder) && _p->number() >= s.from &&
+                           _p->archivedBlockNumber() < s.from;
+                });
+            if (it == pendingShards.end())
+            {
+                return true;  // to next peer
+            }
+
+            ShardRange const shard = *it;
+            if (it == pendingShards.begin())
+            {
+                pendingShards.pop_front();
+            }
+            else
+            {
+                pendingShards.erase(it);
+            }
+            if (shard.isRemainder)
+            {
+                --pendingRemainders;
+            }
+
+            BlockNumber const rawTo = std::min(shard.to, _p->number());
+            BlockNumber const size = (rawTo - shard.from) / interval + 1;
+            BlockNumber const servedTo = shard.from + (size - 1) * interval;
+
+            if (servedTo + interval <= shard.to)
+            {
+                // Prioritize the uncovered tail so a peer covering the higher range fills the
+                // gap before advancing to a higher shard.
+                pendingShards.push_front(ShardRange{servedTo + interval, shard.to, true});
+                ++pendingRemainders;
+            }
+
+            findPeer = true;
+            auto blockRequest = m_config->msgFactory()->createBlockRequest();
+            blockRequest->setBlockDataFlag(blockDataFlag);
+            blockRequest->setNumber(shard.from);
+            if (size <= 1) [[unlikely]]
+            {
+                blockRequest->setSize(1);
+            }
+            else [[likely]]
+            {
+                blockRequest->setSize(size);
+                blockRequest->setBlockInterval(interval);
+            }
+            auto encodedData = blockRequest->encode();
+            // owned payload -> zero-copy through the front/gateway coroutine fast path
+            m_config->frontService()->sendMessageByNodeIDByOwnedPayload(
+                ModuleID::BlockSync, _p->nodeId(), std::move(encodedData));
+
+            batchMaxRequested = std::max(batchMaxRequested, servedTo);
+            m_config->blockStat().add(BlockSyncConfig::Requests);
+
+            BLKSYNC_LOG(DEBUG) << LOG_BADGE("Download") << LOG_BADGE("Request")
+                               << LOG_DESC("BlockRequested") << LOG_KV("from", shard.from)
+                               << LOG_KV("to", servedTo) << LOG_KV("peer", _p->nodeId()->shortHex())
+                               << LOG_KV("interval", blockRequest->blockInterval())
+                               << LOG_KV("curNum", m_config->blockNumber())
+                               << LOG_KV("peerArchived", _p->archivedBlockNumber())
+                               << LOG_KV("maxRequestNumber",
+                                      _isArchive ? m_maxRequestNumber.load() : batchMaxRequested)
+                               << LOG_KV("node", m_config->nodeID()->shortHex());
+
+            if (remaindersOnly)
+            {
+                return pendingRemainders > 0;
+            }
+            return !pendingShards.empty();
+        });
+        if (!findPeer)
+        {
+            auto const& missing = pendingShards.front();
+            BLKSYNC_LOG(WARNING) << LOG_BADGE("Download") << LOG_BADGE("Request")
+                                 << LOG_DESC("Couldn't find any peers to request blocks")
+                                 << LOG_KV("from", missing.from) << LOG_KV("to", missing.to);
+            break;
+        }
+    }
+
+    // Keep archive body backfill independent of normal sync batch state and target watermark.
+    if (!_isArchive && batchMaxRequested > 0)
+    {
+        m_maxRequestNumber.store(batchMaxRequested);
+        if (m_state.exchange(SyncState::Downloading) != SyncState::Downloading)
+        {
+            auto number = m_config->blockNumber();
+            auto highest = m_config->knownHighestNumber();
+            m_syncStartMs = utcSteadyTime();
+            m_syncStartNumber = number;
+            BLKSYNC_LOG(INFO) << LOG_DESC("SyncStarted") << LOG_KV("number", number)
+                              << LOG_KV("highest", highest) << LOG_KV("lag", highest - number)
+                              << LOG_KV("peers", m_syncStatus->peersSize());
+        }
+        m_downloadingTimer->start();
     }
 }
 
@@ -979,9 +1072,13 @@ void BlockSync::maintainPeersConnection()
         return true;
     });
     // delete the invalid peer
-    for (const auto& node : peersToDelete)
+    if (!peersToDelete.empty())
     {
-        m_syncStatus->deletePeer(node);
+        for (const auto& node : peersToDelete)
+        {
+            m_syncStatus->deletePeer(node);
+        }
+        notify();
     }
     if (m_config->enableSendBlockStatusByTree())
     {
@@ -1149,8 +1246,9 @@ void BlockSync::asyncGetSyncInfo(std::function<void(Error::Ptr, std::string)> _o
     syncInfo["blockNumber"] = currentNumber;
     syncInfo["archivedBlockNumber"] = m_config->archiveBlockNumber();
     syncInfo["latestHash"] = toHex(m_config->hash());
-    syncInfo["knownHighestNumber"] = m_config->knownHighestNumber();
-    syncInfo["knownLatestHash"] = toHex(m_config->knownLatestHash());
+    auto const [knownHighestNumber, knownLatestHash] = m_config->knownHighestBlock();
+    syncInfo["knownHighestNumber"] = knownHighestNumber;
+    syncInfo["knownLatestHash"] = toHex(knownLatestHash);
 
     Json::Value peersInfo(Json::arrayValue);
     m_syncStatus->foreachPeer([&](PeerStatus::Ptr _p) {
@@ -1224,7 +1322,7 @@ void BlockSync::syncArchivedBlockBody(bcos::protocol::BlockNumber archivedBlockN
                       << LOG_KV("topBlockNumber", topBlockNumber) << LOG_KV("from", from)
                       << LOG_KV("to", archivedBlockNumber - 1);
     m_lastArchivedRequestTime = std::chrono::system_clock::now();
-    requestBlocks(from, archivedBlockNumber - 1, bcos::ledger::FULL_BLOCK);
+    requestBlocks(from, archivedBlockNumber - 1, bcos::ledger::FULL_BLOCK, /*_isArchive=*/true);
 }
 
 void BlockSync::verifyAndCommitArchivedBlock(bcos::protocol::BlockNumber archivedBlockNumber)
