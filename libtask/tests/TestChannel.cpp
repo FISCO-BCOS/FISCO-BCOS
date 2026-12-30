@@ -3,14 +3,28 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/test/unit_test.hpp>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <future>
 #include <limits>
 #include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
+
+void taskTestFailAllocationAfter(std::size_t count);
+void taskTestResetAllocationFailure();
+
+namespace
+{
+struct AllocationFailureGuard
+{
+    explicit AllocationFailureGuard(std::size_t count) { taskTestFailAllocationAfter(count); }
+    ~AllocationFailureGuard() { taskTestResetAllocationFailure(); }
+};
+}  // namespace
 
 using namespace bcos::task;
 
@@ -1140,22 +1154,79 @@ Task<void> receiveRetirementResult(RetirementPayload::ChannelType& ch, std::prom
 
 struct PosterCopyProbe
 {
-    PosterCopyProbe(Channel<int>* _channel, std::atomic<bool>* _armed)
+    PosterCopyProbe(Channel<int>** _channel, std::atomic<bool>* _armed)
       : channel(_channel), armed(_armed)
     {}
     PosterCopyProbe(const PosterCopyProbe& other) : channel(other.channel), armed(other.armed)
     {
         if (armed->load(std::memory_order_relaxed))
         {
-            (void)channel->stats();
+            (void)(*channel)->stats();
         }
     }
     PosterCopyProbe(PosterCopyProbe&&) noexcept = default;
 
     void operator()(std::function<void()> f) { f(); }
 
-    Channel<int>* channel;
+    Channel<int>** channel;
     std::atomic<bool>* armed;
+};
+
+struct ProducerPosterCleanupProbe
+{
+    explicit ProducerPosterCleanupProbe(Channel<int>* _channel) : channel(_channel) {}
+    void operator()(std::function<void()> f) { f(); }
+    ~ProducerPosterCleanupProbe() { (void)channel->stats(); }
+
+    Channel<int>* channel;
+};
+
+struct PosterConcurrencyControl
+{
+    PosterConcurrencyControl()
+    {
+        for (auto& count : active)
+        {
+            count.store(0, std::memory_order_relaxed);
+        }
+    }
+
+    std::array<std::atomic<int>, 64> active;
+    std::atomic<std::size_t> nextId{0};
+    std::atomic<int> calls{0};
+    std::atomic<bool> duplicate{false};
+};
+
+struct StatefulPoster
+{
+    explicit StatefulPoster(std::shared_ptr<PosterConcurrencyControl> _control)
+      : control(std::move(_control)), id(control->nextId.fetch_add(1, std::memory_order_relaxed))
+    {}
+    StatefulPoster(const StatefulPoster& other)
+      : control(other.control), id(control->nextId.fetch_add(1, std::memory_order_relaxed))
+    {}
+    StatefulPoster(StatefulPoster&& other) noexcept
+      : control(std::move(other.control)), id(other.id)
+    {}
+
+    void operator()(std::function<void()> f)
+    {
+        control->calls.fetch_add(1, std::memory_order_relaxed);
+        if (id < control->active.size() &&
+            control->active[id].fetch_add(1, std::memory_order_acq_rel) != 0)
+        {
+            control->duplicate.store(true, std::memory_order_release);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        f();
+        if (id < control->active.size())
+        {
+            control->active[id].fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+
+    std::shared_ptr<PosterConcurrencyControl> control;
+    std::size_t id;
 };
 
 }  // namespace
@@ -1179,6 +1250,8 @@ BOOST_AUTO_TEST_CASE(receiverBehindRetiringSlotIsMatchedWithOldestProducer)
     auto secondFuture = secondResult.get_future();
     auto secondTask = receiveRetirementResult(ch, secondResult);
     secondTask.start();
+    bool secondCompletedBeforeRelease =
+        secondFuture.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
 
     RetirementPayload pushedValue(&control, 3);
     bool pushResult = ch.push(pushedValue);
@@ -1187,6 +1260,7 @@ BOOST_AUTO_TEST_CASE(receiverBehindRetiringSlotIsMatchedWithOldestProducer)
     joinGuard.join();
 
     BOOST_CHECK(!firstResult);
+    BOOST_CHECK(secondCompletedBeforeRelease);
     BOOST_CHECK(!pushResult);
     BOOST_CHECK(interveningParked);
     BOOST_CHECK(producer.await_resume());
@@ -1202,14 +1276,64 @@ BOOST_AUTO_TEST_CASE(consumerPosterCopyDoesNotRunUnderMutex)
 {
     std::atomic<bool> armed{false};
     Channel<int>* self = nullptr;
-    Channel<int> ch(PosterCopyProbe(self, &armed), 1);
+    Channel<int> ch(PosterCopyProbe(&self, &armed), 1);
     self = &ch;
     armed.store(true);
+    PosterCopyProbe directProbe(&self, &armed);
+    auto directCopy = directProbe;
+    (void)directCopy;
 
     auto receive = ch.recv();
     BOOST_CHECK(receive.await_suspend(std::noop_coroutine()));
     BOOST_CHECK(ch.push(1));
     BOOST_CHECK_EQUAL(receive.await_resume(), 1);
+}
+
+BOOST_AUTO_TEST_CASE(producerRegistrationFailureReleasesPosterOutsideLocks)
+{
+    Channel<int> ch(inlinePoster(), 1);
+    BOOST_REQUIRE(ch.push(0));
+    auto sender = ch.send(1, ProducerPosterCleanupProbe(&ch));
+    std::exception_ptr error;
+    {
+        AllocationFailureGuard guard(1);
+        try
+        {
+            (void)sender.await_suspend(std::noop_coroutine());
+        }
+        catch (...)
+        {
+            error = std::current_exception();
+        }
+    }
+
+    BOOST_REQUIRE(error);
+    BOOST_CHECK_THROW(std::rethrow_exception(error), std::bad_alloc);
+    BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 0U);
+    BOOST_CHECK_EQUAL(ch.stats().count, 1U);
+}
+
+BOOST_AUTO_TEST_CASE(concurrentConsumerDispatchUsesPrivatePosterInstances)
+{
+    auto control = std::make_shared<PosterConcurrencyControl>();
+    Channel<int> ch(StatefulPoster(control), 2);
+    auto first = ch.recv();
+    auto second = ch.recv();
+    BOOST_REQUIRE(first.await_suspend(std::noop_coroutine()));
+    BOOST_REQUIRE(second.await_suspend(std::noop_coroutine()));
+
+    bool firstResult = false;
+    bool secondResult = false;
+    std::thread firstThread([&] { firstResult = ch.push(1); });
+    std::thread secondThread([&] { secondResult = ch.push(2); });
+    firstThread.join();
+    secondThread.join();
+
+    BOOST_CHECK(firstResult);
+    BOOST_CHECK(secondResult);
+    BOOST_CHECK_EQUAL(control->calls.load(), 2);
+    BOOST_CHECK(!control->duplicate.load());
+    BOOST_CHECK_EQUAL(first.await_resume() + second.await_resume(), 3);
 }
 
 BOOST_AUTO_TEST_CASE(pushKeepsStateAliveAcrossSizeCallback)

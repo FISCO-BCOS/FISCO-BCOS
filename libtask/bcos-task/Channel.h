@@ -100,7 +100,8 @@ class Channel
 public:
     // A poster owns its captured state independently of the waiting coroutine. Accepted handlers
     // may be invoked or destroyed on any thread; unexecuted handlers must be destroyed outside
-    // executor-internal locks because their destructor can resume the waiter inline.
+    // executor-internal locks because their destructor can resume the waiter inline. Consumer
+    // posters are copied privately for each dispatch outside State::mutex.
     using Poster = std::function<void(std::function<void()>)>;
     using Ptr = std::shared_ptr<Channel>;
 
@@ -212,17 +213,27 @@ private:
             Cancelled,
         };
 
+        enum class PosterKind
+        {
+            None,
+            Consumer,
+            Producer,
+        };
+
         WaitRecord(std::shared_ptr<State> _state, std::coroutine_handle<> _handle,
             std::shared_ptr<Poster> _poster, ProducerSlot* _prodSlot = nullptr)
           : state(std::move(_state)),
             handle(_handle),
             poster(std::move(_poster)),
+            posterKind(_prodSlot ? PosterKind::Producer :
+                                   (poster ? PosterKind::Consumer : PosterKind::None)),
             prodSlot(_prodSlot)
         {}
 
         std::shared_ptr<State> state;
         std::coroutine_handle<> handle{};
         std::shared_ptr<Poster> poster;
+        PosterKind posterKind = PosterKind::None;
         Phase phase = Phase::Parked;  // guarded by state->mutex
         ProducerSlot* prodSlot =
             nullptr;  // non-null only while linked/parked; guarded by state->mutex
@@ -400,6 +411,16 @@ private:
 
         void unlinkProd(ProducerSlot& slot) noexcept;
 
+        void matchProducerLocked(std::optional<T>& out, WakeChain& wakes) noexcept
+        {
+            auto* producer = std::addressof(producerWaiters.front());
+            out.emplace(std::move(producer->value->value()));
+            *producer->ok = true;
+            unlinkProd(*producer);
+            producer->record->phase = WaitRecord::Phase::Queued;
+            wakes.push(producer->record);
+        }
+
         // Match waiting consumers first so a receiver cannot park behind a producer during slot
         // retirement. Then move fitting producers into freed slots in FIFO order. Low-watermark
         // hysteresis applies only to ring admission: wait for capacity/8 free slots before waking
@@ -412,13 +433,8 @@ private:
             }
             while (!producerWaiters.empty() && !consumerWaiters.empty())
             {
-                auto* producer = std::addressof(producerWaiters.front());
                 auto* consumer = std::addressof(consumerWaiters.front());
-                consumer->value->emplace(std::move(producer->value->value()));
-                *producer->ok = true;
-                unlinkProd(*producer);
-                producer->record->phase = WaitRecord::Phase::Queued;
-                wakes.push(producer->record);
+                matchProducerLocked(*consumer->value, wakes);
                 consumerWaiters.pop_front();
                 consumer->record->phase = WaitRecord::Phase::Queued;
                 wakes.push(consumer->record);
@@ -488,22 +504,46 @@ private:
         {
             return;
         }
+        std::shared_ptr<Poster> poster;
+        typename WaitRecord::PosterKind posterKind;
         {
             std::lock_guard lock(record->state->mutex);
             if (record->phase != WaitRecord::Phase::Queued)
             {
                 return;
             }
+            poster = record->poster;
+            posterKind = record->posterKind;
         }
         try
         {
             auto job = std::make_shared<WakeJob>(record);
             std::function<void()> task = [job]() mutable { job->run(); };
-            if (record->poster && *record->poster)
+            if (poster && *poster)
             {
                 try
                 {
-                    (*record->poster)(std::move(task));
+                    if (posterKind == WaitRecord::PosterKind::Consumer)
+                    {
+                        Poster privatePoster = *poster;
+                        {
+                            std::lock_guard lock(record->state->mutex);
+                            if (record->phase != WaitRecord::Phase::Queued)
+                            {
+                                return;
+                            }
+                        }
+                        privatePoster(std::move(task));
+                        return;
+                    }
+                    {
+                        std::lock_guard lock(record->state->mutex);
+                        if (record->phase != WaitRecord::Phase::Queued)
+                        {
+                            return;
+                        }
+                    }
+                    (*poster)(std::move(task));
                     return;
                 }
                 catch (...)
@@ -649,6 +689,12 @@ private:
                     m_error = m_state->closeError;
                     return false;
                 }
+                else if (!m_state->producerWaiters.empty())
+                {
+                    m_state->matchProducerLocked(m_value, wakes);
+                    selfRecord.phase = WaitRecord::Phase::Queued;
+                    m_selfRecord = std::addressof(selfRecord);
+                }
                 else
                 {
                     m_node.value = &m_value;
@@ -658,14 +704,17 @@ private:
                     return true;
                 }
             }
-            m_value.emplace(std::move(*retiredSlot->value));
-            retiredSlot->value.reset();
+            if (retiredSlot)
             {
-                std::lock_guard lock(selfRecord.state->mutex);
-                if (!selfRecord.state->closed)
+                m_value.emplace(std::move(*retiredSlot->value));
+                retiredSlot->value.reset();
                 {
-                    selfRecord.state->freeSlots.push_back(*retiredSlot);
-                    selfRecord.state->fulfillProducersLocked(wakes);
+                    std::lock_guard lock(selfRecord.state->mutex);
+                    if (!selfRecord.state->closed)
+                    {
+                        selfRecord.state->freeSlots.push_back(*retiredSlot);
+                        selfRecord.state->fulfillProducersLocked(wakes);
+                    }
                 }
             }
             dispatchWakes(wakes);
@@ -772,54 +821,102 @@ private:
 
         bool await_suspend(std::coroutine_handle<> handle)
         {
+            enum class Action
+            {
+                Direct,
+                Enqueue,
+                Closed,
+                Prepare,
+                Parked,
+            };
+
             WaitRecord selfRecord(m_state, handle, {});
             std::shared_ptr<WaitRecord> consumerWake;
+            std::shared_ptr<Poster> preparedPoster;
+            std::shared_ptr<WaitRecord> preparedRecord;
+            auto handoff = [&] {
+                auto* consumer = std::addressof(m_state->consumerWaiters.front());
+                consumer->value->emplace(std::move(*m_value));
+                m_state->consumerWaiters.pop_front();
+                m_ok = true;
+                consumer->record->phase = WaitRecord::Phase::Queued;
+                consumerWake = consumer->record;
+                selfRecord.phase = WaitRecord::Phase::Queued;
+                m_selfRecord = std::addressof(selfRecord);
+            };
+
+            for (int attempt = 0; attempt < 2; ++attempt)
             {
-                std::lock_guard lock(m_state->mutex);
-                if (m_state->closed || !m_state->canEverFit(m_node.bytes))
+                Action action = Action::Closed;
                 {
-                    m_ok = false;
-                    return false;
-                }
-                if (!m_state->consumerWaiters.empty() && m_state->producerWaiters.empty())
-                {
-                    auto* consumer = std::addressof(m_state->consumerWaiters.front());
-                    consumer->value->emplace(std::move(*m_value));
-                    m_state->consumerWaiters.pop_front();
-                    m_ok = true;
-                    consumer->record->phase = WaitRecord::Phase::Queued;
-                    consumerWake = consumer->record;
-                    selfRecord.phase = WaitRecord::Phase::Queued;
-                    m_selfRecord = std::addressof(selfRecord);
-                }
-                else if (m_state->producerWaiters.empty() && m_state->hasSpaceFor(m_node.bytes))
-                {
-                    m_state->enqueue(*m_value, m_node.bytes);
-                    m_ok = true;
-                    return false;
-                }
-                else
-                {
-                    std::unique_lock<std::mutex> tokenLock;
-                    if (m_cancelState)
+                    std::lock_guard lock(m_state->mutex);
+                    if (m_state->closed || !m_state->canEverFit(m_node.bytes))
                     {
-                        tokenLock = std::unique_lock<std::mutex>(m_cancelState->mutex);
-                        if (m_cancelState->cancelled || m_cancelState->record.lock())
+                        m_ok = false;
+                        action = Action::Closed;
+                    }
+                    else if (!m_state->consumerWaiters.empty() && m_state->producerWaiters.empty())
+                    {
+                        handoff();
+                        action = Action::Direct;
+                    }
+                    else if (m_state->producerWaiters.empty() && m_state->hasSpaceFor(m_node.bytes))
+                    {
+                        m_state->enqueue(*m_value, m_node.bytes);
+                        m_ok = true;
+                        action = Action::Enqueue;
+                    }
+                    else if (attempt == 0)
+                    {
+                        action = Action::Prepare;
+                    }
+                    else
+                    {
+                        std::unique_lock<std::mutex> tokenLock;
+                        if (m_cancelState)
+                        {
+                            tokenLock = std::unique_lock<std::mutex>(m_cancelState->mutex);
+                        }
+                        if (m_cancelState &&
+                            (m_cancelState->cancelled || m_cancelState->record.lock()))
                         {
                             m_ok = false;
-                            return false;
+                            action = Action::Closed;
+                        }
+                        else
+                        {
+                            m_node.record = std::move(preparedRecord);
+                            if (m_cancelState)
+                            {
+                                m_node.cancelState = m_cancelState;
+                                m_cancelState->record = m_node.record;
+                            }
+                            m_state->linkProd(m_node);
+                            action = Action::Parked;
                         }
                     }
-                    m_node.record = std::make_shared<WaitRecord>(
-                        m_state, handle, std::make_shared<Poster>(std::move(m_poster)), &m_node);
-                    if (m_cancelState)
-                    {
-                        m_node.cancelState = m_cancelState;
-                        m_cancelState->record = m_node.record;
-                    }
-                    m_state->linkProd(m_node);
+                }
+                preparedRecord.reset();
+                preparedPoster.reset();
+
+                if (action == Action::Direct)
+                {
+                    break;
+                }
+                if (action == Action::Enqueue || action == Action::Closed)
+                {
+                    return false;
+                }
+                if (action == Action::Parked)
+                {
                     return true;
                 }
+                if (m_poster)
+                {
+                    preparedPoster = std::make_shared<Poster>(std::move(m_poster));
+                }
+                preparedRecord = std::make_shared<WaitRecord>(
+                    m_state, handle, std::move(preparedPoster), &m_node);
             }
             dispatchWake(consumerWake);
             consumerWake.reset();
