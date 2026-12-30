@@ -22,6 +22,7 @@
 #include "PBFTMessage.h"
 #include "PBFTProposal.h"
 #include "bcos-pbft/pbft/protocol/proto/PBFT.pb.h"
+#include "bcos-pbft/pbft/utilities/PacketTypeDigest.h"
 
 
 #include <bcos-protocol/Common.h>
@@ -37,12 +38,35 @@ PBFTViewChangeMsg::PBFTViewChangeMsg(std::shared_ptr<RawViewChangeMessage> _rawV
     m_packetType = PacketType::ViewChangePacket;
     m_preparedProposalList = std::make_shared<PBFTMessageList>();
     m_rawViewChange = _rawViewChange;
+    m_embedded = true;
     PBFTViewChangeMsg::deserializeToObject();
 }
 
 bytesPointer PBFTViewChangeMsg::encode(CryptoSuite::Ptr, KeyPairInterface::Ptr) const
 {
     return encodePBObject(m_rawViewChange);
+}
+
+bool PBFTViewChangeMsg::verifySignature(CryptoSuite::Ptr _cryptoSuite, PublicPtr _pubKey)
+{
+    if (m_embedded)
+    {
+        // Standalone messages get a freshly computed digest from PBFTCodec. The NewView list
+        // carries serialized payloads with signature fields attached after signing, so
+        // recompute the unsigned payload digest without mutating the parent message.
+        auto unsignedMessage = std::make_shared<RawViewChangeMessage>(*m_rawViewChange);
+        unsignedMessage->mutable_message()->clear_signaturehash();
+        unsignedMessage->mutable_message()->clear_signaturedata();
+        auto payload = encodePBObject(unsignedMessage);
+        auto digest =
+            PacketTypeDigest::compute(version(), static_cast<int32_t>(PacketType::ViewChangePacket),
+                ref(*payload), _cryptoSuite->hashImpl());
+        if (digest != signatureDataHash())
+        {
+            return false;
+        }
+    }
+    return PBFTBaseMessage::verifySignature(_cryptoSuite, _pubKey);
 }
 
 void PBFTViewChangeMsg::decode(bytesConstRef _data)
