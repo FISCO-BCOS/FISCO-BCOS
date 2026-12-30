@@ -834,22 +834,10 @@ private:
             };
 
             WaitRecord selfRecord(m_state, handle, {});
-            struct SelfCleanup
-            {
-                SendAwaitable& self;
-                WaitRecord& record;
-                ~SelfCleanup()
-                {
-                    std::lock_guard lock(record.state->mutex);
-                    if (record.phase != WaitRecord::Phase::Cancelled)
-                    {
-                        self.m_selfRecord = nullptr;
-                    }
-                }
-            } selfCleanup{*this, selfRecord};
             std::shared_ptr<WaitRecord> consumerWake;
             std::shared_ptr<Poster> preparedPoster;
             std::shared_ptr<WaitRecord> preparedRecord;
+            std::shared_ptr<WaitRecord> preparedSelfRecord;
             auto handoff = [&] {
                 auto* consumer = std::addressof(m_state->consumerWaiters.front());
                 consumer->value->emplace(std::move(*m_value));
@@ -860,27 +848,27 @@ private:
                 selfRecord.phase = WaitRecord::Phase::Queued;
                 m_selfRecord = std::addressof(selfRecord);
             };
-            auto armSelf = [&] {
-                selfRecord.phase = WaitRecord::Phase::Queued;
-                m_selfRecord = std::addressof(selfRecord);
+            auto armSelf = [&](WaitRecord* record) {
+                record->phase = WaitRecord::Phase::Queued;
+                m_selfRecord = record;
             };
-            auto finishSelf = [&] {
-                std::lock_guard lock(selfRecord.state->mutex);
-                if (selfRecord.phase == WaitRecord::Phase::Cancelled)
+            auto finishSelf = [&](WaitRecord* record) {
+                std::lock_guard lock(record->state->mutex);
+                if (record->phase == WaitRecord::Phase::Cancelled)
                 {
                     return true;
                 }
-                selfRecord.phase = WaitRecord::Phase::Resuming;
+                record->phase = WaitRecord::Phase::Resuming;
                 m_selfRecord = nullptr;
                 return false;
             };
-            auto disarmSelf = [&] {
-                std::lock_guard lock(selfRecord.state->mutex);
-                if (selfRecord.phase == WaitRecord::Phase::Cancelled)
+            auto disarmSelf = [&](WaitRecord* record) {
+                std::lock_guard lock(record->state->mutex);
+                if (record->phase == WaitRecord::Phase::Cancelled)
                 {
                     return true;
                 }
-                selfRecord.phase = WaitRecord::Phase::Parked;
+                record->phase = WaitRecord::Phase::Parked;
                 m_selfRecord = nullptr;
                 return false;
             };
@@ -938,12 +926,12 @@ private:
                 }
                 if (attempt > 0 && (action == Action::Closed || action == Action::Enqueue))
                 {
-                    armSelf();
+                    armSelf(preparedSelfRecord.get());
                 }
                 preparedRecord.reset();
                 preparedPoster.reset();
                 if (attempt > 0 && (action == Action::Closed || action == Action::Enqueue) &&
-                    finishSelf())
+                    finishSelf(preparedSelfRecord.get()))
                 {
                     return true;
                 }
@@ -962,7 +950,9 @@ private:
                 }
                 try
                 {
-                    armSelf();
+                    preparedSelfRecord =
+                        std::make_shared<WaitRecord>(m_state, handle, std::shared_ptr<Poster>{});
+                    armSelf(preparedSelfRecord.get());
                     if (m_poster)
                     {
                         preparedPoster = std::make_shared<Poster>(std::move(m_poster));
@@ -972,20 +962,20 @@ private:
                 }
                 catch (...)
                 {
-                    if (finishSelf())
+                    if (finishSelf(preparedSelfRecord.get()))
                     {
                         return true;
                     }
                     throw;
                 }
-                if (disarmSelf())
+                if (disarmSelf(preparedSelfRecord.get()))
                 {
                     return true;
                 }
             }
             dispatchWake(consumerWake);
             consumerWake.reset();
-            if (finishSelf())
+            if (finishSelf(std::addressof(selfRecord)))
             {
                 return true;
             }
