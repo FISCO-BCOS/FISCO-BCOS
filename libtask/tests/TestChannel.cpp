@@ -548,26 +548,6 @@ Task<void> sendAndResetTask(
     done.store(1, std::memory_order_release);
 }
 
-struct ReentrantPayload
-{
-    std::function<void()> onDestroy;
-    ~ReentrantPayload()
-    {
-        if (onDestroy)
-        {
-            onDestroy();
-        }
-    }
-};
-
-using ReentrantChannel = Channel<std::shared_ptr<ReentrantPayload>>;
-
-Task<void> sendReentrantPayload(ReentrantChannel& ch, std::shared_ptr<ReentrantPayload> value,
-    std::shared_ptr<ReentrantChannel::SendCancelState> token, std::atomic<int>& result)
-{
-    bool ok = co_await ch.send(std::move(value), {}, std::move(token));
-    result.store(ok ? 1 : 0, std::memory_order_release);
-}
 }  // namespace
 
 BOOST_AUTO_TEST_CASE(inlineConsumerDestroyingSenderRevokesInitiatorSelfWake)
@@ -634,44 +614,6 @@ BOOST_AUTO_TEST_CASE(cancelSkipsPosterForSiblingRevokedByEarlierWake)
     BOOST_CHECK(!sibling.has_value());
     BOOST_CHECK_EQUAL(siblingResult.load(), 99);
     BOOST_CHECK_EQUAL(siblingPosterCalls, 0);
-}
-
-BOOST_AUTO_TEST_CASE(closeDestroysQueuedPayloadOutsideChannelMutex)
-{
-    ReentrantChannel ch(inlinePoster(), 2);
-    std::atomic<int> destroyed{0};
-    auto payload = std::make_shared<ReentrantPayload>();
-    payload->onDestroy = [&] {
-        BOOST_CHECK(ch.closed());
-        destroyed.fetch_add(1, std::memory_order_relaxed);
-    };
-    BOOST_REQUIRE(ch.push(payload));
-
-    ch.cancel();
-
-    BOOST_CHECK_EQUAL(destroyed.load(), 1);
-}
-
-BOOST_AUTO_TEST_CASE(targetedCancelDestroysProducerPayloadOutsideChannelMutex)
-{
-    ReentrantChannel ch(inlinePoster(), 1);
-    BOOST_REQUIRE(ch.push(std::shared_ptr<ReentrantPayload>{}));
-    auto token = std::make_shared<ReentrantChannel::SendCancelState>();
-    std::atomic<int> destroyed{0};
-    std::atomic<int> result{99};
-    auto payload = std::make_shared<ReentrantPayload>();
-    payload->onDestroy = [&] {
-        BOOST_CHECK(!ch.closed());
-        destroyed.fetch_add(1, std::memory_order_relaxed);
-    };
-
-    auto sender = sendReentrantPayload(ch, std::move(payload), token, result);
-    sender.start();
-    BOOST_REQUIRE_EQUAL(ch.stats().producerWaiters, 1U);
-    token->cancel();
-
-    BOOST_CHECK_EQUAL(result.load(), 0);
-    BOOST_CHECK_EQUAL(destroyed.load(), 1);
 }
 
 BOOST_AUTO_TEST_CASE(cancelInlineReentrantSiblingDestroyDoesNotResumeFreedFrame)
@@ -887,71 +829,6 @@ BOOST_AUTO_TEST_CASE(parkedConsumerHandoffBypassesRingAndKeepsQueueInvariant)
     BOOST_CHECK_EQUAL(out, 7);
 }
 
-namespace
-{
-struct MoveBudget
-{
-    std::atomic<bool> active{false};
-    std::atomic<int> movesBeforeThrow{0};
-};
-
-struct ThrowOnMoveItem
-{
-    int tag = 0;
-    std::size_t bytes = 0;
-    std::shared_ptr<MoveBudget> budget;
-
-    ThrowOnMoveItem() = default;
-    ThrowOnMoveItem(int _tag, std::size_t _bytes, std::shared_ptr<MoveBudget> _budget)
-      : tag(_tag), bytes(_bytes), budget(std::move(_budget))
-    {}
-
-    ThrowOnMoveItem(const ThrowOnMoveItem&) = delete;
-    ThrowOnMoveItem& operator=(const ThrowOnMoveItem&) = delete;
-
-    ThrowOnMoveItem(ThrowOnMoveItem&& other)
-      : tag(other.tag), bytes(other.bytes), budget(other.budget)
-    {
-        if (budget && budget->active.load(std::memory_order_relaxed))
-        {
-            int const prev = budget->movesBeforeThrow.fetch_sub(1, std::memory_order_relaxed);
-            if (prev == 0)
-            {
-                budget->active.store(false, std::memory_order_relaxed);
-                throw std::runtime_error("injected item move failure");
-            }
-        }
-    }
-
-    ThrowOnMoveItem& operator=(ThrowOnMoveItem&&) = delete;
-};
-
-Task<void> sendItemStoreResult(Channel<ThrowOnMoveItem>& ch, ThrowOnMoveItem value,
-    Channel<ThrowOnMoveItem>::Poster poster,
-    std::shared_ptr<Channel<ThrowOnMoveItem>::SendCancelState> token, std::atomic<int>& result)
-{
-    bool ok = co_await ch.send(std::move(value), std::move(poster), std::move(token));
-    result.store(ok ? 1 : 0, std::memory_order_release);
-}
-}  // namespace
-
-BOOST_AUTO_TEST_CASE(recvResultMoveFailureIsReportedAfterDequeue)
-{
-    auto budget = std::make_shared<MoveBudget>();
-    Channel<ThrowOnMoveItem> ch(
-        inlinePoster(), 1, 100, [](const ThrowOnMoveItem& item) { return item.bytes; });
-    ThrowOnMoveItem item(7, 1, budget);
-    BOOST_REQUIRE(ch.push(item));
-    auto ra = ch.recv();
-    BOOST_CHECK(!ra.await_suspend(std::noop_coroutine()));
-
-    budget->movesBeforeThrow.store(0, std::memory_order_relaxed);
-    budget->active.store(true, std::memory_order_release);
-    BOOST_CHECK_THROW(ra.await_resume(), std::runtime_error);
-    BOOST_CHECK_EQUAL(ch.stats().count, 0U);
-    BOOST_CHECK_EQUAL(ch.stats().bytes, 0U);
-}
-
 BOOST_AUTO_TEST_CASE(cancelAdvancesEligibleProducersBehindCancelledHeadWithoutRecv)
 {
     Channel<int> ch(
@@ -999,188 +876,8 @@ BOOST_AUTO_TEST_CASE(cancelAdvancesEligibleProducersBehindCancelledHeadWithoutRe
     BOOST_CHECK_EQUAL(ch.stats().count, 0U);
 }
 
-BOOST_AUTO_TEST_CASE(recvFulfillItemMoveFailureKeepsPoppedItemAndDispatchesAllCommittedWakes)
-{
-    auto budget = std::make_shared<MoveBudget>();
-    std::vector<std::function<void()>> posted;
-    Channel<ThrowOnMoveItem> ch(
-        inlinePoster(), 64, 100, [](const ThrowOnMoveItem& item) { return item.bytes; });
-
-    ThrowOnMoveItem filler(-1, 90, budget);
-    BOOST_REQUIRE(ch.push(filler));
-
-    std::vector<std::shared_ptr<Channel<ThrowOnMoveItem>::SendCancelState>> tokens(10);
-    std::vector<std::shared_ptr<std::atomic<int>>> results(10);
-    std::vector<std::optional<Task<void>>> tasks;
-    tasks.reserve(10);
-    for (int i = 0; i < 10; ++i)
-    {
-        tokens[i] = std::make_shared<Channel<ThrowOnMoveItem>::SendCancelState>();
-        results[i] = std::make_shared<std::atomic<int>>(99);
-        tasks.emplace_back(sendItemStoreResult(
-            ch, ThrowOnMoveItem(100 + i, 20, budget),
-            [&](std::function<void()> f) { posted.push_back(std::move(f)); }, tokens[i],
-            *results[i]));
-        tasks.back()->start();
-    }
-    BOOST_REQUIRE_EQUAL(ch.stats().producerWaiters, 10U);
-
-    // Pop the 90B filler. Budget = 5 moves: pop filler (1) + 4 producers succeed, then the 5th
-    // producer's move throws after those 4 are already committed into the local wake batch.
-    budget->movesBeforeThrow.store(5, std::memory_order_relaxed);
-    budget->active.store(true, std::memory_order_release);
-
-    bool threw = false;
-    int poppedTag = -999;
-    {
-        auto ra = ch.recv();
-        try
-        {
-            BOOST_CHECK(!ra.await_suspend(std::noop_coroutine()));
-            poppedTag = ra.await_resume().tag;
-        }
-        catch (...)
-        {
-            threw = true;
-        }
-    }
-
-    BOOST_CHECK(!threw);
-    BOOST_CHECK_EQUAL(poppedTag, -1);         // recv's own popped item was not lost
-    BOOST_CHECK_EQUAL(ch.stats().count, 5U);  // 4 pre-failure + index 5 backfills freed budget
-    BOOST_CHECK_EQUAL(ch.stats().bytes, 100U);
-    BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 4U);  // indices 6..9 still parked
-    BOOST_CHECK_EQUAL(posted.size(), 6U);  // indices 0..5 (incl. rejected index 4) all dispatched
-
-    for (auto& f : posted)
-    {
-        f();
-    }
-    posted.clear();
-
-    for (int i = 0; i < 6; ++i)
-    {
-        int const expected = (i == 4) ? 0 : 1;
-        BOOST_CHECK_EQUAL(results[i]->load(), expected);
-    }
-    for (int i = 6; i < 10; ++i)
-    {
-        BOOST_CHECK_EQUAL(results[i]->load(), 99);
-    }
-
-    ch.cancel();
-    for (auto& f : posted)
-    {
-        f();
-    }
-    posted.clear();
-    for (int i = 6; i < 10; ++i)
-    {
-        BOOST_CHECK_EQUAL(results[i]->load(), 0);
-    }
-}
-
-BOOST_AUTO_TEST_CASE(frameDestroyFulfillMoveFailureStillDispatchesCollectedWakes)
-{
-    auto budget = std::make_shared<MoveBudget>();
-    std::vector<std::function<void()>> posted;
-    Channel<ThrowOnMoveItem> ch(
-        inlinePoster(), 64, 100, [](const ThrowOnMoveItem& item) { return item.bytes; });
-
-    ThrowOnMoveItem filler(-1, 80, budget);
-    BOOST_REQUIRE(ch.push(filler));
-
-    std::vector<std::shared_ptr<Channel<ThrowOnMoveItem>::SendCancelState>> tokens(10);
-    std::vector<std::shared_ptr<std::atomic<int>>> results(10);
-    std::vector<std::optional<Task<void>>> tasks;
-    tasks.reserve(10);
-    for (int i = 0; i < 10; ++i)
-    {
-        std::size_t const bytes = (i == 0) ? 30 : 4;
-        tokens[i] = std::make_shared<Channel<ThrowOnMoveItem>::SendCancelState>();
-        results[i] = std::make_shared<std::atomic<int>>(99);
-        tasks.emplace_back(sendItemStoreResult(
-            ch, ThrowOnMoveItem(100 + i, bytes, budget),
-            [&](std::function<void()> f) { posted.push_back(std::move(f)); }, tokens[i],
-            *results[i]));
-        tasks.back()->start();
-    }
-    BOOST_REQUIRE_EQUAL(ch.stats().producerWaiters, 10U);
-
-    // Destroy 30B head (index 0): its frame destructor reconsiders 4B followers (#1..#6 fit
-    // byte budget). Two followers move fine, follower #3's move throws inside ~SendAwaitable.
-    budget->movesBeforeThrow.store(2, std::memory_order_relaxed);
-    budget->active.store(true, std::memory_order_release);
-    tasks[0].reset();
-
-    BOOST_CHECK_EQUAL(ch.stats().producerWaiters, 3U);  // indices 7..9 still linked
-    BOOST_CHECK_EQUAL(posted.size(), 6U);               // indices 1..6 wakes all dispatched
-
-    for (auto& f : posted)
-    {
-        f();
-    }
-    posted.clear();
-
-    for (int i = 1; i <= 6; ++i)
-    {
-        int const expected = (i == 3) ? 0 : 1;
-        BOOST_CHECK_EQUAL(results[i]->load(), expected);
-    }
-    for (int i = 7; i < 10; ++i)
-    {
-        BOOST_CHECK_EQUAL(results[i]->load(), 99);
-    }
-
-    ch.cancel();
-    for (auto& f : posted)
-    {
-        f();
-    }
-    posted.clear();
-    for (int i = 7; i < 10; ++i)
-    {
-        BOOST_CHECK_EQUAL(results[i]->load(), 0);
-    }
-}
-
 namespace
 {
-struct MovedFromReentrant
-{
-    using ChannelType = Channel<MovedFromReentrant>;
-
-    MovedFromReentrant(ChannelType* _channel, std::atomic<int>* _destroyed, int _tag)
-      : channel(_channel), destroyed(_destroyed), tag(_tag)
-    {}
-    MovedFromReentrant(MovedFromReentrant&&) noexcept = default;
-    MovedFromReentrant& operator=(MovedFromReentrant&&) noexcept = default;
-    MovedFromReentrant(const MovedFromReentrant&) = delete;
-    MovedFromReentrant& operator=(const MovedFromReentrant&) = delete;
-
-    ~MovedFromReentrant()
-    {
-        if (channel)
-        {
-            (void)channel->closed();
-        }
-        if (destroyed)
-        {
-            destroyed->fetch_add(1, std::memory_order_relaxed);
-        }
-    }
-
-    ChannelType* channel;
-    std::atomic<int>* destroyed;
-    int tag;
-};
-
-Task<void> sendMovedFromReentrant(
-    MovedFromReentrant::ChannelType& ch, MovedFromReentrant value, std::atomic<int>& result)
-{
-    result.store(co_await ch.send(std::move(value)) ? 1 : 0, std::memory_order_release);
-}
-
 Task<void> sendSizeResult(Channel<std::size_t>& ch, std::size_t value, std::atomic<int>& result)
 {
     result.store(co_await ch.send(value) ? 1 : 0, std::memory_order_release);
@@ -1211,33 +908,6 @@ Task<void> consumeSequence(
     }
 }
 }  // namespace
-
-BOOST_AUTO_TEST_CASE(recvRetiresMovedFromPayloadOutsideMutexBeforeProducerRefill)
-{
-    MovedFromReentrant::ChannelType ch(inlinePoster(), 1);
-    std::atomic<int> destroyed{0};
-    MovedFromReentrant filler(&ch, &destroyed, 1);
-    BOOST_REQUIRE(ch.push(filler));
-    filler.channel = nullptr;
-    filler.destroyed = nullptr;
-
-    std::atomic<int> producerResult{99};
-    auto producer = sendMovedFromReentrant(ch, MovedFromReentrant(&ch, nullptr, 2), producerResult);
-    producer.start();
-    BOOST_REQUIRE_EQUAL(ch.stats().producerWaiters, 1U);
-
-    auto first = ch.recv();
-    (void)first.await_suspend(std::noop_coroutine());
-    BOOST_CHECK_EQUAL(destroyed.load(), 1);
-    BOOST_CHECK_EQUAL(producerResult.load(), 1);
-    BOOST_CHECK_EQUAL(first.await_resume().tag, 1);
-    BOOST_CHECK_EQUAL(ch.stats().count, 1U);
-
-    auto second = ch.recv();
-    (void)second.await_suspend(std::noop_coroutine());
-    BOOST_CHECK_EQUAL(second.await_resume().tag, 2);
-    BOOST_CHECK_EQUAL(ch.stats().count, 0U);
-}
 
 BOOST_AUTO_TEST_CASE(pushMeasuresOutsideMutexForRing)
 {
@@ -1438,51 +1108,56 @@ struct RetirementPayload
     int tag;
 };
 
-struct ReentrantMovePayload
+struct RetirementJoinGuard
 {
-    using ChannelType = Channel<ReentrantMovePayload>;
+    RetirementControl& control;
+    std::thread& thread;
 
-    ReentrantMovePayload(ChannelType* _channel, std::atomic<bool>* _armed, int _tag)
-      : channel(_channel), armed(_armed), tag(_tag)
+    void join()
+    {
+        control.release.store(true);
+        control.release.notify_one();
+        if (thread.joinable())
+        {
+            thread.join();
+        }
+    }
+
+    ~RetirementJoinGuard() { join(); }
+};
+
+Task<void> receiveRetirementResult(RetirementPayload::ChannelType& ch, std::promise<int>& result)
+{
+    try
+    {
+        result.set_value((co_await ch.recv()).tag);
+    }
+    catch (...)
+    {
+        result.set_exception(std::current_exception());
+    }
+}
+
+struct PosterCopyProbe
+{
+    PosterCopyProbe(Channel<int>* _channel, std::atomic<bool>* _armed)
+      : channel(_channel), armed(_armed)
     {}
-    ReentrantMovePayload(ReentrantMovePayload&& other)
-      : channel(other.channel), armed(other.armed), tag(other.tag)
+    PosterCopyProbe(const PosterCopyProbe& other) : channel(other.channel), armed(other.armed)
     {
         if (armed->load(std::memory_order_relaxed))
         {
             (void)channel->stats();
         }
     }
-    ReentrantMovePayload& operator=(ReentrantMovePayload&&) = default;
-    ReentrantMovePayload(const ReentrantMovePayload&) = delete;
-    ReentrantMovePayload& operator=(const ReentrantMovePayload&) = delete;
+    PosterCopyProbe(PosterCopyProbe&&) noexcept = default;
 
-    ChannelType* channel;
+    void operator()(std::function<void()> f) { f(); }
+
+    Channel<int>* channel;
     std::atomic<bool>* armed;
-    int tag;
 };
 
-struct ThrowingMovePayload
-{
-    ThrowingMovePayload(std::atomic<bool>* _throwOnMove, int _tag)
-      : throwOnMove(_throwOnMove), tag(_tag)
-    {}
-    ThrowingMovePayload(ThrowingMovePayload&& other)
-      : throwOnMove(other.throwOnMove), tag(other.tag)
-    {
-        if (throwOnMove->load(std::memory_order_relaxed))
-        {
-            other.tag = -1;
-            throw std::runtime_error("injected receive move failure");
-        }
-    }
-    ThrowingMovePayload& operator=(ThrowingMovePayload&&) = default;
-    ThrowingMovePayload(const ThrowingMovePayload&) = delete;
-    ThrowingMovePayload& operator=(const ThrowingMovePayload&) = delete;
-
-    std::atomic<bool>* throwOnMove;
-    int tag;
-};
 }  // namespace
 
 BOOST_AUTO_TEST_CASE(receiverBehindRetiringSlotIsMatchedWithOldestProducer)
@@ -1497,18 +1172,44 @@ BOOST_AUTO_TEST_CASE(receiverBehindRetiringSlotIsMatchedWithOldestProducer)
     auto first = ch.recv();
     bool firstResult = true;
     std::thread firstThread([&] { firstResult = first.await_suspend(std::noop_coroutine()); });
+    RetirementJoinGuard joinGuard(control, firstThread);
     control.started.wait(false);
-    auto second = ch.recv();
-    BOOST_REQUIRE(second.await_suspend(std::noop_coroutine()));
-    control.release.store(true);
-    control.release.notify_one();
-    firstThread.join();
+
+    std::promise<int> secondResult;
+    auto secondFuture = secondResult.get_future();
+    auto secondTask = receiveRetirementResult(ch, secondResult);
+    secondTask.start();
+
+    RetirementPayload pushedValue(&control, 3);
+    bool pushResult = ch.push(pushedValue);
+    auto interveningProducer = ch.send(RetirementPayload(&control, 4));
+    bool interveningParked = interveningProducer.await_suspend(std::noop_coroutine());
+    joinGuard.join();
 
     BOOST_CHECK(!firstResult);
+    BOOST_CHECK(!pushResult);
+    BOOST_CHECK(interveningParked);
     BOOST_CHECK(producer.await_resume());
     BOOST_CHECK_EQUAL(first.await_resume().tag, 1);
-    BOOST_REQUIRE_EQUAL(ch.stats().count, 0U);
-    BOOST_CHECK_EQUAL(second.await_resume().tag, 2);
+    BOOST_REQUIRE(secondFuture.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+    BOOST_CHECK_EQUAL(secondFuture.get(), 2);
+    BOOST_REQUIRE(interveningProducer.await_resume());
+    BOOST_CHECK_EQUAL(syncWait(ch.recv()).tag, 4);
+    BOOST_CHECK_EQUAL(ch.stats().count, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(consumerPosterCopyDoesNotRunUnderMutex)
+{
+    std::atomic<bool> armed{false};
+    Channel<int>* self = nullptr;
+    Channel<int> ch(PosterCopyProbe(self, &armed), 1);
+    self = &ch;
+    armed.store(true);
+
+    auto receive = ch.recv();
+    BOOST_CHECK(receive.await_suspend(std::noop_coroutine()));
+    BOOST_CHECK(ch.push(1));
+    BOOST_CHECK_EQUAL(receive.await_resume(), 1);
 }
 
 BOOST_AUTO_TEST_CASE(pushKeepsStateAliveAcrossSizeCallback)
@@ -1530,43 +1231,6 @@ BOOST_AUTO_TEST_CASE(pushKeepsStateAliveAcrossSizeCallback)
     BOOST_CHECK(!result);
     BOOST_CHECK(!owner);
     BOOST_CHECK_THROW(parked.await_resume(), std::runtime_error);
-}
-
-BOOST_AUTO_TEST_CASE(recvMovesPayloadOutsideMutex)
-{
-    std::atomic<bool> armed{false};
-    ReentrantMovePayload::ChannelType ch(inlinePoster(), 1);
-    ReentrantMovePayload value(&ch, &armed, 11);
-    BOOST_REQUIRE(ch.push(value));
-    armed.store(true);
-
-    auto receive = ch.recv();
-    BOOST_CHECK(!receive.await_suspend(std::noop_coroutine()));
-    BOOST_CHECK_EQUAL(receive.await_resume().tag, 11);
-    BOOST_CHECK_EQUAL(ch.stats().count, 0U);
-}
-
-BOOST_AUTO_TEST_CASE(recvMoveFailureStillRetiresSlotAndAdmitsProducer)
-{
-    std::atomic<bool> throwFirst{false};
-    std::atomic<bool> neverThrow{false};
-    Channel<ThrowingMovePayload> ch(inlinePoster(), 1);
-    ThrowingMovePayload firstValue(&throwFirst, 1);
-    BOOST_REQUIRE(ch.push(firstValue));
-    auto producer = ch.send(ThrowingMovePayload(&neverThrow, 2));
-    BOOST_REQUIRE(producer.await_suspend(std::noop_coroutine()));
-    throwFirst.store(true);
-
-    auto first = ch.recv();
-    BOOST_CHECK(!first.await_suspend(std::noop_coroutine()));
-    BOOST_CHECK_THROW(first.await_resume(), std::runtime_error);
-    BOOST_CHECK(producer.await_resume());
-    BOOST_REQUIRE_EQUAL(ch.stats().count, 1U);
-
-    auto second = ch.recv();
-    BOOST_CHECK(!second.await_suspend(std::noop_coroutine()));
-    BOOST_CHECK_EQUAL(second.await_resume().tag, 2);
-    BOOST_CHECK_EQUAL(ch.stats().count, 0U);
 }
 
 BOOST_AUTO_TEST_CASE(queuedBytesSaturateAndRecoverInBothRemovalOrders)

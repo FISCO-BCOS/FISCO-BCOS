@@ -28,6 +28,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -66,7 +67,7 @@ inline void resumeChannelNoThrow(std::coroutine_handle<> handle) noexcept
 //  - A producer woken by space availability is enqueued into the ring BEFORE its resume is
 //    dispatched, so co_await send() returning true means the item is already accepted.
 //  - Wake batches use an intrusive shared_ptr chain (no heap allocation) and are dispatched outside
-//    State::mutex, so allocation/move failure cannot strand already-unlinked Queued records.
+//    State::mutex, so allocation failure cannot strand already-unlinked Queued records.
 //
 // Wake lifetime protocol (shared WaitRecord, phase guarded by State::mutex):
 //  - Parked: slot is linked in a wait list. Destroying the frame unlinks the slot and marks
@@ -86,9 +87,16 @@ inline void resumeChannelNoThrow(std::coroutine_handle<> handle) noexcept
 // executor drops an unexecuted handler during teardown, the wake is still delivered once to a
 // waiter that is still parked/queued; if the waiter already ran or was destroyed, phase != Queued
 // makes it a no-op.
+// Payload contract: T must be nothrow move-constructible. Payload moves and destruction must not
+// call the Channel or directly/indirectly destroy a task/awaitable participating in the transfer.
+// While a payload transfer is executing, external owners must not destroy its coroutine frame;
+// inline peers may still revoke the initiating frame during the later wake-dispatch protocol.
 template <typename T>
 class Channel
 {
+    static_assert(std::is_nothrow_move_constructible_v<T>,
+        "Channel<T> requires nothrow move-constructible payloads");
+
 public:
     // A poster owns its captured state independently of the waiting coroutine. Accepted handlers
     // may be invoked or destroyed on any thread; unexecuted handlers must be destroyed outside
@@ -137,7 +145,7 @@ public:
             {
                 return false;
             }
-            if (!state->consumerWaiters.empty())
+            if (!state->consumerWaiters.empty() && state->producerWaiters.empty())
             {
                 auto* consumer = std::addressof(state->consumerWaiters.front());
                 consumer->value->emplace(std::move(value));
@@ -179,9 +187,8 @@ public:
             .parkedBytes = m_state->parkedBytes.saturated()};
     }
 
-    // The occupied slot is detached before either receive-side move. If a move throws, the item is
-    // not restored to the ring, but slot retirement, producer reconsideration and wake dispatch
-    // still complete. Use nothrow-move payloads when lossless delivery is required.
+    // The occupied slot is detached before either receive-side move. Payload moves are nonthrowing
+    // and non-reentrant under the payload contract above.
     auto recv() { return RecvAwaitable{m_state}; }
     auto send(
         T value, Poster producerPoster = {}, std::shared_ptr<SendCancelState> cancelState = nullptr)
@@ -205,8 +212,8 @@ private:
             Cancelled,
         };
 
-        WaitRecord(std::shared_ptr<State> _state, std::coroutine_handle<> _handle, Poster _poster,
-            ProducerSlot* _prodSlot = nullptr)
+        WaitRecord(std::shared_ptr<State> _state, std::coroutine_handle<> _handle,
+            std::shared_ptr<Poster> _poster, ProducerSlot* _prodSlot = nullptr)
           : state(std::move(_state)),
             handle(_handle),
             poster(std::move(_poster)),
@@ -215,7 +222,7 @@ private:
 
         std::shared_ptr<State> state;
         std::coroutine_handle<> handle{};
-        Poster poster;
+        std::shared_ptr<Poster> poster;
         Phase phase = Phase::Parked;  // guarded by state->mutex
         ProducerSlot* prodSlot =
             nullptr;  // non-null only while linked/parked; guarded by state->mutex
@@ -333,7 +340,7 @@ private:
 
         State(Poster consumerPoster, std::size_t maxCount, std::size_t maxBytes,
             std::function<std::size_t(const T&)> sizeOfFn)
-          : poster(std::move(consumerPoster)),
+          : poster(std::make_shared<Poster>(std::move(consumerPoster))),
             maxBytes(maxBytes),
             sizeOf(std::move(sizeOfFn)),
             slots(maxCount),
@@ -364,19 +371,11 @@ private:
 
         bool canEverFit(std::size_t bytes) const { return maxBytes == 0 || bytes <= maxBytes; }
 
-        void enqueue(T& value, std::size_t bytes)
+        void enqueue(T& value, std::size_t bytes) noexcept
         {
             auto& slot = freeSlots.front();
             freeSlots.pop_front();
-            try
-            {
-                slot.value.emplace(std::move(value));
-            }
-            catch (...)
-            {
-                freeSlots.push_front(slot);
-                throw;
-            }
+            slot.value.emplace(std::move(value));
             slot.bytes = bytes;
             queuedBytes.add(bytes);
             queuedSlots.push_back(slot);
@@ -404,8 +403,7 @@ private:
         // Match waiting consumers first so a receiver cannot park behind a producer during slot
         // retirement. Then move fitting producers into freed slots in FIFO order. Low-watermark
         // hysteresis applies only to ring admission: wait for capacity/8 free slots before waking
-        // a refill burst. A throwing producer-to-consumer move rejects that producer and leaves the
-        // consumer parked for the next producer.
+        // a refill burst.
         void fulfillProducersLocked(WakeChain& wakes) noexcept
         {
             if (producerWaiters.empty())
@@ -416,25 +414,14 @@ private:
             {
                 auto* producer = std::addressof(producerWaiters.front());
                 auto* consumer = std::addressof(consumerWaiters.front());
-                bool ok = true;
-                try
-                {
-                    consumer->value->emplace(std::move(producer->value->value()));
-                }
-                catch (...)
-                {
-                    ok = false;
-                }
-                *producer->ok = ok;
+                consumer->value->emplace(std::move(producer->value->value()));
+                *producer->ok = true;
                 unlinkProd(*producer);
                 producer->record->phase = WaitRecord::Phase::Queued;
                 wakes.push(producer->record);
-                if (ok)
-                {
-                    consumerWaiters.pop_front();
-                    consumer->record->phase = WaitRecord::Phase::Queued;
-                    wakes.push(consumer->record);
-                }
+                consumerWaiters.pop_front();
+                consumer->record->phase = WaitRecord::Phase::Queued;
+                wakes.push(consumer->record);
             }
             std::size_t const wakeBatch = slots.size() < 16 ? 1 : (slots.size() / 8);
             if (freeSlots.size() < wakeBatch)
@@ -444,23 +431,15 @@ private:
             while (!producerWaiters.empty() && hasSpaceFor(producerWaiters.front().bytes))
             {
                 auto* producer = std::addressof(producerWaiters.front());
-                bool ok = true;
-                try
-                {
-                    enqueue(producer->value->value(), producer->bytes);
-                }
-                catch (...)
-                {
-                    ok = false;
-                }
-                *producer->ok = ok;
+                enqueue(producer->value->value(), producer->bytes);
+                *producer->ok = true;
                 unlinkProd(*producer);
                 producer->record->phase = WaitRecord::Phase::Queued;
                 wakes.push(producer->record);
             }
         }
 
-        Poster poster;
+        std::shared_ptr<Poster> poster;
         std::size_t maxBytes;
         std::function<std::size_t(const T&)> sizeOf;
         std::vector<RingSlot> slots;
@@ -520,11 +499,11 @@ private:
         {
             auto job = std::make_shared<WakeJob>(record);
             std::function<void()> task = [job]() mutable { job->run(); };
-            if (record->poster)
+            if (record->poster && *record->poster)
             {
                 try
                 {
-                    record->poster(std::move(task));
+                    (*record->poster)(std::move(task));
                     return;
                 }
                 catch (...)
@@ -655,9 +634,8 @@ private:
         bool await_suspend(std::coroutine_handle<> handle)
         {
             WakeChain wakes;
-            WaitRecord selfRecord(m_state, handle, Poster{});
+            WaitRecord selfRecord(m_state, handle, {});
             RingSlot* retiredSlot = nullptr;
-            std::exception_ptr receiveError;
             {
                 std::lock_guard lock(m_state->mutex);
                 if (m_state->m_count != 0)
@@ -680,14 +658,7 @@ private:
                     return true;
                 }
             }
-            try
-            {
-                m_value.emplace(std::move(*retiredSlot->value));
-            }
-            catch (...)
-            {
-                receiveError = std::current_exception();
-            }
+            m_value.emplace(std::move(*retiredSlot->value));
             retiredSlot->value.reset();
             {
                 std::lock_guard lock(selfRecord.state->mutex);
@@ -705,10 +676,6 @@ private:
                     return true;
                 }
                 selfRecord.phase = WaitRecord::Phase::Resuming;
-            }
-            if (receiveError)
-            {
-                m_error = std::move(receiveError);
             }
             m_selfRecord = nullptr;
             return false;
@@ -805,7 +772,7 @@ private:
 
         bool await_suspend(std::coroutine_handle<> handle)
         {
-            WaitRecord selfRecord(m_state, handle, Poster{});
+            WaitRecord selfRecord(m_state, handle, {});
             std::shared_ptr<WaitRecord> consumerWake;
             {
                 std::lock_guard lock(m_state->mutex);
@@ -814,7 +781,7 @@ private:
                     m_ok = false;
                     return false;
                 }
-                if (!m_state->consumerWaiters.empty())
+                if (!m_state->consumerWaiters.empty() && m_state->producerWaiters.empty())
                 {
                     auto* consumer = std::addressof(m_state->consumerWaiters.front());
                     consumer->value->emplace(std::move(*m_value));
@@ -843,8 +810,8 @@ private:
                             return false;
                         }
                     }
-                    m_node.record =
-                        std::make_shared<WaitRecord>(m_state, handle, std::move(m_poster), &m_node);
+                    m_node.record = std::make_shared<WaitRecord>(
+                        m_state, handle, std::make_shared<Poster>(std::move(m_poster)), &m_node);
                     if (m_cancelState)
                     {
                         m_node.cancelState = m_cancelState;
