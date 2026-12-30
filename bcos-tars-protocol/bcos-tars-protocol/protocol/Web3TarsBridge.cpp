@@ -30,75 +30,52 @@
 #include "bcos-framework/protocol/Transaction.h"  // bcos::protocol::TransactionType
 #include "bcos-rlp-protocol/Web3Transaction.h"
 #include "bcos-tars-protocol/protocol/TransactionImpl.h"
+#include "bcos-tars-protocol/protocol/Web3RawTransaction.h"
 #include "bcos-tars-protocol/tars/Transaction.h"
+#include "bcos-utilities/BoostLog.h"
 #include "bcos-utilities/Common.h"
 #include "bcos-utilities/DataConvertUtility.h"
+#include "bcos-utilities/LogStream.h"
 #include <bcos-codec/rlp/Exceptions.h>
 #include <bcos-crypto/hash/Keccak256.h>
+#include <boost/exception/diagnostic_information.hpp>
 #include <boost/throw_exception.hpp>
 #include <algorithm>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <stdexcept>
 
-namespace bcos::rpc
+namespace
 {
-bcostars::Transaction Web3Transaction::takeToTarsTransaction()
+void populateSignedTarsFields(bcos::rpc::Web3Transaction& tx, bcostars::Transaction& tarsTx)
 {
-    if (type == TransactionType::Deposit)
-    {
-        bcostars::Transaction tarsTx{};
-        tarsTx.type = static_cast<tars::Char>(bcos::protocol::TransactionType::Web3Transaction);
-        tarsTx.web3TypedTxKind =
-            static_cast<tars::Char>(static_cast<uint8_t>(TransactionType::Deposit));
-        tarsTx.sourceHash = sourceHash.hex();
-        tarsTx.sender.assign(from.begin(), from.end());
-        // 0x-prefixed, matching the read side u256(...) (parsed in TransactionImpl.cpp mint())
-        tarsTx.mint = bcos::toQuantity(mint);
-        tarsTx.isSystemTransaction = isSystemTx ? 1 : 0;
-        // Full 0x7E envelope (encode()); extraTransactionHash = keccak of it verbatim so
-        // deposits are indexable by hash (eth_getTransactionByHash/Receipt) like any other tx.
-        auto encoded = encode();
-        tarsTx.extraTransactionBytes.reserve(encoded.size());
-        std::ranges::move(encoded, std::back_inserter(tarsTx.extraTransactionBytes));
-        auto const hash = bcos::crypto::keccak256Hash(bcos::ref(encoded));
-        tarsTx.extraTransactionHash.assign(hash.begin(), hash.end());
-        // Generic fields (so consumers on the tars generic read path don't see empty values)
-        tarsTx.data.to = to.has_value() ? to->hexPrefixed() : "";
-        tarsTx.data.input.reserve(data.size());
-        std::ranges::move(data, std::back_inserter(tarsTx.data.input));
-        tarsTx.data.value = bcos::toQuantity(value);
-        tarsTx.data.gasLimit = gasLimit;
-        tarsTx.data.nonce = "0x0";  // deposit nonce is always 0
-        tarsTx.data.chainID = "0";
-        return tarsTx;
-    }
-    bcostars::Transaction tarsTx{};
-    tarsTx.data.to = (this->to.has_value()) ? this->to.value().hexPrefixed() : "";
-    tarsTx.data.input.reserve(this->data.size());
-    std::ranges::move(this->data, std::back_inserter(tarsTx.data.input));
+    tarsTx.data.to = (tx.to.has_value()) ? tx.to.value().hexPrefixed() : "";
+    auto const* inputRaw = reinterpret_cast<tars::Char const*>(tx.data.data());
+    tarsTx.data.input.assign(inputRaw, inputRaw + tx.data.size());
 
-    tarsTx.data.value = "0x" + this->value.str(0, std::ios_base::hex);
-    tarsTx.data.gasLimit = this->gasLimit;
+    tarsTx.data.value = "0x" + tx.value.str(0, std::ios_base::hex);
+    tarsTx.data.gasLimit = tx.gasLimit;
     // Use explicit range check rather than `>=` so that Deposit (0x7e) is excluded;
     // EIP7702 is fee-market (maxFeePerGas/maxPriorityFeePerGas) so it is included
-    if (static_cast<uint8_t>(this->type) >= static_cast<uint8_t>(TransactionType::EIP1559) &&
-        static_cast<uint8_t>(this->type) <= static_cast<uint8_t>(TransactionType::EIP7702))
+    if (static_cast<uint8_t>(tx.type) >=
+            static_cast<uint8_t>(bcos::rpc::TransactionType::EIP1559) &&
+        static_cast<uint8_t>(tx.type) <= static_cast<uint8_t>(bcos::rpc::TransactionType::EIP7702))
     {
-        tarsTx.data.maxFeePerGas = "0x" + this->maxFeePerGas.str(0, std::ios_base::hex);
+        tarsTx.data.maxFeePerGas = "0x" + tx.maxFeePerGas.str(0, std::ios_base::hex);
         tarsTx.data.maxPriorityFeePerGas =
-            "0x" + this->maxPriorityFeePerGas.str(0, std::ios_base::hex);
+            "0x" + tx.maxPriorityFeePerGas.str(0, std::ios_base::hex);
     }
     else
     {
-        tarsTx.data.gasPrice = "0x" + this->maxPriorityFeePerGas.str(0, std::ios_base::hex);
+        tarsTx.data.gasPrice = "0x" + tx.maxPriorityFeePerGas.str(0, std::ios_base::hex);
     }
     tarsTx.type = static_cast<tars::Char>(bcos::protocol::TransactionType::Web3Transaction);
-    tarsTx.web3TypedTxKind = static_cast<tars::Char>(static_cast<uint8_t>(this->type));
-    if (!this->accessList.empty())
+    tarsTx.web3TypedTxKind = static_cast<tars::Char>(static_cast<uint8_t>(tx.type));
+    if (!tx.accessList.empty())
     {
-        tarsTx.data.accessList.reserve(this->accessList.size());
-        for (auto const& entry : this->accessList)
+        tarsTx.data.accessList.reserve(tx.accessList.size());
+        for (auto const& entry : tx.accessList)
         {
             bcostars::Web3AccessListEntry tarsEntry;
             tarsEntry.account = entry.account.hex();
@@ -112,21 +89,21 @@ bcostars::Transaction Web3Transaction::takeToTarsTransaction()
 
     // EIP-4844 blob fields: without these the executor sees a type-3 tx with 0
     // blobs, so no blob gas is charged (EEST test_blob_gas_subtraction fails).
-    if (this->maxFeePerBlobGas > 0)
+    if (tx.maxFeePerBlobGas > 0)
     {
-        tarsTx.data.maxFeePerBlobGas = "0x" + this->maxFeePerBlobGas.str(0, std::ios_base::hex);
+        tarsTx.data.maxFeePerBlobGas = "0x" + tx.maxFeePerBlobGas.str(0, std::ios_base::hex);
     }
-    for (auto const& h : this->blobVersionedHashes)
+    for (auto const& h : tx.blobVersionedHashes)
     {
         tarsTx.data.blobVersionedHashes.emplace_back(h.begin(), h.end());
     }
 
     // EIP-7702 authorization list (set_code tx, Prague+). The executor
     // (bcosTransactionToEvmone) reads tx.authorizationList() from these entries.
-    if (!this->authorizationList.empty())
+    if (!tx.authorizationList.empty())
     {
-        tarsTx.data.authorizationList.reserve(this->authorizationList.size());
-        for (auto const& entry : this->authorizationList)
+        tarsTx.data.authorizationList.reserve(tx.authorizationList.size());
+        for (auto const& entry : tx.authorizationList)
         {
             bcostars::AuthorizationEntry tarsEntry;
             // EIP-7702 chain_id is a 256-bit value (see Web3Transaction.h — it is part of
@@ -152,19 +129,56 @@ bcostars::Transaction Web3Transaction::takeToTarsTransaction()
         }
     }
 
+    tarsTx.data.nonce = bcos::toQuantity(tx.nonce);
+    tarsTx.data.chainID = std::to_string(tx.chainId.value_or(0));
+}
+}  // namespace
+
+namespace bcos::rpc
+{
+bcostars::Transaction Web3Transaction::takeToTarsTransaction()
+{
+    if (type == TransactionType::Deposit)
+    {
+        bcostars::Transaction tarsTx{};
+        tarsTx.type = static_cast<tars::Char>(bcos::protocol::TransactionType::Web3Transaction);
+        tarsTx.web3TypedTxKind =
+            static_cast<tars::Char>(static_cast<uint8_t>(TransactionType::Deposit));
+        tarsTx.sourceHash = sourceHash.hex();
+        tarsTx.sender.assign(from.begin(), from.end());
+        // 0x-prefixed, matching the read side u256(...) (parsed in TransactionImpl.cpp mint())
+        tarsTx.mint = bcos::toQuantity(mint);
+        tarsTx.isSystemTransaction = isSystemTx ? 1 : 0;
+        // Full 0x7E envelope (encode()); extraTransactionHash = keccak of it verbatim so
+        // deposits are indexable by hash (eth_getTransactionByHash/Receipt) like any other tx.
+        auto encoded = encode();
+        tarsTx.extraTransactionBytes.reserve(encoded.size());
+        std::ranges::move(encoded, std::back_inserter(tarsTx.extraTransactionBytes));
+        auto const hash = bcos::crypto::keccak256Hash(bcos::ref(encoded));
+        tarsTx.extraTransactionHash.assign(hash.begin(), hash.end());
+        // Generic fields (so consumers on the tars generic read path don't see empty values)
+        tarsTx.data.to = to.has_value() ? to->hexPrefixed() : "";
+        auto const* depositInputRaw = reinterpret_cast<tars::Char const*>(data.data());
+        tarsTx.data.input.assign(depositInputRaw, depositInputRaw + data.size());
+        tarsTx.data.value = bcos::toQuantity(value);
+        tarsTx.data.gasLimit = gasLimit;
+        tarsTx.data.nonce = "0x0";  // deposit nonce is always 0
+        tarsTx.data.chainID = "0";
+        return tarsTx;
+    }
+    bcostars::Transaction tarsTx{};
+    populateSignedTarsFields(*this, tarsTx);
+
     // Only call encodeForSign() once, store in extraTransactionBytes for TxValidator::verify()
     auto encodedForSign = this->encodeForSign();
-    tarsTx.extraTransactionBytes.reserve(encodedForSign.size());
-    std::ranges::move(encodedForSign, std::back_inserter(tarsTx.extraTransactionBytes));
+    auto const* encodedRaw = reinterpret_cast<tars::Char const*>(encodedForSign.data());
+    tarsTx.extraTransactionBytes.assign(encodedRaw, encodedRaw + encodedForSign.size());
 
     // FISCO BCOS signature is r||s||v
     tarsTx.signature.reserve(crypto::SECP256K1_SIGNATURE_LEN);
     std::ranges::move(this->signatureR, std::back_inserter(tarsTx.signature));
     std::ranges::move(this->signatureS, std::back_inserter(tarsTx.signature));
     tarsTx.signature.push_back(static_cast<tars::Char>(this->signatureV));
-
-    tarsTx.data.nonce = toQuantity(this->nonce);
-    tarsTx.data.chainID = std::to_string(this->chainId.value_or(0));
 
     // dataHash and sender left empty — TxValidator::verify() computes them
     return tarsTx;
@@ -202,3 +216,160 @@ std::shared_ptr<bcostars::protocol::TransactionImpl> decodeWeb3RawTransaction(
     return tx;
 }
 }  // namespace bcos::rpc
+
+namespace bcostars::protocol
+{
+bool decodeWeb3TransactionPayload(bcos::bytesConstRef payload, bcos::rpc::Web3Transaction& out)
+{
+    if (payload.empty()) [[unlikely]]
+    {
+        return false;
+    }
+    // tryDecodeFromPayload only reads through the bytesRef view and advances its slice pointers.
+    bcos::bytesRef payloadRef(const_cast<bcos::byte*>(payload.data()), payload.size());
+    return bcos::codec::rlp::tryDecodeFromPayload(payloadRef, out).has_value();
+}
+
+Web3CanonicalHashStatus computeAndVerifySignedWeb3Hash(
+    TransactionImpl const& impl, bcos::crypto::HashType& outHash, bool rejectWireHashMismatch)
+{
+    try
+    {
+        auto const fullRaw =
+            reassembleWeb3RawTransaction(impl.extraTransactionBytes(), impl.signatureData());
+        outHash = bcos::crypto::keccak256Hash(bcos::ref(fullRaw));
+    }
+    catch (std::exception const& e)
+    {
+        BCOS_LOG(DEBUG) << LOG_BADGE("WEB3_TARS_BRIDGE")
+                        << LOG_DESC("canonical hash recompute failed")
+                        << LOG_KV("reason", boost::diagnostic_information(e));
+        return Web3CanonicalHashStatus::InvalidSignatureOrEnvelope;
+    }
+
+    auto const& wireHash = impl.inner().extraTransactionHash;
+    // memcmp, not std::equal: the tars field is vector<tars::Char> (signed char) while outHash
+    // is unsigned bytes; comparing elements directly would sign-extend bytes >= 0x80.
+    if (rejectWireHashMismatch && !wireHash.empty() &&
+        (wireHash.size() != outHash.size() ||
+            std::memcmp(wireHash.data(), outHash.data(), wireHash.size()) != 0)) [[unlikely]]
+    {
+        return Web3CanonicalHashStatus::WireHashMismatch;
+    }
+    return Web3CanonicalHashStatus::Ok;
+}
+
+void applySignedWeb3Projection(TransactionImpl& impl, bcos::rpc::Web3Transaction&& decoded,
+    bcos::crypto::HashType const& canonicalHash)
+{
+    // Replace the entire `data` sub-struct wholesale so authoritative fields receive the signed
+    // values and non-Web3 fields (abi, extension, groupID, blockLimit, version) reset to defaults.
+    // Every outer field of bcostars::Transaction is explicitly accounted for:
+    //   rebuilt:   data (1), extraTransactionHash (11), web3TypedTxKind (12)
+    //   reset:     attribute (5), extraData (8), dataHash (2), sourceHash (13), mint (14),
+    //              isSystemTransaction (15)
+    //   preserved: signature (3), importTime (4), sender (7), type (9), extraTransactionBytes (10)
+    // Project directly into a fresh Transaction without re-encoding extraTransactionBytes or
+    // copying signature fields (both are preserved verbatim on impl).
+    bcostars::Transaction rebuilt{};
+    populateSignedTarsFields(decoded, rebuilt);
+    auto& mutableInner = impl.mutableInner();
+    mutableInner.data = std::move(rebuilt.data);
+    mutableInner.web3TypedTxKind = rebuilt.web3TypedTxKind;
+    mutableInner.attribute = 0;
+    mutableInner.extraData.clear();
+    mutableInner.sourceHash.clear();
+    mutableInner.mint.clear();
+    mutableInner.isSystemTransaction = 0;
+    mutableInner.extraTransactionHash.assign(canonicalHash.begin(), canonicalHash.end());
+    mutableInner.dataHash.clear();
+}
+
+void normalizeWeb3TransactionForExecution(
+    bcos::protocol::Transaction& tx, bool rejectWireHashMismatch)
+{
+    auto const outerType = tx.type();
+    if (outerType == static_cast<uint8_t>(bcos::protocol::TransactionType::BCOSTransaction))
+    {
+        return;
+    }
+    if (outerType != static_cast<uint8_t>(bcos::protocol::TransactionType::Web3Transaction))
+        [[unlikely]]
+    {
+        BOOST_THROW_EXCEPTION(std::invalid_argument(
+            "Unsupported outer transaction type: " + std::to_string(outerType)));
+    }
+
+    auto* impl = dynamic_cast<TransactionImpl*>(&tx);
+    if (impl == nullptr) [[unlikely]]
+    {
+        throw std::invalid_argument("Web3 transaction normalization requires TransactionImpl");
+    }
+
+    auto const payload = impl->extraTransactionBytes();
+    if (payload.empty()) [[unlikely]]
+    {
+        BOOST_THROW_EXCEPTION(
+            std::invalid_argument("Web3 transaction missing extraTransactionBytes"));
+    }
+
+    bcos::rpc::Web3Transaction decoded;
+    if (!decodeWeb3TransactionPayload(payload, decoded)) [[unlikely]]
+    {
+        BOOST_THROW_EXCEPTION(std::invalid_argument("Malformed Web3 transaction envelope"));
+    }
+
+    if (payload[0] == static_cast<bcos::byte>(bcos::rpc::TransactionType::Deposit))
+    {
+        if (decoded.type != bcos::rpc::TransactionType::Deposit) [[unlikely]]
+        {
+            BOOST_THROW_EXCEPTION(
+                std::invalid_argument("Malformed Web3 deposit transaction envelope"));
+        }
+        auto const& wireHash = impl->inner().extraTransactionHash;
+        auto const depositHash = bcos::crypto::keccak256Hash(payload);
+        if (rejectWireHashMismatch && !wireHash.empty() &&
+            (wireHash.size() != depositHash.size() ||
+                std::memcmp(wireHash.data(), depositHash.data(), wireHash.size()) != 0))
+            [[unlikely]]
+        {
+            BOOST_THROW_EXCEPTION(std::invalid_argument("Web3 deposit transaction hash mismatch"));
+        }
+
+        auto rebuilt = decoded.takeToTarsTransaction();
+        auto& mutableInner = impl->mutableInner();
+        mutableInner.data = std::move(rebuilt.data);
+        mutableInner.web3TypedTxKind = rebuilt.web3TypedTxKind;
+        mutableInner.sourceHash = std::move(rebuilt.sourceHash);
+        mutableInner.sender = std::move(rebuilt.sender);
+        mutableInner.mint = std::move(rebuilt.mint);
+        mutableInner.isSystemTransaction = rebuilt.isSystemTransaction;
+        mutableInner.extraTransactionHash.assign(depositHash.begin(), depositHash.end());
+        mutableInner.attribute = 0;
+        mutableInner.extraData.clear();
+        mutableInner.dataHash.clear();
+        mutableInner.signature.clear();
+        return;
+    }
+
+    if (decoded.type == bcos::rpc::TransactionType::Deposit) [[unlikely]]
+    {
+        BOOST_THROW_EXCEPTION(std::invalid_argument("Unexpected deposit transaction type"));
+    }
+
+    bcos::crypto::HashType recomputed;
+    auto const hashStatus =
+        computeAndVerifySignedWeb3Hash(*impl, recomputed, rejectWireHashMismatch);
+    if (hashStatus == Web3CanonicalHashStatus::InvalidSignatureOrEnvelope) [[unlikely]]
+    {
+        BOOST_THROW_EXCEPTION(
+            std::invalid_argument("Invalid Web3 transaction envelope or signature"));
+    }
+    if (hashStatus == Web3CanonicalHashStatus::WireHashMismatch) [[unlikely]]
+    {
+        BOOST_THROW_EXCEPTION(std::invalid_argument("Web3 transaction hash mismatch"));
+    }
+
+    applySignedWeb3Projection(*impl, std::move(decoded), recomputed);
+}
+}  // namespace bcostars::protocol

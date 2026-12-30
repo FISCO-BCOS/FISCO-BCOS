@@ -1128,6 +1128,15 @@ bool PBFTEngine::handlePrePrepareMsg(PBFTMessageInterface::Ptr _prePrepareMsg,
                 std::string(",decoded=") + blockHeader->hash().abridged());
             return false;
         }
+        // PBFT proposals must reference transactions by metadata hashes so every transaction
+        // passes txpool verification and Web3 mirror normalization; inline full transactions
+        // would bypass asyncVerifyBlock completely.
+        if (block->transactionsSize() > 0)
+        {
+            logPrePrepareRejected(bcos::LogLevel::WARNING, "inline_transactions", _prePrepareMsg,
+                std::string(",transactionsSize=") + std::to_string(block->transactionsSize()));
+            return false;
+        }
         // FIB-142 receiver-side (defence-in-depth): FIB-130 above only proves the
         // header is internally consistent (header.hash binds the header fields,
         // incl. txsRoot). It does NOT prove the decoded body matches that txsRoot.

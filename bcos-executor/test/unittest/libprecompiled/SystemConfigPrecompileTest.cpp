@@ -403,4 +403,102 @@ BOOST_AUTO_TEST_CASE(executorVersionEthereumLaneIsNotGovernable)
     expectWritten(trySetAt(protocol::BlockVersion::V3_17_0_VERSION, "3"));
 }
 
+// bugfix_v1_gas_balance_overflow was introduced in 3.18.0. Replaying an authorized governance
+// call targeting this key in a pre-3.18.0 block must preserve the pre-3.18.0 "unsupported key"
+// failure and write no SYS_CONFIG row, while upgrading compatibility_version to 3.18.0 still
+// activates it automatically and post-3.18.0 governance writes succeed normally.
+BOOST_AUTO_TEST_CASE(bugfixV1GasBalanceOverflowGovernanceVersionGate)
+{
+    SystemConfigPrecompiled systemConfigPrecompiled(hashImpl);
+    CodecWrapper codec(hashImpl);
+    auto const flagKey =
+        std::string(magic_enum::enum_name(ledger::Features::Flag::bugfix_v1_gas_balance_overflow));
+
+    auto makeExecutive = [&](std::shared_ptr<StateStorage> const& storage,
+                             protocol::BlockNumber blockNumber,
+                             protocol::BlockVersion blockVersion) {
+        auto ledgerCacheAt =
+            std::make_shared<LedgerCache>(std::make_shared<bcos::test::MockLedger>());
+        auto contextAt =
+            std::make_shared<BlockContext>(storage, ledgerCacheAt, hashImpl, blockNumber, h256(),
+                utcTime(), static_cast<uint32_t>(blockVersion), false, backendStorage);
+        auto execAt = std::make_shared<MockTransactionExecutive>(*contextAt, "", 100, 0);
+        execAt->setStorageWrapper();
+        return std::make_pair(std::move(contextAt), std::move(execAt));
+    };
+
+    auto callSet = [&](std::shared_ptr<MockTransactionExecutive> const& exec,
+                       std::string const& key, std::string const& value) {
+        auto params = std::make_shared<PrecompiledExecResult>();
+        auto input = codec.encodeWithSig("setValueByKey(string,string)", key, value);
+        params->m_input = bcos::ref(input);
+        return systemConfigPrecompiled.call(exec, params);
+    };
+
+    auto callGet = [&](std::shared_ptr<MockTransactionExecutive> const& exec,
+                       std::string const& key) {
+        auto params = std::make_shared<PrecompiledExecResult>();
+        auto input = codec.encodeWithSig("getValueByKey(string)", key);
+        params->m_input = bcos::ref(input);
+        auto res = systemConfigPrecompiled.call(exec, params);
+        std::string value;
+        bcos::s256 enableNumber = -999;
+        codec.decode(bcos::ref(res->execResult()), value, enableNumber);
+        return std::make_pair(std::move(value), enableNumber);
+    };
+
+    // 1. Pre-3.18.0 block: setting bugfix_v1_gas_balance_overflow fails with unsupported key
+    //    and leaves SYS_CONFIG untouched.
+    auto [ctxPre, execPre] =
+        makeExecutive(stateStorage, 1, protocol::BlockVersion::V3_17_0_VERSION);
+    BOOST_CHECK_EXCEPTION(
+        callSet(execPre, flagKey, "1"), PrecompiledError, [&](PrecompiledError const& e) {
+            auto const* msg = boost::get_error_info<bcos::errinfo_comment>(e);
+            return msg != nullptr && *msg == "unsupported key " + flagKey;
+        });
+    auto [preReadVal, preReadNum] = callGet(execPre, flagKey);
+    BOOST_CHECK_EQUAL(preReadVal, "");
+    BOOST_CHECK_EQUAL(preReadNum, -1);
+    auto preTable = stateStorage->openTable(ledger::SYS_CONFIG);
+    BOOST_REQUIRE(preTable);
+    BOOST_CHECK(!preTable->getRow(flagKey).has_value());
+
+    // 2. Existing 3.17.0 -> 3.18.0 upgrade path still activates the flag automatically.
+    auto upgradeResult = callSet(execPre, std::string(SYSTEM_KEY_COMPATIBILITY_VERSION), "3.18.0");
+    bcos::s256 code = -1;
+    codec.decode(bcos::ref(upgradeResult->execResult()), code);
+    BOOST_CHECK_EQUAL(code, static_cast<int>(CODE_SUCCESS));
+    auto [upgVal, upgNum] = callGet(execPre, flagKey);
+    BOOST_CHECK_EQUAL(upgVal, "1");
+    BOOST_CHECK_EQUAL(upgNum, 0);
+    auto upgRow = preTable->getRow(flagKey);
+    BOOST_REQUIRE(upgRow.has_value());
+    auto [upgRowVal, upgRowNum] =
+        bcos::storage::serialize::decode<ledger::SystemConfigEntry>(upgRow->get());
+    BOOST_CHECK_EQUAL(upgRowVal, "1");
+    BOOST_CHECK_EQUAL(upgRowNum, 0);
+
+    // 3. Post-3.18.0 block (clean storage): direct governance write succeeds and writes the
+    //    SYS_CONFIG row effective at blockNumber + 1.
+    auto postStorage = std::make_shared<StateStorage>(backendStorage, false);
+    postStorage->createTable(std::string(SYS_CONFIG), SYS_VALUE_AND_ENABLE_BLOCK_NUMBER);
+    auto [ctxPost, execPost] =
+        makeExecutive(postStorage, 5, protocol::BlockVersion::V3_18_0_VERSION);
+    auto postResult = callSet(execPost, flagKey, "1");
+    code = -1;
+    codec.decode(bcos::ref(postResult->execResult()), code);
+    BOOST_CHECK_EQUAL(code, static_cast<int>(CODE_SUCCESS));
+    auto [postVal, postNum] = callGet(execPost, flagKey);
+    BOOST_CHECK_EQUAL(postVal, "1");
+    BOOST_CHECK_EQUAL(postNum, 6);
+    auto postTable = postStorage->openTable(ledger::SYS_CONFIG);
+    BOOST_REQUIRE(postTable);
+    auto postRow = postTable->getRow(flagKey);
+    BOOST_REQUIRE(postRow.has_value());
+    auto [postRowVal, postRowNum] =
+        bcos::storage::serialize::decode<ledger::SystemConfigEntry>(postRow->get());
+    BOOST_CHECK_EQUAL(postRowVal, "1");
+    BOOST_CHECK_EQUAL(postRowNum, 6);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

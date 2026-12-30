@@ -209,6 +209,7 @@ BOOST_AUTO_TEST_CASE(feature)
         "bugfix_nonce_ordering",
         "bugfix_eip161_1052_account_semantics",
         "bugfix_tx_intrinsic_gas",
+        "bugfix_v1_gas_balance_overflow",
     };
     // clang-format on
     BOOST_CHECK_EQUAL(keys.size(), compareKeys.size());
@@ -454,12 +455,13 @@ BOOST_AUTO_TEST_CASE(upgrade)
         bcos::protocol::BlockVersion::V3_17_0_VERSION);
     BOOST_CHECK_EQUAL(validFlags(features16).size(), expect12.size());
 
-    // 3.17.0 to 3.18.0: the two fixes that change gas or account semantics on the FISCO lanes
+    // 3.17.0 to 3.18.0: the v3.18.0 fixes that change gas, settlement or account semantics on
+    // the FISCO lanes
     Features features17;
     features17.setUpgradeFeatures(bcos::protocol::BlockVersion::V3_17_0_VERSION,
         bcos::protocol::BlockVersion::V3_18_0_VERSION);
-    auto expect17 = std::to_array<std::string_view>(
-        {"bugfix_eip161_1052_account_semantics", "bugfix_tx_intrinsic_gas"});
+    auto expect17 = std::to_array<std::string_view>({"bugfix_eip161_1052_account_semantics",
+        "bugfix_tx_intrinsic_gas", "bugfix_v1_gas_balance_overflow"});
     BOOST_CHECK_EQUAL(validFlags(features17).size(), expect17.size());
     for (auto feature : expect17)
     {

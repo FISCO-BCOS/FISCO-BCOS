@@ -18,16 +18,13 @@
  */
 
 #include "bcos-tx-validator/Normalize.h"
-#include "bcos-crypto/hash/Keccak256.h"
 #include "bcos-framework/engine/RawTransactionDispatch.h"
 #include "bcos-framework/protocol/Protocol.h"
 #include "bcos-rlp-protocol/Web3Transaction.h"
 #include "bcos-tars-protocol/protocol/TransactionImpl.h"
 #include "bcos-tars-protocol/protocol/Web3RawTransaction.h"
 #include "bcos-utilities/LogStream.h"
-#include <boost/exception/diagnostic_information.hpp>
 #include <algorithm>
-#include <cstring>
 
 using namespace bcos;
 using namespace bcos::protocol;
@@ -38,27 +35,6 @@ namespace
 {
 constexpr auto kBcosType = static_cast<uint8_t>(TransactionType::BCOSTransaction);
 constexpr auto kWeb3Type = static_cast<uint8_t>(TransactionType::Web3Transaction);
-
-/// keccak256 of the re-assembled signed transaction, i.e. the canonical Ethereum tx hash.
-/// Derived only from the envelope and the signature, never from the mirror -- which is the whole
-/// point: it is a value the forger cannot move without invalidating the signature.
-std::optional<crypto::HashType> canonicalHash(Transaction const& tx)
-{
-    try
-    {
-        auto raw = bcostars::protocol::reassembleWeb3RawTransaction(
-            tx.extraTransactionBytes(), tx.signatureData());
-        return crypto::keccak256Hash(bcos::ref(raw));
-    }
-    catch (std::exception const& e)
-    {
-        // A malformed envelope or a signature that is not 65 bytes. Both mean the transaction
-        // cannot be authenticated at all.
-        BCOS_LOG(DEBUG) << LOG_BADGE("TXVALIDATOR") << LOG_DESC("canonical hash recompute failed")
-                        << LOG_KV("reason", boost::diagnostic_information(e));
-        return std::nullopt;
-    }
-}
 }  // namespace
 
 TransactionStatus normalize(Transaction& tx, BlobPolicy blobPolicy)
@@ -118,7 +94,7 @@ TransactionStatus normalize(Transaction& tx, BlobPolicy blobPolicy)
         break;
     }
 
-    // Step 2 -- the wire-supplied hash, before anything can overwrite it.
+    // Step 2 -- require TransactionImpl (non-throwing fail closed).
     //
     // Pointer cast, not a reference cast: normalize() is reachable from admit(), whose contract
     // is "return a status; throw only when the data needed to decide is unavailable". A
@@ -141,29 +117,20 @@ TransactionStatus normalize(Transaction& tx, BlobPolicy blobPolicy)
                           << LOG_DESC("normalize() got a non-tars Transaction; wiring error");
         return TransactionStatus::Malformed;
     }
-    auto const wireHash = impl->inner().extraTransactionHash;
 
-    // Step 3 -- decode the envelope. This is the authoritative content of the transaction.
-    // Decoded from a COPY, not through a const_cast over tx.extraTransactionBytes(). That
-    // buffer is the only thing the signature covers, and tryDecodeFromPayload takes a mutable
-    // bytesRef because decodeHeader crops the header off the cursor as it parses --
-    // reassembleWeb3RawTransaction copies for the same reason and says so. The copy is paid for
-    // again inside canonicalHash() on the next line; this adds one buffer, not a new order of
-    // cost.
+    // Step 3 -- shared decode from a copy of the signed envelope.
     rpc::Web3Transaction decoded;
-    bcos::bytes preimage(payload.begin(), payload.end());
-    auto payloadRef = bcos::bytesRef(preimage.data(), preimage.size());
-    if (!codec::rlp::tryDecodeFromPayload(payloadRef, decoded))
+    if (!bcostars::protocol::decodeWeb3TransactionPayload(payload, decoded)) [[unlikely]]
     {
         return TransactionStatus::Malformed;
     }
 
-    // L1 blob admission (step 1 let the envelope through): the decoded blob list is the
-    // authoritative shape — EIP-4844 requires at least one blob, the per-transaction
-    // bound (the blob schedule's max) caps them, and every versioned hash must carry the
-    // 0x01 (KZG) version byte, the rule evmone reports as INVALID_BLOB_HASH_VERSION. All
-    // three run here, at decode time, because the admission chain view has no blob base fee
-    // to offer the remaining evmone blob rules — those stay execution-enforced.
+    // Admission-specific L1 blob validation (step 1 let the envelope through): the decoded blob
+    // list is the authoritative shape — EIP-4844 requires at least one blob, the per-transaction
+    // bound (the blob schedule's max) caps them, and every versioned hash must carry the 0x01
+    // (KZG) version byte, the rule evmone reports as INVALID_BLOB_HASH_VERSION. All three run
+    // here, at decode time, because the admission chain view has no blob base fee to offer the
+    // remaining evmone blob rules — those stay execution-enforced.
     if (decoded.type == rpc::TransactionType::EIP4844)
     {
         if (decoded.blobVersionedHashes.empty())
@@ -182,67 +149,17 @@ TransactionStatus normalize(Transaction& tx, BlobPolicy blobPolicy)
         }
     }
 
-    // Step 4 -- recompute and compare. Still no mutation.
-    auto const recomputed = canonicalHash(tx);
-    if (!recomputed.has_value()) [[unlikely]]
+    // Step 4 -- shared canonical hash recompute and wire-hash check. Still no mutation.
+    crypto::HashType recomputed;
+    if (bcostars::protocol::computeAndVerifySignedWeb3Hash(*impl, recomputed,
+            /*rejectWireHashMismatch=*/true) != bcostars::protocol::Web3CanonicalHashStatus::Ok)
+        [[unlikely]]
     {
         return TransactionStatus::InvalidSignature;
     }
-    // memcmp, not std::equal: the tars field is vector<tars::Char> (SIGNED char) while the hash
-    // is unsigned bytes. An element-wise == promotes both to int, so every byte >= 0x80 compares
-    // negative-against-positive and no genuine hash would ever match.
-    if (!wireHash.empty() &&
-        (wireHash.size() != recomputed->size() ||
-            std::memcmp(wireHash.data(), recomputed->data(), wireHash.size()) != 0)) [[unlikely]]
-    {
-        // The peer committed to a different transaction than the one it sent.
-        return TransactionStatus::InvalidSignature;
-    }
 
-    // Step 5 -- commit. Everything below is infallible.
-    auto& mutableInner = impl->mutableInner();
-
-    // takeToTarsTransaction produces a fresh struct whose `data` holds exactly the envelope's
-    // values and leaves every other TransactionData field default-constructed. Moving the whole
-    // sub-struct therefore covers both buckets at once -- authoritative fields get the signed
-    // value (maxFeePerBlobGas and blobVersionedHashes included: Web3TarsBridge.cpp writes both
-    // from the envelope), and the ones a Web3 transaction must not carry (abi, extension,
-    // groupID, blockLimit, version) go back to their defaults.
-    // Assigning field by field would silently miss the next field added to TransactionData,
-    // which is exactly how #5364 came about.
-    auto rebuilt = decoded.takeToTarsTransaction();
-    mutableInner.data = std::move(rebuilt.data);
-    mutableInner.web3TypedTxKind = rebuilt.web3TypedTxKind;
-
-    // Outer fields that are not covered by the signature and that a Web3 transaction has no
-    // legitimate use for. `attribute` is the one with execution consequences: BlockExecutive
-    // reads LIQUID_SCALE_CODEC / LIQUID_CREATE to route a transaction into the Liquid path and
-    // setCreate, and DAG to change parallel scheduling. takeToTarsTransaction never sets it, so
-    // for anything that arrived over RPC this is already 0 and zeroing is a no-op; for anything
-    // that arrived over P2P it closes a path to changing execution semantics.
-    mutableInner.attribute = 0;
-    mutableInner.extraData.clear();
-    // Deposit-only mirrors. Deposits are rejected in step 1, so these can only be leftovers.
-    mutableInner.sourceHash.clear();
-    mutableInner.mint.clear();
-    mutableInner.isSystemTransaction = 0;
-
-    mutableInner.extraTransactionHash.assign(recomputed->begin(), recomputed->end());
-    // Dead for Web3 -- hash() reads extraTransactionHash, not this -- but it is an arbitrary,
-    // unsigned, uncharged byte string that would otherwise ride into a block and into storage.
-    // Cleared rather than left, so that every one of the 14 outer fields is accounted for below.
-    mutableInner.dataHash.clear();
-
-    // Every outer field of bcostars::Transaction is accounted for, because the argument for
-    // rebuilding rather than field-by-field assignment is that enumeration is what rots:
-    //
-    //   rebuilt from the envelope: data (1), extraTransactionHash (11), web3TypedTxKind (12)
-    //   reset:                     attribute (5), extraData (8), dataHash (2), sourceHash (13),
-    //                              mint (14), isSystemTransaction (15)
-    //   preserved:                 signature (3), importTime (4), sender (7), type (9),
-    //                              extraTransactionBytes (10) -- the authority itself
-    //
-    // plus the C++-side pool/consensus bookkeeping, none of which lives in the tars struct.
+    // Step 5 -- shared Tars mirror projection.
+    bcostars::protocol::applySignedWeb3Projection(*impl, std::move(decoded), recomputed);
     return TransactionStatus::None;
 }
 

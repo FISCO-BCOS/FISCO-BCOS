@@ -11,6 +11,7 @@
 #include "bcos-framework/protocol/Transaction.h"
 #include "bcos-framework/storage/LegacyStorageMethods.h"
 #include "bcos-table/src/StateStorage.h"
+#include "bcos-tars-protocol/protocol/Web3RawTransaction.h"
 #include "bcos-task/Wait.h"
 #include <bcos-framework/executor/ExecuteError.h>
 #include <bcos-utilities/Error.h>
@@ -327,6 +328,7 @@ void BlockExecutive::buildExecutivesFromNormalTransaction()
             for (auto i = range.begin(); i < range.end(); ++i)
             {
                 auto tx = m_block->transactions()[i].toShared();
+                bcostars::protocol::normalizeWeb3TransactionForExecution(*tx);
                 m_executiveResults[i].transactionHash = tx->hash();
                 m_executiveResults[i].version = tx->version();
                 m_executiveResults[i].type = tx->type();

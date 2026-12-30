@@ -1,5 +1,6 @@
 #include "TransactionFactoryImpl.h"
 #include "../impl/TarsHashable.h"
+#include "Web3RawTransaction.h"
 #include <bcos-utilities/LogStream.h>
 
 bcostars::protocol::TransactionFactoryImpl::TransactionFactoryImpl(
@@ -87,6 +88,19 @@ bcos::protocol::Transaction::Ptr bcostars::protocol::TransactionFactoryImpl::cre
             BOOST_THROW_EXCEPTION(std::invalid_argument(
                 "transaction hash mismatching, maybe transaction version not support."));
         }
+    }
+    else if (transaction->type() ==
+             static_cast<uint8_t>(bcos::protocol::TransactionType::Web3Transaction))
+    {
+        if (checkSig || checkHash)
+        {
+            normalizeWeb3TransactionForExecution(*transaction, checkHash);
+        }
+    }
+    else if (checkSig || checkHash)
+    {
+        BOOST_THROW_EXCEPTION(std::invalid_argument(
+            "Unsupported transaction type: " + std::to_string(transaction->type())));
     }
 
     if (checkSig)

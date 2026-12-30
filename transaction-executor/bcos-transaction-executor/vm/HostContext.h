@@ -63,6 +63,7 @@
 #include <cassert>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -222,6 +223,16 @@ private:
         }
 
         auto toBalance = co_await m_recipientAccount.balance();
+        if (m_ledgerConfig.get().features().get(
+                ledger::Features::Flag::bugfix_v1_gas_balance_overflow) &&
+            u512(toBalance) + u512(value) > u512(std::numeric_limits<u256>::max()))
+        {
+            HOST_CONTEXT_LOG(DEBUG) << m_blockHeader.get().number() << " "
+                                    << LOG_BADGE("AccountPrecompiled, addAccountBalance")
+                                    << LOG_DESC("recipient account balance overflow");
+            BOOST_THROW_EXCEPTION(protocol::NotEnoughCashError{}
+                                  << errinfo_comment("Recipient account balance overflow!"));
+        }
         co_await senderAccount.setBalance(fromBalance - value);
         co_await m_recipientAccount.setBalance(toBalance + value);
     }

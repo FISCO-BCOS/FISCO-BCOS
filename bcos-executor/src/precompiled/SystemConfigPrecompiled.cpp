@@ -321,6 +321,14 @@ int64_t SystemConfigPrecompiled::validate(
     std::string key = std::string(_key);
     auto featureKeys = ledger::Features::featureKeys();
     bool setFeature = (std::ranges::find(featureKeys, key) != featureKeys.end());
+    if (key == magic_enum::enum_name(ledger::Features::Flag::bugfix_v1_gas_balance_overflow) &&
+        versionCompareTo(blockVersion, BlockVersion::V3_18_0_VERSION) < 0) [[unlikely]]
+    {
+        // Added in 3.18.0: preserve the pre-3.18.0 unsupported-key failure when replaying a
+        // governance call in a pre-3.18.0 block while keeping automatic activation in
+        // upgradeChain().
+        setFeature = false;
+    }
     if (!m_sysValueCmp.contains(key) && !m_valueConverter.contains(key) && !setFeature)
     {
         BOOST_THROW_EXCEPTION(PrecompiledError{} << errinfo_comment("unsupported key " + key));

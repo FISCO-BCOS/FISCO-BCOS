@@ -18,9 +18,14 @@ bcos::scheduler_v1::getTransactions(txpool::TxPoolInterface& txpool, protocol::B
 
     if (block.transactionsSize() > 0)
     {
-        co_return std::ranges::views::transform(block.transactions(), [](auto tx) {
-            return bcos::protocol::Transaction::ConstPtr{std::move(tx).toShared()};
-        }) | std::ranges::to<std::vector>();
+        std::vector<bcos::protocol::Transaction::ConstPtr> transactions;
+        transactions.reserve(block.transactionsSize());
+        for (auto tx : block.transactions())
+        {
+            bcostars::protocol::normalizeWeb3TransactionForExecution(*tx);
+            transactions.emplace_back(std::move(tx).toShared());
+        }
+        co_return transactions;
     }
 
     co_return co_await txpool.getTransactions(block.transactionHashes());

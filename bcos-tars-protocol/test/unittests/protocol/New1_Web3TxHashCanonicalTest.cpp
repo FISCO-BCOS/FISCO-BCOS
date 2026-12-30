@@ -29,7 +29,10 @@
 
 #include <bcos-crypto/hash/Keccak256.h>
 #include <bcos-crypto/signature/secp256k1/Secp256k1Crypto.h>
+#include <bcos-rlp-protocol/Web3Transaction.h>
+#include <bcos-tars-protocol/protocol/TransactionFactoryImpl.h>
 #include <bcos-tars-protocol/protocol/TransactionImpl.h>
+#include <bcos-tars-protocol/protocol/Web3RawTransaction.h>
 #include <bcos-tars-protocol/tars/Transaction.h>
 #include <bcos-utilities/DataConvertUtility.h>
 #include <boost/test/unit_test.hpp>
@@ -365,6 +368,161 @@ BOOST_AUTO_TEST_CASE(N1_T12_trailing_junk_cannot_share_txhash)
     expectHashThrows(VECTORS[3], "typed trailing garbage");  // eip1559 preimage
     expectHashThrows(VECTORS[4], "typed trailing garbage");  // eip2930 preimage
     expectHashThrows(VECTORS[1], "trailing garbage");        // legacy EIP-155 after the outer list
+}
+
+// normalizeWeb3TransactionForExecution rebuilds every unauthenticated tars mirror field from
+// extraTransactionBytes while preserving sender and signature, and rejects mismatched wire hashes.
+BOOST_AUTO_TEST_CASE(normalizeWeb3TransactionRebuildsTamperedMirrors)
+{
+    const std::string attackerTo = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    const std::string expectedTo = "0x727fc6a68321b754475c668a6abfb6e9e71c169a";
+    const bcos::bytes expectedInput = fromHex("deadbeef");
+    const bcos::bytes presetSender(20, 0x42);
+
+    for (auto const& v : VECTORS)
+    {
+        auto tars = buildTars(v, /*prewriteCanonicalHash=*/true);
+        tars.data.to = attackerTo;
+        tars.data.value = "0xffffffffffffffffffffffff";
+        tars.data.nonce = "0x9999";
+        tars.data.gasLimit = 9999999;
+        tars.data.gasPrice = "0x1";
+        tars.data.maxFeePerGas = "0x1";
+        tars.data.input.assign({static_cast<char>(0xaa), static_cast<char>(0xbb)});
+        tars.attribute = bcos::protocol::Transaction::Attribute::LIQUID_SCALE_CODEC |
+                         bcos::protocol::Transaction::Attribute::LIQUID_CREATE;
+        tars.web3TypedTxKind = static_cast<tars::Char>(0x7e);
+        tars.mint = "0x1234";
+        tars.sourceHash = "abcd";
+        tars.isSystemTransaction = 1;
+        tars.extraData = "forged-extra";
+        tars.dataHash.assign(32, static_cast<char>(0x77));
+        tars.sender.assign(presetSender.begin(), presetSender.end());
+
+        auto tx = wrap(std::move(tars));
+        BOOST_TEST_CONTEXT(v.name)
+        {
+            BOOST_REQUIRE_NO_THROW(bcostars::protocol::normalizeWeb3TransactionForExecution(*tx));
+            BOOST_CHECK_EQUAL(std::string(tx->to()), expectedTo);
+            BOOST_CHECK_EQUAL(tx->value(), u256("0x038d7ea4c68000"));
+            BOOST_CHECK_EQUAL(tx->gasLimit(), 21000);
+            BOOST_CHECK_EQUAL(std::string(tx->nonce()), "0x7");
+            BOOST_CHECK(tx->input().toBytes() == expectedInput);
+            BOOST_CHECK_EQUAL(tx->attribute(), 0);
+            BOOST_CHECK(tx->extraData().empty());
+            BOOST_CHECK(tx->sourceHash().empty());
+            BOOST_CHECK_EQUAL(tx->mint(), u256(0));
+            BOOST_CHECK(!tx->depositIsSystemTransaction());
+            BOOST_CHECK(tx->inner().dataHash.empty());
+            BOOST_CHECK_EQUAL(tx->hash(), expectedHash(v));
+            BOOST_CHECK_EQUAL(tx->sender().size(), presetSender.size());
+            BOOST_CHECK(
+                std::memcmp(tx->sender().data(), presetSender.data(), presetSender.size()) == 0);
+        }
+    }
+
+    // Mismatched non-empty wire extraTransactionHash must throw without mutating the transaction.
+    {
+        auto tars = buildTars(VECTORS[3], /*prewriteCanonicalHash=*/false);
+        tars.data.to = attackerTo;
+        tars.extraTransactionHash.assign(32, static_cast<tars::Char>(0x55));
+        auto tx = wrap(std::move(tars));
+        BOOST_CHECK_THROW(
+            bcostars::protocol::normalizeWeb3TransactionForExecution(*tx), std::invalid_argument);
+        BOOST_CHECK_EQUAL(std::string(tx->to()), attackerTo);
+    }
+
+    // OP-Stack 0x7e deposit envelope: rebuilds data, mint, sourceHash, isSystemTransaction, and
+    // sender directly from the authoritative 0x7e envelope.
+    {
+        bcos::rpc::Web3Transaction deposit;
+        deposit.type = bcos::rpc::TransactionType::Deposit;
+        deposit.sourceHash =
+            bcos::h256("6ab967dfdd3aa359031bef6965cca32ed9a21ea969f7aeee2e58817142a645d7");
+        deposit.from = bcos::Address("0x1111111111111111111111111111111111111111");
+        deposit.to = bcos::Address("0x2222222222222222222222222222222222222222");
+        deposit.mint = u256("0xde0b6b3a7640000");
+        deposit.value = u256("0x100");
+        deposit.gasLimit = 50000;
+        deposit.isSystemTx = false;
+        deposit.data = fromHex("cafebabe");
+
+        auto tars = deposit.takeToTarsTransaction();
+        tars.data.to = attackerTo;
+        tars.data.value = "0x999999";
+        tars.mint = "0xffffffffffffffffffffffff";
+        tars.sourceHash = "0000000000000000000000000000000000000000000000000000000000000000";
+        tars.isSystemTransaction = 1;
+        tars.sender.assign(20, static_cast<tars::Char>(0x99));
+        tars.attribute = bcos::protocol::Transaction::Attribute::LIQUID_CREATE;
+
+        auto tx = wrap(std::move(tars));
+        BOOST_REQUIRE_NO_THROW(bcostars::protocol::normalizeWeb3TransactionForExecution(*tx));
+        BOOST_CHECK(tx->isDepositTx());
+        BOOST_CHECK_EQUAL(std::string(tx->to()), "0x2222222222222222222222222222222222222222");
+        BOOST_CHECK_EQUAL(tx->value(), u256("0x100"));
+        BOOST_CHECK_EQUAL(tx->mint(), u256("0xde0b6b3a7640000"));
+        BOOST_CHECK_EQUAL(std::string(tx->sourceHash()),
+            "6ab967dfdd3aa359031bef6965cca32ed9a21ea969f7aeee2e58817142a645d7");
+        BOOST_CHECK(!tx->depositIsSystemTransaction());
+        BOOST_CHECK_EQUAL(tx->attribute(), 0);
+        BOOST_CHECK_EQUAL(tx->sender().size(), bcos::Address::SIZE);
+        BOOST_CHECK(
+            std::memcmp(tx->sender().data(), deposit.from.data(), bcos::Address::SIZE) == 0);
+    }
+
+    // TransactionFactoryImpl::createTransaction(bytes, checkSig=true, checkHash=true) normalizes
+    // tampered Web3 mirrors, rejects forged wire hashes, and rejects unsupported outer types.
+    {
+        auto cryptoSuite = std::make_shared<CryptoSuite>(
+            std::make_shared<Keccak256>(), std::make_shared<Secp256k1Crypto>(), nullptr);
+        bcostars::protocol::TransactionFactoryImpl factory(cryptoSuite);
+
+        auto tars = buildTars(VECTORS[3], /*prewriteCanonicalHash=*/true);
+        tars.data.to = attackerTo;
+        tars.data.value = "0xdead";
+        auto tx = wrap(std::move(tars));
+        bcos::bytes encoded;
+        tx->encode(encoded);
+
+        auto decoded =
+            factory.createTransaction(bcos::ref(encoded), /*checkSig=*/true, /*checkHash=*/true);
+        BOOST_REQUIRE(decoded);
+        BOOST_CHECK_EQUAL(std::string(decoded->to()), expectedTo);
+        BOOST_CHECK_EQUAL(decoded->value(), u256("0x038d7ea4c68000"));
+        BOOST_CHECK_EQUAL(decoded->hash(), expectedHash(VECTORS[3]));
+        BOOST_CHECK(!decoded->sender().empty());
+
+        auto badHashTars = buildTars(VECTORS[3], /*prewriteCanonicalHash=*/false);
+        badHashTars.extraTransactionHash.assign(32, static_cast<tars::Char>(0xab));
+        auto badHashTx = wrap(std::move(badHashTars));
+        bcos::bytes badEncoded;
+        badHashTx->encode(badEncoded);
+        BOOST_CHECK_THROW(
+            factory.createTransaction(bcos::ref(badEncoded), /*checkSig=*/true, /*checkHash=*/true),
+            std::invalid_argument);
+
+        bcostars::Transaction badTypeTars{};
+        badTypeTars.type = static_cast<tars::Char>(99);
+        auto badTypeTx = wrap(std::move(badTypeTars));
+        bcos::bytes badTypeEncoded;
+        badTypeTx->encode(badTypeEncoded);
+        BOOST_CHECK_THROW(factory.createTransaction(
+                              bcos::ref(badTypeEncoded), /*checkSig=*/true, /*checkHash=*/true),
+            std::invalid_argument);
+    }
+
+    // BCOS transactions (type 0) pass through normalizeWeb3TransactionForExecution untouched.
+    {
+        bcostars::Transaction bcosTars{};
+        bcosTars.type = static_cast<tars::Char>(bcos::protocol::TransactionType::BCOSTransaction);
+        bcosTars.data.to = "0x1234";
+        bcosTars.attribute = bcos::protocol::Transaction::Attribute::DAG;
+        auto bcosTx = wrap(std::move(bcosTars));
+        BOOST_REQUIRE_NO_THROW(bcostars::protocol::normalizeWeb3TransactionForExecution(*bcosTx));
+        BOOST_CHECK_EQUAL(std::string(bcosTx->to()), "0x1234");
+        BOOST_CHECK_EQUAL(bcosTx->attribute(), bcos::protocol::Transaction::Attribute::DAG);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

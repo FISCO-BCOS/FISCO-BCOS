@@ -107,6 +107,7 @@ const std::set<std::string> c_v1BaselineKeys = {
     "bugfix_support_transfer_receive_fallback",
     "bugfix_tx_intrinsic_gas",
     "bugfix_v1_error_handling",
+    "bugfix_v1_gas_balance_overflow",
     "bugfix_v1_timestamp",
     "compatibility_version",
     "consensus_leader_period",
