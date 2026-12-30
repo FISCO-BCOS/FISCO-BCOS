@@ -75,5 +75,72 @@ BOOST_AUTO_TEST_CASE(abiOutStringOffsetOutOfRangeThrows)
         ct.abiOutByFuncSelector(bytesConstRef(&buffer), types, out), std::length_error);
 }
 
+BOOST_AUTO_TEST_CASE(stringViewSerialiseRespectsExactLength)
+{
+    auto hashImpl = std::make_shared<Keccak256>();
+    ContractABICodec ct(*hashImpl);
+
+    // serialise(std::string_view) must respect exact view length (no null-terminator assumption).
+    const char rawBuf[] = {'a', '\0', 'b', 'c', 'X', 'Y'};
+    std::string_view sv(rawBuf, 4);
+    auto encodedSv = ct.serialise(sv);
+    std::string decodedSv;
+    auto wrapped = ct.abiIn("", sv);
+    BOOST_REQUIRE(ct.abiOut(bytesConstRef(&wrapped), decodedSv));
+    BOOST_CHECK_EQUAL(decodedSv.size(), 4U);
+    BOOST_CHECK_EQUAL(decodedSv, std::string(rawBuf, 4));
+    BOOST_CHECK_EQUAL(encodedSv.size(), 64U);
+}
+
+BOOST_AUTO_TEST_CASE(boundsChecksRejectOverflowTruncationAndOversizedArrays)
+{
+    auto hashImpl = std::make_shared<Keccak256>();
+    ContractABICodec ct(*hashImpl);
+
+    // Empty string at the exact end of the buffer remains valid.
+    {
+        bcos::bytes buf(64, 0);
+        buf[31] = 32;  // offset = 32, length = 0
+        std::string out = "sentinel";
+        BOOST_CHECK(ct.abiOut(bytesConstRef(&buf), out));
+        BOOST_CHECK(out.empty());
+    }
+
+    // Dynamic offset 2^64 must not truncate to 0.
+    {
+        bcos::bytes buf(64, 0);
+        buf[23] = 1;  // 2^64 in big-endian u256
+        std::string out;
+        BOOST_CHECK(!ct.abiOut(bytesConstRef(&buf), out));
+    }
+
+    // Dynamic offset near SIZE_MAX must not wrap _offset + 31.
+    {
+        bcos::bytes buf(32, 0xFF);
+        std::string out;
+        BOOST_CHECK(!ct.abiOut(bytesConstRef(&buf), out));
+    }
+
+    // Vector declaring huge element count must fail before resizing/OOM.
+    {
+        bcos::bytes buf(64, 0);
+        buf[31] = 32;  // offset to vector
+        buf[56] = 0x10;
+        std::vector<u256> out;
+        BOOST_CHECK(!ct.abiOut(bytesConstRef(&buf), out));
+    }
+
+    // String/bytes declaring length > remaining bytes must be rejected.
+    {
+        bcos::bytes buf(64, 0);
+        buf[31] = 32;  // offset = 32
+        buf[63] = 1;   // len = 1, but 0 payload bytes remain
+        std::string sOut;
+        bytes bOut;
+        BOOST_CHECK(!ct.abiOut(bytesConstRef(&buf), sOut));
+        BOOST_CHECK(!ct.abiOut(bytesConstRef(&buf), bOut));
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 }  // namespace bcos::test

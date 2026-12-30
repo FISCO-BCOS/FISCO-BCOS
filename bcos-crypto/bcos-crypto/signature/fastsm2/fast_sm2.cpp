@@ -325,12 +325,14 @@ int8_t bcos::crypto::fast_sm2_verify(const CInputBuffer* raw_public_key,
         CRYPTO_LOG(WARNING) << "sm2: fast_sm2_verify: error of ECDSA_SIG_new";
         goto done;
     }
-    // takes ownership of r and s
+    // takes ownership of r and s only on success
     if (!ECDSA_SIG_set0(signData, r, s))
     {
         CRYPTO_LOG(WARNING) << "sm2: fast_sm2_verify: error of ECDSA_SIG_set0";
         goto done;
     }
+    r = NULL;
+    s = NULL;
 
     evpKey = EVP_PKEY_new();
     mdCtx = EVP_MD_CTX_new();
@@ -389,11 +391,8 @@ done:
         EC_POINT_free(point);
     }
     BN_free(bn);
-    if (signData == NULL)
-    {
-        BN_free(r);
-        BN_free(s);
-    }
+    BN_free(r);
+    BN_free(s);
     if (signData)
     {
         ECDSA_SIG_free(signData);

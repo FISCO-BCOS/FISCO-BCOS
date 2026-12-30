@@ -29,6 +29,7 @@ set(SOURCES unittests/storage2/TestMemoryStorage.cpp
     unittests/interfaces/TestTransactionExecutor.cpp
     unittests/interfaces/OpForkScheduleTest.cpp
     unittests/mempool/TestAnyMemPool.cpp
+    unittests/protocol/AMOPRequestTest.cpp
     unittests/engine/TestAnyEngineService.cpp
     unittests/engine/TestDACaps.cpp)
 

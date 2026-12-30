@@ -286,4 +286,32 @@ BOOST_AUTO_TEST_CASE(estimateGasGasCapComesOnlyFromTheParentHeader)
     BOOST_CHECK_EQUAL(explicitZero->gasLimit(), 30'000'000);
 }
 
+BOOST_AUTO_TEST_CASE(takeToTransactionPropagatesExceptionsInsteadOfTerminating)
+{
+    static_assert(!noexcept(std::declval<CallRequest&>().takeToTransaction(
+        std::declval<bcos::protocol::TransactionFactory::Ptr const&>(), std::nullopt,
+        std::nullopt)));
+
+    struct ThrowingTransactionFactory : bcostars::protocol::TransactionFactoryImpl
+    {
+        using bcostars::protocol::TransactionFactoryImpl::TransactionFactoryImpl;
+        bcos::protocol::Transaction::Ptr createTransaction(int32_t, std::string, bcos::bytes const&,
+            std::string const&, int64_t, std::string, std::string, int64_t, std::string,
+            std::string, std::string, int64_t, std::string, std::string) override
+        {
+            throw std::runtime_error("createTransaction failed");
+        }
+    };
+
+    auto cryptoSuite =
+        std::make_shared<bcos::crypto::CryptoSuite>(std::make_shared<bcos::crypto::Keccak256>(),
+            std::make_shared<bcos::crypto::Secp256k1Crypto>(), nullptr);
+    auto factory = std::make_shared<ThrowingTransactionFactory>(cryptoSuite);
+
+    CallRequest request;
+    request.to = "0x1234567890abcdef1234567890abcdef12345678";
+    BOOST_CHECK_THROW(
+        request.takeToTransaction(factory, std::nullopt, std::nullopt), std::runtime_error);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -19,6 +19,7 @@
  * @date 2021-04-26
  */
 
+#include "bcos-gateway/Common.h"
 #include "bcos-gateway/gateway/GatewayMessageExtAttributes.h"
 #define BOOST_TEST_MAIN
 #include "bcos-gateway/libnetwork/Message.h"
@@ -626,6 +627,70 @@ BOOST_AUTO_TEST_CASE(test_P2PMessage_decode_validVersionBoundary)
     Message msg2;
     auto ret2 = msg2.decode(bytesConstRef(buffer2.data(), buffer2.size()));
     BOOST_CHECK_EQUAL(ret2, MessageDecodeStatus::MESSAGE_ERROR);
+}
+
+BOOST_AUTO_TEST_CASE(test_P2PMessage_decodeHeader_extendedBounds)
+{
+    auto makeV2Header = [](uint32_t totalLen, uint16_t srcLen, uint16_t dstLen) {
+        bytes buf(totalLen, 0);
+        uint32_t netLen = boost::asio::detail::socket_ops::host_to_network_long(totalLen);
+        uint16_t netVer = boost::asio::detail::socket_ops::host_to_network_short(
+            static_cast<uint16_t>(bcos::protocol::ProtocolVersion::V2));
+        std::memcpy(buf.data(), &netLen, 4);
+        std::memcpy(buf.data() + 4, &netVer, 2);
+        if (totalLen >= 18)
+        {
+            uint16_t netSrcLen = boost::asio::detail::socket_ops::host_to_network_short(srcLen);
+            std::memcpy(buf.data() + 16, &netSrcLen, 2);
+        }
+        if (totalLen >= static_cast<uint32_t>(20 + srcLen))
+        {
+            uint16_t netDstLen = boost::asio::detail::socket_ops::host_to_network_short(dstLen);
+            std::memcpy(buf.data() + 18 + srcLen, &netDstLen, 2);
+        }
+        return buf;
+    };
+
+    // V2 frame too short for extended header (m_length = 14 < 20) returns MESSAGE_ERROR.
+    {
+        auto buf = makeV2Header(14, 0, 0);
+        Message msg;
+        BOOST_CHECK_EQUAL(
+            msg.decode(bytesConstRef(buf.data(), buf.size())), MessageDecodeStatus::MESSAGE_ERROR);
+    }
+
+    // V2 frame where srcP2PNodeID reaches end of frame, leaving 0 bytes for dstP2PNodeIDLen:
+    // must return MESSAGE_ERROR without reading past buffer end.
+    {
+        auto buf = makeV2Header(20, 2, 0);
+        Message msg;
+        BOOST_CHECK_EQUAL(
+            msg.decode(bytesConstRef(buf.data(), buf.size())), MessageDecodeStatus::MESSAGE_ERROR);
+    }
+
+    // V2 frame with trailing second frame in the same TCP buffer: extended header must be
+    // bounded by m_length, not _buffer.size().
+    {
+        auto buf = makeV2Header(20, 2, 0);
+        buf.resize(64, 0xAA);  // trailing bytes belong to a subsequent frame
+        Message msg;
+        BOOST_CHECK_EQUAL(
+            msg.decode(bytesConstRef(buf.data(), buf.size())), MessageDecodeStatus::MESSAGE_ERROR);
+    }
+
+    // Frame advertising m_length > MAX_MESSAGE_LENGTH is rejected immediately.
+    {
+        bytes buf(Message::MESSAGE_HEADER_LENGTH, 0);
+        uint32_t hugeLen =
+            boost::asio::detail::socket_ops::host_to_network_long(MAX_MESSAGE_LENGTH + 1);
+        uint16_t v2 = boost::asio::detail::socket_ops::host_to_network_short(
+            static_cast<uint16_t>(bcos::protocol::ProtocolVersion::V2));
+        std::memcpy(buf.data(), &hugeLen, 4);
+        std::memcpy(buf.data() + 4, &v2, 2);
+        Message msg;
+        BOOST_CHECK_EQUAL(
+            msg.decode(bytesConstRef(buf.data(), buf.size())), MessageDecodeStatus::MESSAGE_ERROR);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

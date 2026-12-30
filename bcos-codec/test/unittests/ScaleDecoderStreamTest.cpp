@@ -13,6 +13,8 @@
 
 #include <bcos-utilities/Common.h>
 #include <boost/test/unit_test.hpp>
+#include <limits>
+#include <map>
 using namespace bcos;
 using namespace bcos::codec::scale;
 
@@ -57,6 +59,44 @@ BOOST_AUTO_TEST_CASE(spanAndCurrentIndexAccessors)
     auto second = sd.nextByte();
     BOOST_CHECK_EQUAL(second, 0x0b);
     BOOST_CHECK_EQUAL(sd.currentIndex(), 2U);
+}
+
+BOOST_AUTO_TEST_CASE(boundsChecksPreventOverflowAndTruncatedReads)
+{
+    // hasMore must not wrap on large lengths near UINT64_MAX.
+    {
+        bcos::bytes data{0x01, 0x02};
+        ScaleDecoderStream sd(data);
+        BOOST_CHECK_EQUAL(sd.nextByte(), 0x01);
+        BOOST_CHECK(!sd.hasMore(std::numeric_limits<uint64_t>::max()));
+        BOOST_CHECK(sd.hasMore(1));
+        BOOST_CHECK(!sd.hasMore(2));
+    }
+
+    // Truncated u256 must raise ScaleDecodeException instead of reading out of bounds.
+    {
+        bcos::bytes shortData(31, 0x42);
+        ScaleDecoderStream sd(shortData);
+        u256 value = 0;
+        BOOST_CHECK_THROW(sd >> value, ScaleDecodeException);
+    }
+
+    // Oversized compact length for vector/map/list must be rejected before allocating.
+    {
+        // Compact integer 0x20 = 8 items, only 1 payload byte remaining.
+        bcos::bytes data{0x20, 0xAA};
+        ScaleDecoderStream sdVec(data);
+        std::vector<uint8_t> vec;
+        BOOST_CHECK_THROW(sdVec >> vec, ScaleDecodeException);
+
+        ScaleDecoderStream sdU32Vec(data);
+        std::vector<uint32_t> u32Vec;
+        BOOST_CHECK_THROW(sdU32Vec >> u32Vec, ScaleDecodeException);
+
+        ScaleDecoderStream sdMap(data);
+        std::map<uint8_t, uint8_t> mp;
+        BOOST_CHECK_THROW(sdMap >> mp, ScaleDecodeException);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

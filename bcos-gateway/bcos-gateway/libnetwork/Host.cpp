@@ -355,45 +355,32 @@ std::function<bool(bool, boost::asio::ssl::verify_context&)> Host::newVerifyCall
                                 << LOG_KV("preverified", preverified);
                 return false;
             }
+            // The peer certificate is at depth zero regardless of its BasicConstraints.
+            // Issuers must pass chain validation but are not peer identities.
+            if (X509_STORE_CTX_get_error_depth(ctx.native_handle()) != 0)
+            {
+                return true;
+            }
             /// get the object points to certificate
             X509* cert = X509_STORE_CTX_get_current_cert(ctx.native_handle());
             if (!cert)
             {
                 HOST_LOG(ERROR) << LOG_DESC("Get cert failed");
-                return preverified;
+                return false;
             }
             // For compatibility, p2p communication between nodes still uses the old public key
             // analysis method
-            if (!hostPtr->sslContextPubHandler()(cert, *nodeIDOut))
+            if (!hostPtr->sslContextPubHandler()(cert, *nodeIDOut) || nodeIDOut->empty())
             {
-                return preverified;
+                return false;
             }
-            ////  always return true when disable ssl, return preverified when enable ssl ///
-            int crit = 0;
-            auto* basic =
-                (BASIC_CONSTRAINTS*)X509_get_ext_d2i(cert, NID_basic_constraints, &crit, NULL);
-            if (!basic)
-            {
-                HOST_LOG(INFO) << LOG_DESC("Get ca basic failed");
-                return preverified || (!hostPtr->m_enableSSLVerify);
-            }
-
-            /// ignore ca
-            if (basic->ca)
-            {
-                // ca or agency certificate
-                HOST_LOG(TRACE) << LOG_DESC("Ignore CA certificate");
-                BASIC_CONSTRAINTS_free(basic);
-                return preverified || (!hostPtr->m_enableSSLVerify);
-            }
-
-            BASIC_CONSTRAINTS_free(basic);
 
             // The new public key analysis method is used for black and white lists
             std::string nodeIDOutWithoutExtInfo;
-            if (!hostPtr->sslContextPubHandlerWithoutExtInfo()(cert, nodeIDOutWithoutExtInfo))
+            if (!hostPtr->sslContextPubHandlerWithoutExtInfo()(cert, nodeIDOutWithoutExtInfo) ||
+                nodeIDOutWithoutExtInfo.empty())
             {
-                return preverified;
+                return false;
             }
             nodeIDOutWithoutExtInfo = boost::to_upper_copy(nodeIDOutWithoutExtInfo);
 
@@ -422,18 +409,24 @@ std::function<bool(bool, boost::asio::ssl::verify_context&)> Host::newVerifyCall
             nodeIDOut->append("#");
             nodeIDOut->append(nodeIDOutWithoutExtInfo);
             nodeIDOut->append("#");
-            nodeIDOut->append(issuerName);
+            if (issuerName)
+            {
+                nodeIDOut->append(issuerName);
+                OPENSSL_free((void*)issuerName);
+            }
             nodeIDOut->append("#");
-            nodeIDOut->append(certName);
-            OPENSSL_free((void*)certName);
-            OPENSSL_free((void*)issuerName);
+            if (certName)
+            {
+                nodeIDOut->append(certName);
+                OPENSSL_free((void*)certName);
+            }
 
-            return preverified || (!hostPtr->m_enableSSLVerify);
+            return true;
         }
         catch (std::exception& e)
         {
             HOST_LOG(ERROR) << LOG_DESC("Cert verify failed") << boost::diagnostic_information(e);
-            return preverified;
+            return false;
         }
     };
 }
