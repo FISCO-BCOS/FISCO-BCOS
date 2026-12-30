@@ -19,6 +19,7 @@
 #include <bcos-framework/storage2/StorageTreeErrors.h>
 #include <bcos-ledger/LedgerMethods.h>
 #include <bcos-task/Task.h>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -48,11 +49,27 @@ auto committedView(GlobalStateStorage& storage)
     }
 }
 
+template <class View>
+task::Task<bool> canonicalTipHasNoSurvivingSuccessor(View& view, bcos::protocol::BlockNumber tip)
+{
+    if (tip < 0)
+    {
+        co_return false;
+    }
+    if (tip == std::numeric_limits<bcos::protocol::BlockNumber>::max())
+    {
+        co_return true;
+    }
+    auto successor = co_await ledger::getBlockHash(view, tip + 1, ledger::fromStorage);
+    co_return !successor.has_value();
+}
+
 /// Resolve the active parent view for a block whose parent may be a pending candidate or the
 /// committed canonical tip. Bootstraps the tree's finalized root once from the backend's canonical
 /// tip when it matches parentHash and the tree has no candidates yet. Returns nullopt when the
 /// parent is retired, unknown, or disagrees with expectedParentNumber (the supplied parent
-/// header's height). Never bootstraps the root before height and hash mappings all agree.
+/// header's height). Never bootstraps before height and hash mappings all agree and no
+/// canonical successor survives above the reported tip.
 template <VersionedStorage GlobalStateStorage>
 task::Task<std::optional<typename GlobalStateStorage::ViewSnapshot>> viewAtParentSnapshot(
     GlobalStateStorage& storage, bcos::crypto::HashType parentHash,
@@ -91,6 +108,10 @@ task::Task<std::optional<typename GlobalStateStorage::ViewSnapshot>> viewAtParen
     auto const canonical =
         co_await ledger::getBlockHash(committed, backendTip, ledger::fromStorage);
     if (!canonical || *canonical != parentHash)
+    {
+        co_return std::nullopt;
+    }
+    if (!co_await canonicalTipHasNoSurvivingSuccessor(committed, backendTip))
     {
         co_return std::nullopt;
     }

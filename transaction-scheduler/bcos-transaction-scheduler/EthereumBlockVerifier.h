@@ -50,6 +50,7 @@
 #include "bcos-task/Mutex.h"
 #include "bcos-task/Task.h"
 #include "bcos-transaction-scheduler/BaselineSchedulerMPTHelpers.h"
+#include "bcos-transaction-scheduler/EthereumBlockHashChain.h"
 #include "bcos-transaction-scheduler/EthereumChainRollback.h"
 #include "bcos-transaction-scheduler/EthereumRequests.h"
 #include "bcos-transaction-scheduler/EthereumSystemCalls.h"
@@ -799,13 +800,14 @@ public:
                     // the block's storage-error slot before EthereumHost::get_block_hash's
                     // noexcept boundary turns them into zero; the slot check below then
                     // throws EthStorageError instead of misjudging a valid block INVALID.
+                    BranchBlockHashLookup branchLookup(
+                        view, m_blockFactory.get(), ethHeader.parentInfo.blockHash, parentHeader);
                     blockContext.traceBlockHashLookup =
-                        [&view, slot = storageErrorSlot](
-                            int64_t blockNumber, int64_t currentHeight) -> evmc::bytes32 {
+                        [lookup = std::move(branchLookup), slot = storageErrorSlot](
+                            int64_t blockNumber, int64_t currentHeight) mutable -> evmc::bytes32 {
                         try
                         {
-                            return executor_v1::eth::ethBlockHashLookupFromStorage(
-                                view, blockNumber, currentHeight, /*strictMissingHash=*/true);
+                            return lookup(blockNumber, currentHeight);
                         }
                         catch (...)
                         {
@@ -1839,8 +1841,8 @@ private:
     task::Task<RollbackResult> rollbackChainLocked(
         GlobalStateStorage& globalStateStorage, protocol::BlockNumber targetNumber)
     {
-        auto result =
-            co_await rollbackCommittedChain(globalStateStorage, targetNumber, m_reorgWindow);
+        auto result = co_await rollbackCommittedChain(
+            globalStateStorage, m_blockFactory.get(), targetNumber, m_reorgWindow);
         typename ledger::mpt::CommitObserver::StateRootLookup stateRootAt =
             [&globalStateStorage, this](
                 protocol::BlockNumber number) -> task::Task<std::optional<bcos::h256>> {

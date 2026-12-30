@@ -19,6 +19,7 @@
 
 #include "StorageTreeTestUtils.h"
 #include "TrivialCheckpointStorage.h"
+#include "bcos-framework/ledger/LedgerTypeDef.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
 #include "bcos-framework/storage2/Storage.h"
 #include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
@@ -654,6 +655,27 @@ BOOST_AUTO_TEST_CASE(treeBootstrapOnlyInitializesOnce)
     BOOST_CHECK(fresh.multiLayerStorage.finalizedTip() != root);
 }
 
+BOOST_AUTO_TEST_CASE(treeAttachFailureRollsBackBothIndexesAndRetries)
+{
+    VersionedPreparationFixture fixture;
+    PublicationFailureNodeId const root{900};
+    PublicationFailureNodeId const target{901};
+    fixture.multiLayerStorage.initializeFinalized(root);
+
+    PublicationHashState::arm(4);
+    BOOST_CHECK_THROW(fixture.multiLayerStorage.attach(target, root, {}), std::runtime_error);
+    PublicationHashState::disarm();
+    BOOST_CHECK(fixture.multiLayerStorage.empty());
+    BOOST_CHECK(!fixture.multiLayerStorage.contains(target));
+    BOOST_CHECK(!fixture.multiLayerStorage.layersAt(target).has_value());
+    BOOST_CHECK_THROW(fixture.multiLayerStorage.pathTo(target), InvalidStorageFinalizationError);
+
+    BOOST_CHECK_NO_THROW(fixture.multiLayerStorage.attach(target, root, {}));
+    BOOST_REQUIRE(fixture.multiLayerStorage.contains(target));
+    auto report = task::syncWait(fixture.multiLayerStorage.finalizeUpTo(target));
+    BOOST_CHECK_EQUAL(report.finalizedTip, target);
+}
+
 BOOST_AUTO_TEST_CASE(treeHooksFinalizeMergesExtraLayersAndKeepsAllPrunedBranches)
 {
     auto const root = h256(500);
@@ -708,6 +730,29 @@ BOOST_AUTO_TEST_CASE(treeHooksFinalizeMergesExtraLayersAndKeepsAllPrunedBranches
     BOOST_REQUIRE(multiLayerStorage.viewAt(c).has_value());
     BOOST_CHECK(!multiLayerStorage.activeViewSnapshot(b).has_value());
     BOOST_CHECK_EQUAL(multiLayerStorage.size(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(treeHooksDoneMatchesCheckedConstOverload)
+{
+    struct DoneOverloads
+    {
+        int* calls;
+        void operator()(h256 const&, std::vector<h256>&) { BOOST_FAIL("non-const overload"); }
+        void operator()(h256 const&, std::vector<h256> const&) noexcept { ++*calls; }
+    };
+
+    auto const root = h256(510);
+    auto const target = h256(511);
+    multiLayerStorage.initializeFinalized(root);
+    multiLayerStorage.attach(target, root, {});
+    auto prepare = [&](h256 const&) -> task::Task<std::vector<TreeTestLayerPtr>> {
+        co_return std::vector<TreeTestLayerPtr>{};
+    };
+    int calls = 0;
+    auto done = DoneOverloads{&calls};
+    auto report = task::syncWait(multiLayerStorage.finalizeUpToWithHooks(target, prepare, done));
+    BOOST_CHECK_EQUAL(report.finalizedTip, target);
+    BOOST_CHECK_EQUAL(calls, 1);
 }
 
 BOOST_FIXTURE_TEST_CASE(treeHookExtrasStayOffTreeOnFailure, VersionedFailingFinalizeFixture)
@@ -782,6 +827,41 @@ BOOST_AUTO_TEST_CASE(treeRollbackFinalizedPublishesRootAndRejectsStale)
     auto after = multiLayerStorage.finalizedViewSnapshot();
     BOOST_REQUIRE(after.has_value());
     BOOST_CHECK(after->root == target);
+}
+
+BOOST_AUTO_TEST_CASE(treeBootstrapRejectsSurvivingCanonicalSuccessor)
+{
+    auto const root = h256(880);
+    auto const successor = h256(881);
+    auto writeHash = [&](protocol::BlockNumber number, h256 const& hash) {
+        storage::Entry hashEntry;
+        hashEntry.set(hash.asBytes());
+        task::syncWait(storage2::writeOne(backendStorage,
+            StateKey{ledger::SYS_NUMBER_2_HASH, std::to_string(number)}, std::move(hashEntry)));
+        task::syncWait(storage2::writeOne(backendStorage,
+            StateKey{ledger::SYS_HASH_2_NUMBER,
+                std::string_view(reinterpret_cast<char const*>(hash.data()), hash.size())},
+            storage::Entry{std::to_string(number)}));
+    };
+    task::syncWait(storage2::writeOne(backendStorage,
+        StateKey{ledger::SYS_CURRENT_STATE, ledger::SYS_KEY_CURRENT_NUMBER}, storage::Entry{"0"}));
+    writeHash(0, root);
+    writeHash(1, successor);
+
+    auto preSnap = multiLayerStorage.finalizedViewSnapshot();
+    BOOST_REQUIRE(preSnap.has_value());
+    BOOST_CHECK(!task::syncWait(scheduler_v1::viewAtParentSnapshot(multiLayerStorage, root, 0)));
+    auto postSnap = multiLayerStorage.finalizedViewSnapshot();
+    BOOST_REQUIRE(postSnap.has_value());
+    BOOST_CHECK(!postSnap->rootInitialized);
+    BOOST_CHECK_EQUAL(postSnap->generation, preSnap->generation);
+
+    task::syncWait(
+        storage2::removeOne(backendStorage, StateKey{ledger::SYS_NUMBER_2_HASH, std::string("1")}));
+    auto parent = task::syncWait(scheduler_v1::viewAtParentSnapshot(multiLayerStorage, root, 0));
+    BOOST_REQUIRE(parent.has_value());
+    BOOST_CHECK(parent->rootInitialized);
+    BOOST_CHECK(parent->root == root);
 }
 
 BOOST_AUTO_TEST_CASE(treeActiveParentLookupExcludesRetiredBranches)

@@ -43,6 +43,7 @@
 #include "bcos-framework/ledger/EVMAccount.h"
 #include "bcos-framework/ledger/LedgerConfig.h"
 #include "bcos-framework/ledger/LedgerTypeDef.h"
+#include "bcos-framework/protocol/BlockFactory.h"
 #include "bcos-framework/storage/Serialize.h"
 #include "bcos-framework/storage2/MemoryStorage.h"
 #include "bcos-framework/storage2/MultiLayerStorage.h"
@@ -237,6 +238,22 @@ bcos::protocol::EthBlockHeaderData RBBaseHeader(
     // empty withdrawals trie and carries an empty withdrawals list.
     header.withdrawalsHash = ledger::mpt::emptyRootHash();
     return header;
+}
+
+task::Task<void> RBWriteHeaderRow(RBBackendStorage& storage, protocol::BlockFactory& blockFactory,
+    protocol::EthBlockHeaderData const& ethHeader)
+{
+    bcos::bytes rlp;
+    bcos::codec::rlp::encode(rlp, ethHeader);
+    auto header = blockFactory.blockHeaderFactory()->createBlockHeader();
+    protocol::EthBlockHeader::toTarsHeader(header, bcos::bytesConstRef(rlp.data(), rlp.size()));
+    bcos::bytes encoded;
+    header->encode(encoded);
+    storage::Entry entry;
+    entry.set(std::move(encoded));
+    co_await storage2::writeOne(storage,
+        StateKey{ledger::SYS_NUMBER_2_BLOCK_HEADER, std::to_string(ethHeader.number)},
+        std::move(entry));
 }
 
 /// An EMPTY fork block on top of @p parent (no transactions): the state root is the
@@ -1175,6 +1192,42 @@ BOOST_FIXTURE_TEST_CASE(versionedRollbackCleanupKeepsTargetReverse, RBVersionedF
 }
 
 
+BOOST_FIXTURE_TEST_CASE(versionedRollbackRejectsAlternateForkTarget, RBVersionedFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testRBAltForkTgt");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        RBChain chain;
+        co_await RBSetupTwoVersionedBlocks(*this, scheduler, chain);
+        EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(
+            scheduler, *executor, *blockFactory, nullptr, 4);
+
+        auto alternate = chain.hashes[1];
+        alternate[0] ^= 0x01;
+        storage::Entry alternateHash;
+        alternateHash.set(alternate.asBytes());
+        task::syncWait(storage2::writeOne(backendStorage,
+            StateKey{ledger::SYS_NUMBER_2_HASH, std::string("1")}, std::move(alternateHash)));
+        task::syncWait(storage2::writeOne(backendStorage,
+            StateKey{ledger::SYS_HASH_2_NUMBER, bcos::concepts::bytebuffer::toView(alternate)},
+            storage::Entry{"1"}));
+
+        auto const genBefore = versionedStorage.generation();
+        auto const tipBefore = versionedStorage.finalizedTip();
+        BOOST_CHECK_THROW(co_await verifier.rollbackChain(versionedStorage, 1), RollbackRefused);
+        BOOST_CHECK_EQUAL(versionedStorage.generation(), genBefore);
+        BOOST_CHECK_EQUAL(versionedStorage.finalizedTip(), tipBefore);
+        BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(200));
+        BOOST_CHECK(rowInBackend(backendStorage, ledger::SYS_ROLLBACK_JOURNAL, "1"));
+        BOOST_CHECK(rowInBackend(backendStorage, ledger::SYS_ROLLBACK_JOURNAL, "2"));
+        auto view = versionedStorage.finalizedView();
+        BOOST_CHECK_EQUAL(co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage), 2);
+        BOOST_CHECK(task::syncWait(storage2::existsOne(
+            backendStorage, StateKey{ledger::SYS_NUMBER_2_HASH, std::string("2")})));
+    }());
+}
+
+
 BOOST_FIXTURE_TEST_CASE(versionedRollbackRejectsStaleHeadHeightRow, RBVersionedFixture)
 {
     task::syncWait([&, this]() -> task::Task<void> {
@@ -1201,6 +1254,20 @@ BOOST_FIXTURE_TEST_CASE(versionedRollbackRejectsStaleHeadHeightRow, RBVersionedF
         BOOST_CHECK(rowInBackend(backendStorage, ledger::SYS_ROLLBACK_JOURNAL, "1"));
         BOOST_CHECK(rowInBackend(backendStorage, ledger::SYS_ROLLBACK_JOURNAL, "2"));
         BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(200));
+
+        RBVersionedMultiLayerStorage staleFreshTree{checkpointBackend};
+        auto stalePreSnap = staleFreshTree.finalizedViewSnapshot();
+        BOOST_REQUIRE(stalePreSnap.has_value());
+        BOOST_CHECK(!stalePreSnap->rootInitialized);
+        BOOST_CHECK_THROW(co_await verifier.rollbackChain(staleFreshTree, 0), RollbackRefused);
+        auto stalePostSnap = staleFreshTree.finalizedViewSnapshot();
+        BOOST_REQUIRE(stalePostSnap.has_value());
+        BOOST_CHECK(!stalePostSnap->rootInitialized);
+        BOOST_CHECK_EQUAL(stalePostSnap->generation, stalePreSnap->generation);
+        auto staleView = staleFreshTree.finalizedView();
+        BOOST_CHECK_EQUAL(
+            co_await ledger::getCurrentBlockNumber(staleView, ledger::fromStorage), 1);
+        BOOST_CHECK(rowInBackend(backendStorage, ledger::SYS_ROLLBACK_JOURNAL, "2"));
 
         // Restore backend current_number to real committed head 2, then roll back on a
         // fresh uninitialized tree (restart-before-bootstrap case).
@@ -1254,6 +1321,41 @@ BOOST_FIXTURE_TEST_CASE(versionedRollbackRefusesBadReverseRows, RBVersionedFixtu
         BOOST_CHECK(task::syncWait(storage2::existsOne(
             backendStorage, StateKey{ledger::SYS_HASH_2_NUMBER,
                                 bcos::concepts::bytebuffer::toView(chain.hashes[2])})));
+    }());
+}
+
+BOOST_FIXTURE_TEST_CASE(versionedRollbackMaxHeightRefusesMissingJournal, RBVersionedFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testRBMaxHeight");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(
+            scheduler, *executor, *blockFactory, nullptr, 1);
+        constexpr auto kMax = std::numeric_limits<protocol::BlockNumber>::max();
+
+        auto parent = RBBaseHeader(kMax - 1, 1600000000, bcos::h256{}, kGasLimit, RBBaseFee);
+        auto const parentHash = bcos::protocol::ethHeaderHash(parent);
+        auto head = RBBaseHeader(kMax, 1600000001, parentHash, kGasLimit, RBBaseFee);
+        auto const headHash = bcos::protocol::ethHeaderHash(head);
+        co_await RBWriteBlockHash(backendStorage, kMax - 1, parentHash);
+        co_await RBWriteBlockHash(backendStorage, kMax, headHash);
+        co_await RBWriteCurrentNumber(backendStorage, kMax);
+        co_await RBWriteHeaderRow(backendStorage, *blockFactory, head);
+
+        RBVersionedMultiLayerStorage freshTree{checkpointBackend};
+        auto preSnap = freshTree.finalizedViewSnapshot();
+        BOOST_REQUIRE(preSnap.has_value());
+        BOOST_CHECK_THROW(co_await verifier.rollbackChain(freshTree, kMax - 1), RollbackRefused);
+        auto postSnap = freshTree.finalizedViewSnapshot();
+        BOOST_REQUIRE(postSnap.has_value());
+        BOOST_CHECK(!postSnap->rootInitialized);
+        BOOST_CHECK_EQUAL(postSnap->generation, preSnap->generation);
+        auto view = freshTree.finalizedView();
+        BOOST_CHECK_EQUAL(co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage), kMax);
+        BOOST_CHECK(task::syncWait(storage2::existsOne(
+            backendStorage, StateKey{ledger::SYS_NUMBER_2_HASH, std::to_string(kMax)})));
+        BOOST_CHECK(
+            !rowInBackend(backendStorage, ledger::SYS_ROLLBACK_JOURNAL, std::to_string(kMax)));
     }());
 }
 

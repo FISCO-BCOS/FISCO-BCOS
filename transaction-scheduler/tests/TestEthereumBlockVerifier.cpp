@@ -2928,6 +2928,8 @@ task::Task<void> EEBVRunBlockHashStorageFaultScenario(EEBVVersionedFixture& fixt
     BOOST_CHECK(!fixture.multiLayerStorage.contains(h2));
 
     auto const tipBefore = fixture.multiLayerStorage.finalizedTip();
+    auto alternateGenesis = genesisHash;
+    alternateGenesis[0] ^= 0x01;
     if (faultMode == 2)
     {
         // Stale forward row 0 -> H1 while H1 -> 1 stays valid: non-strict mode still returns
@@ -2943,6 +2945,19 @@ task::Task<void> EEBVRunBlockHashStorageFaultScenario(EEBVVersionedFixture& fixt
             executor_v1::eth::ethBlockHashLookupFromStorage(pv, 0, 2, true), std::runtime_error);
         BOOST_CHECK(
             executor_v1::eth::ethBlockHashLookupFromStorage(pv, 2, 2, true) == evmc::bytes32{});
+    }
+    else if (faultMode == 3)
+    {
+        storage::Entry alternateHash;
+        alternateHash.set(alternateGenesis.asBytes());
+        task::syncWait(storage2::writeOne(fixture.backendStorage,
+            StateKey{ledger::SYS_NUMBER_2_HASH, std::string("0")}, std::move(alternateHash)));
+        task::syncWait(storage2::removeOne(fixture.backendStorage,
+            StateKey{ledger::SYS_HASH_2_NUMBER, bcos::concepts::bytebuffer::toView(genesisHash)}));
+        task::syncWait(storage2::writeOne(fixture.backendStorage,
+            StateKey{
+                ledger::SYS_HASH_2_NUMBER, bcos::concepts::bytebuffer::toView(alternateGenesis)},
+            storage::Entry{"0"}));
     }
     else if (faultMode == 1)
     {
@@ -2971,6 +2986,15 @@ task::Task<void> EEBVRunBlockHashStorageFaultScenario(EEBVVersionedFixture& fixt
     BOOST_CHECK_EQUAL(fixture.multiLayerStorage.finalizedTip(), tipBefore);
 
     // Restore the missing row (or clear injected fault above) and retry the still-valid block.
+    if (faultMode == 3)
+    {
+        task::syncWait(storage2::removeOne(
+            fixture.backendStorage, StateKey{ledger::SYS_HASH_2_NUMBER,
+                                        bcos::concepts::bytebuffer::toView(alternateGenesis)}));
+        task::syncWait(storage2::writeOne(fixture.backendStorage,
+            StateKey{ledger::SYS_HASH_2_NUMBER, bcos::concepts::bytebuffer::toView(genesisHash)},
+            storage::Entry{"0"}));
+    }
     if (faultMode != 0)
     {
         co_await EEBVWriteBlockHash(fixture.backendStorage, 0, genesisHash);
@@ -2994,6 +3018,11 @@ BOOST_FIXTURE_TEST_CASE(versionedBlockHashMissingRowThrowsEthStorageError, EEBVV
 BOOST_FIXTURE_TEST_CASE(versionedBlockHashStaleForwardThrowsEthStorageError, EEBVVersionedFixture)
 {
     task::syncWait(EEBVRunBlockHashStorageFaultScenario(*this, /*faultMode=*/2));
+}
+
+BOOST_FIXTURE_TEST_CASE(versionedBlockHashAlternateForkThrowsEthStorageError, EEBVVersionedFixture)
+{
+    task::syncWait(EEBVRunBlockHashStorageFaultScenario(*this, /*faultMode=*/3));
 }
 
 

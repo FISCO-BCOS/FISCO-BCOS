@@ -58,10 +58,12 @@
 #include "bcos-codec/rlp/RLPDecode.h"
 #include "bcos-codec/rlp/RLPEncode.h"
 #include "bcos-framework/ledger/LedgerTypeDef.h"
+#include "bcos-framework/protocol/BlockFactory.h"
 #include "bcos-framework/storage/Entry.h"
 #include "bcos-framework/storage2/Storage.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-ledger/LedgerMethods.h"
+#include "bcos-rlp-protocol/EthBlockHeader.h"
 #include "bcos-storage/KeyPrefixes.h"
 #include "bcos-task/Task.h"
 #include <boost/throw_exception.hpp>
@@ -233,11 +235,35 @@ inline task::Task<std::optional<protocol::BlockNumber>> getRollbackReverseNumber
     co_return number;
 }
 
+template <class View>
+task::Task<protocol::BlockHeader::Ptr> getRollbackHeaderChecked(View& view,
+    protocol::BlockFactory& blockFactory, protocol::BlockNumber number,
+    bcos::crypto::HashType const& expectedHash)
+{
+    auto entry = co_await storage2::readOne(
+        view, executor_v1::StateKeyView{ledger::SYS_NUMBER_2_BLOCK_HEADER, std::to_string(number)});
+    if (!entry)
+    {
+        BOOST_THROW_EXCEPTION(
+            RollbackRefused{"rollback header missing for block " + std::to_string(number)});
+    }
+    auto field = entry->get();
+    auto header = blockFactory.blockHeaderFactory()->createBlockHeader(
+        bcos::bytesConstRef(reinterpret_cast<bcos::byte const*>(field.data()), field.size()));
+    if (header->number() != number ||
+        protocol::EthBlockHeader::computeHash(*header) != expectedHash)
+    {
+        BOOST_THROW_EXCEPTION(RollbackRefused{
+            "rollback header identity mismatch for block " + std::to_string(number)});
+    }
+    co_return header;
+}
+
 /// @tparam GlobalStateStorage MultiLayerStorage-like: forkCommitted()/mergeToBackends()/
 ///         MutableStorage (or versioned equivalents finalizedViewSnapshot/rollbackFinalized)
 template <class GlobalStateStorage>
-task::Task<RollbackResult> rollbackCommittedChain(
-    GlobalStateStorage& globalStateStorage, protocol::BlockNumber targetNumber, int64_t reorgWindow)
+task::Task<RollbackResult> rollbackCommittedChain(GlobalStateStorage& globalStateStorage,
+    protocol::BlockFactory& blockFactory, protocol::BlockNumber targetNumber, int64_t reorgWindow)
 {
     // Validate before any storage lookup: getBlockHash rejects negative heights with
     // LedgerError::ErrorArgument, which must not bypass the RollbackRefused contract.
@@ -310,17 +336,19 @@ task::Task<RollbackResult> rollbackCommittedChain(
                             ") exceeds the reorg window " + std::to_string(reorgWindow)});
     }
 
+    auto const firstRemoved = targetNumber + 1;
+
     // Versioned cleanup below deletes hash->number rows keyed by each removed height's
-    // forward hash. Validate forward and reverse mappings for every height in
-    // (targetNumber, head] on the same `committed` snapshot before building any batch:
-    // once every removed H_h maps back to h != targetNumber, none can equal targetHash, so
-    // cleanup can never delete the target's already-validated reverse mapping (e.g. a stale
-    // forward row 2 -> H1 would otherwise delete H1 -> 1 while publishing H1 as root).
+    // forward hash. Validate the complete removed header segment and both index directions
+    // on the same `committed` snapshot before building any batch. Header identities are
+    // recomputed, and the first removed header must name the target as its parent.
     if constexpr (VersionedStorage<GlobalStateStorage>)
     {
-        // The rollback range comes from current_number: on an established tree it must point
-        // to the tree's finalized root, otherwise a stale current_number row would leave
-        // blocks above `head` unrestored while publishing an older root.
+        if (!co_await canonicalTipHasNoSurvivingSuccessor(committed, head))
+        {
+            BOOST_THROW_EXCEPTION(
+                RollbackRefused{"rollback head has a surviving canonical successor"});
+        }
         if (preflightRootInitialized)
         {
             auto const headHash =
@@ -331,7 +359,9 @@ task::Task<RollbackResult> rollbackCommittedChain(
                     "rollback head hash does not match established finalized root"});
             }
         }
-        for (auto block = targetNumber + 1; block <= head; ++block)
+
+        std::optional<bcos::crypto::HashType> childParentHash;
+        for (auto block = head;;)
         {
             auto const blockHash =
                 co_await ledger::getBlockHash(committed, block, ledger::fromStorage);
@@ -348,14 +378,33 @@ task::Task<RollbackResult> rollbackCommittedChain(
                     "rollback cleanup hash reverse mapping inconsistent for block " +
                     std::to_string(block)});
             }
+            auto header =
+                co_await getRollbackHeaderChecked(committed, blockFactory, block, *blockHash);
+            if (childParentHash && *childParentHash != *blockHash)
+            {
+                BOOST_THROW_EXCEPTION(RollbackRefused{
+                    "rollback header parent link inconsistent for block " + std::to_string(block)});
+            }
+            childParentHash = header->parentInfo().blockHash;
+            if (block == firstRemoved)
+            {
+                break;
+            }
+            --block;
+        }
+        if (!childParentHash || *childParentHash != *targetHash)
+        {
+            BOOST_THROW_EXCEPTION(
+                RollbackRefused{"rollback target is not the parent of the first removed header"});
         }
     }
 
     // Preflight + load: journals targetNumber+1 .. head, every row must be present.
     std::vector<RollbackJournal> journals;
     journals.reserve(static_cast<size_t>(depth));
-    for (auto block = targetNumber + 1; block <= head; ++block)
+    for (protocol::BlockNumber offset = 0; offset < depth; ++offset)
     {
+        auto const block = firstRemoved + offset;
         auto entry = co_await storage2::readOne(committed,
             executor_v1::StateKeyView{ledger::SYS_ROLLBACK_JOURNAL, std::to_string(block)});
         if (!entry)
@@ -401,8 +450,9 @@ task::Task<RollbackResult> rollbackCommittedChain(
     // too (read the hash first): the Engine API's newPayload idempotence check resolves a
     // known payload through it and would otherwise report VALID for a block the canonical
     // chain no longer contains.
-    for (auto block = targetNumber + 1; block <= head; ++block)
+    for (protocol::BlockNumber offset = 0; offset < depth; ++offset)
     {
+        auto const block = firstRemoved + offset;
         auto const numberStr = std::to_string(block);
         if (auto hashEntry = co_await storage2::readOne(
                 committed, executor_v1::StateKeyView{ledger::SYS_NUMBER_2_HASH, numberStr}))
