@@ -44,6 +44,7 @@ struct TestBinaryMerkleTrieFixture
 
         for (auto& element : hashes)
         {
+            hasher.reset();
             hasher.update(prng());
             hasher.final(element);
         }
@@ -143,6 +144,7 @@ std::shared_ptr<std::string> calculateRootByMerkleProof(
     {
         auto& left = oneLevel.first;
         auto& right = oneLevel.second;
+        hasher.reset();
         // left
         std::for_each(left.begin(), left.end(),
             [&hasher](const std::string& _hash) { hasher.update(fromHex(_hash)); });

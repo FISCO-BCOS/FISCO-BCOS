@@ -250,6 +250,13 @@ private:
 
                 for (auto i = range.begin(); i < range.end(); ++i)
                 {
+                    if (i != range.begin())
+                    {
+                        if constexpr (requires { hasher.reset(); })
+                        {
+                            hasher.reset();
+                        }
+                    }
                     for (auto j = i * width; j < (i + 1) * width && j < std::ranges::size(input);
                         ++j)
                     {
