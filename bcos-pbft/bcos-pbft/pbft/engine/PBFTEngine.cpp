@@ -33,6 +33,9 @@
 #include <bcos-framework/ledger/LedgerConfig.h>
 #include <bcos-framework/protocol/Protocol.h>
 #include <bcos-utilities/ITTAPI.h>
+#include <algorithm>
+#include <limits>
+#include <unordered_set>
 #include <utility>
 
 using namespace bcos;
@@ -634,6 +637,7 @@ void PBFTEngine::onReceivePBFTMessage(Error::Ptr _error, NodeIDPtr _fromNode, by
 void PBFTEngine::clearAllCache()
 {
     RecursiveGuard l(m_mutex);
+    m_pendingFutureNewViews.clear();
     m_cacheProcessor->clearAllCache();
 }
 
@@ -1636,26 +1640,67 @@ bool PBFTEngine::handleViewChangeMsg(ViewChangeMsgInterface::Ptr _viewChangeMsg)
 
 bool PBFTEngine::isValidNewViewMsg(std::shared_ptr<NewViewMsgInterface> _newViewMsg)
 {
-    if (_newViewMsg->view() <= m_config->view())
+    if (!_newViewMsg)
+    {
+        return false;
+    }
+    if (_newViewMsg->view() <= m_config->view() || _newViewMsg->view() >= MaxView)
     {
         logNewViewRejected(bcos::LogLevel::INFO, "stale_view", _newViewMsg);
         return false;
     }
-    // check the viewchange
+    auto committedProposal = m_config->committedProposal();
+    if (!committedProposal)
+    {
+        return false;
+    }
+    if (_newViewMsg->index() > committedProposal->index())
+    {
+        logNewViewRejected(bcos::LogLevel::INFO, "future_index", _newViewMsg,
+            std::string(",index=") + std::to_string(_newViewMsg->index()));
+        return false;
+    }
+    if (m_config->consensusNodesNum() == 0 ||
+        _newViewMsg->generatedFrom() != m_config->leaderIndexInNewViewPeriod(_newViewMsg->view()))
+    {
+        logNewViewRejected(bcos::LogLevel::WARNING, "invalid_leader", _newViewMsg);
+        return false;
+    }
+    auto const& viewChangeList = _newViewMsg->viewChangeMsgList();
+    if (viewChangeList.size() > m_config->consensusNodesNum())
+    {
+        logNewViewRejected(bcos::LogLevel::WARNING, "viewchange_invalid", _newViewMsg);
+        return false;
+    }
+    // Verify the outer NewView wrapper signature before processing embedded viewChanges
+    // (the embedded prePrepares are unsigned by design; after FIB-124 cross-check below,
+    // the bypass of per-item sig checks in reHandlePrePrepareProposals is safe).
+    auto ret = checkSignature(_newViewMsg);
+    if (ret == CheckResult::INVALID)
+    {
+        logNewViewRejected(bcos::LogLevel::WARNING, "signature", _newViewMsg);
+        return false;
+    }
+    // Each validator can contribute its voting weight only once, for this view.
+    std::unordered_set<IndexType> voters;
     uint64_t weight = 0;
-    auto viewChangeList = _newViewMsg->viewChangeMsgList();
     for (const auto& viewChangeReq : viewChangeList)
     {
-        if (!isValidViewChangeMsg(_newViewMsg->from(), viewChangeReq))
+        if (!viewChangeReq || viewChangeReq->view() != _newViewMsg->view() ||
+            !voters.emplace(viewChangeReq->generatedFrom()).second ||
+            !isValidViewChangeMsg(nullptr, viewChangeReq))
+        {
+            logNewViewRejected(bcos::LogLevel::WARNING, "viewchange_invalid", _newViewMsg,
+                std::string(",viewChangeFrom=") +
+                    (viewChangeReq ? std::to_string(viewChangeReq->generatedFrom()) : "null"));
+            return false;
+        }
+        auto nodeInfo = m_config->getConsensusNodeByIndex(viewChangeReq->generatedFrom());
+        if (!nodeInfo || nodeInfo->voteWeight > std::numeric_limits<uint64_t>::max() - weight)
         {
             logNewViewRejected(bcos::LogLevel::WARNING, "viewchange_invalid", _newViewMsg,
                 std::string(",viewChangeFrom=") + std::to_string(viewChangeReq->generatedFrom()));
             return false;
-        }
-        auto nodeInfo = m_config->getConsensusNodeByIndex(viewChangeReq->generatedFrom());
-        if (!nodeInfo)
-        {
-            continue;
         }
         weight += nodeInfo->voteWeight;
     }
@@ -1671,20 +1716,7 @@ bool PBFTEngine::isValidNewViewMsg(std::shared_ptr<NewViewMsgInterface> _newView
     // The dedicated helper mirrors PBFTCacheProcessor::generatePrePrepareMsg so a byzantine
     // new leader cannot substitute prepared proposals from view-changes the receiver has
     // already independently validated above.
-    if (!isValidNewViewPrePrepareList(_newViewMsg))
-    {
-        return false;
-    }
-    // Verify the outer NewView wrapper signature (the embedded prePrepares are unsigned by design;
-    // after FIB-124 cross-check above, the bypass of per-item sig checks in
-    // reHandlePrePrepareProposals is safe).
-    auto ret = checkSignature(_newViewMsg);
-    if (ret == CheckResult::INVALID)
-    {
-        logNewViewRejected(bcos::LogLevel::WARNING, "signature", _newViewMsg);
-        return false;
-    }
-    return true;
+    return isValidNewViewPrePrepareList(_newViewMsg);
 }
 
 bool PBFTEngine::isValidNewViewPrePrepareList(std::shared_ptr<NewViewMsgInterface> _newViewMsg)
@@ -1749,10 +1781,21 @@ bool PBFTEngine::isValidNewViewPrePrepareList(std::shared_ptr<NewViewMsgInterfac
     // legitimately changes on rebuild).
     for (const auto& prePrepare : _newViewMsg->prePrepareList())
     {
-        auto ppIndex = prePrepare->consensusProposal() ? prePrepare->consensusProposal()->index() :
-                                                         prePrepare->index();
-        auto ppHash = prePrepare->consensusProposal() ? prePrepare->consensusProposal()->hash() :
-                                                        prePrepare->hash();
+        if (!prePrepare || !prePrepare->consensusProposal())
+        {
+            logNewViewRejected(bcos::LogLevel::WARNING, "preprepare_invalid", _newViewMsg);
+            return false;
+        }
+        auto ppIndex = prePrepare->consensusProposal()->index();
+        auto ppHash = prePrepare->consensusProposal()->hash();
+        if (prePrepare->view() != toView)
+        {
+            // FIB-124
+            logNewViewRejected(bcos::LogLevel::WARNING, "preprepare_view_mismatch", _newViewMsg,
+                std::string(",ppIndex=") + std::to_string(ppIndex) +
+                    ",ppView=" + std::to_string(prePrepare->view()));
+            return false;
+        }
 
         if (!preparedProposals.contains(ppIndex))
         {
@@ -1774,20 +1817,151 @@ bool PBFTEngine::isValidNewViewPrePrepareList(std::shared_ptr<NewViewMsgInterfac
                     ppHash.abridged() + ",justifiedHash=" + justifiedPropHash.abridged());
             return false;
         }
-        if (prePrepare->view() != toView)
-        {
-            // FIB-124
-            logNewViewRejected(bcos::LogLevel::WARNING, "preprepare_view_mismatch", _newViewMsg,
-                std::string(",ppIndex=") + std::to_string(ppIndex) +
-                    ",ppView=" + std::to_string(prePrepare->view()));
-            return false;
-        }
     }
     return true;
 }
 
+bool PBFTEngine::deferFutureNewViewMsg(
+    NewViewMsgInterface::Ptr _newViewMsg, BlockNumber _localCommittedIndex)
+{
+    RecursiveGuard lock(m_mutex);
+    auto waterMarkLimit = m_config->waterMarkLimit();
+    auto maxFutureOffset = waterMarkLimit > 0 ? static_cast<BlockNumber>(2) * waterMarkLimit :
+                                                static_cast<BlockNumber>(0);
+    if (_localCommittedIndex < 0 || _newViewMsg->index() - _localCommittedIndex > maxFutureOffset)
+    {
+        logNewViewRejected(bcos::LogLevel::INFO, "future_index", _newViewMsg,
+            std::string(",index=") + std::to_string(_newViewMsg->index()));
+        return false;
+    }
+
+    std::string senderKey = _newViewMsg->from() ?
+                                _newViewMsg->from()->hex() :
+                                ("#" + std::to_string(_newViewMsg->generatedFrom()));
+    PendingNewViewKey key{_newViewMsg->index(), _newViewMsg->view(), senderKey};
+    if (m_pendingFutureNewViews.contains(key))
+    {
+        return true;
+    }
+
+    // Enforce per-peer quota first so a single peer cannot evict honest peers' deferred NewViews.
+    size_t peerCount = 0;
+    auto oldestPeerIt = m_pendingFutureNewViews.end();
+    for (auto it = m_pendingFutureNewViews.begin(); it != m_pendingFutureNewViews.end(); ++it)
+    {
+        if (it->first.senderKey == senderKey)
+        {
+            if (oldestPeerIt == m_pendingFutureNewViews.end())
+            {
+                oldestPeerIt = it;
+            }
+            ++peerCount;
+        }
+    }
+    if (peerCount >= c_maxPendingFutureNewViewsPerPeer &&
+        oldestPeerIt != m_pendingFutureNewViews.end())
+    {
+        m_pendingFutureNewViews.erase(oldestPeerIt);
+    }
+    while (m_pendingFutureNewViews.size() >= c_maxPendingFutureNewViews)
+    {
+        m_pendingFutureNewViews.erase(m_pendingFutureNewViews.begin());
+    }
+
+    auto targetIndex = _newViewMsg->index();
+    auto fromNode = _newViewMsg->from();
+    auto targetView = _newViewMsg->view();
+    auto fromIdx = _newViewMsg->generatedFrom();
+    m_pendingFutureNewViews.emplace(std::move(key), std::move(_newViewMsg));
+
+    PBFT_LOG(INFO) << LOG_DESC("deferFutureNewViewMsg: wait for local committed height")
+                   << LOG_KV("targetIndex", targetIndex)
+                   << LOG_KV("committedIndex", _localCommittedIndex) << LOG_KV("view", targetView)
+                   << LOG_KV("fromIdx", fromIdx)
+                   << LOG_KV("pendingSize", m_pendingFutureNewViews.size());
+
+    if (fromNode && (!m_config->nodeID() || fromNode->data() != m_config->nodeID()->data()) &&
+        m_logSync && !isSyncingHigher())
+    {
+        auto startIndex = _localCommittedIndex + 1;
+        auto offset = static_cast<size_t>(targetIndex - _localCommittedIndex);
+        m_logSync->requestCommittedProposals(fromNode, startIndex, offset);
+    }
+    return true;
+}
+
+void PBFTEngine::tryProcessPendingNewViews()
+{
+    RecursiveGuard lock(m_mutex);
+    if (m_pendingFutureNewViews.empty() || isSyncingHigher())
+    {
+        return;
+    }
+    auto committedProposal = m_config->committedProposal();
+    if (!committedProposal)
+    {
+        return;
+    }
+    auto committedIndex = committedProposal->index();
+    auto currentView = m_config->view();
+
+    std::vector<NewViewMsgInterface::Ptr> readyNewViews;
+    for (auto it = m_pendingFutureNewViews.begin(); it != m_pendingFutureNewViews.end();)
+    {
+        if (it->first.view <= currentView)
+        {
+            it = m_pendingFutureNewViews.erase(it);
+            continue;
+        }
+        if (it->first.index <= committedIndex)
+        {
+            readyNewViews.push_back(std::move(it->second));
+            it = m_pendingFutureNewViews.erase(it);
+            continue;
+        }
+        ++it;
+    }
+    std::sort(readyNewViews.begin(), readyNewViews.end(),
+        [](NewViewMsgInterface::Ptr const& _lhs, NewViewMsgInterface::Ptr const& _rhs) {
+            if (_lhs->view() != _rhs->view())
+            {
+                return _lhs->view() > _rhs->view();
+            }
+            return _lhs->index() > _rhs->index();
+        });
+    for (auto& pendingNewView : readyNewViews)
+    {
+        if (pendingNewView->view() <= m_config->view())
+        {
+            continue;
+        }
+        handleNewViewMsg(std::move(pendingNewView));
+    }
+}
+
 bool PBFTEngine::handleNewViewMsg(NewViewMsgInterface::Ptr _newViewMsg)
 {
+    RecursiveGuard lock(m_mutex);
+    if (!_newViewMsg)
+    {
+        return false;
+    }
+    if (_newViewMsg->view() <= m_config->view() || _newViewMsg->view() >= MaxView)
+    {
+        logNewViewRejected(bcos::LogLevel::INFO, "stale_view", _newViewMsg);
+        return false;
+    }
+    auto committedProposal = m_config->committedProposal();
+    if (!committedProposal)
+    {
+        return false;
+    }
+    auto localCommittedIndex = committedProposal->index();
+    if (_newViewMsg->index() > localCommittedIndex)
+    {
+        deferFutureNewViewMsg(std::move(_newViewMsg), localCommittedIndex);
+        return false;
+    }
     if (!isValidNewViewMsg(_newViewMsg))
     {
         return false;
@@ -1801,6 +1975,17 @@ bool PBFTEngine::handleNewViewMsg(NewViewMsgInterface::Ptr _newViewMsg)
 
 void PBFTEngine::reachNewView(ViewType _view)
 {
+    for (auto it = m_pendingFutureNewViews.begin(); it != m_pendingFutureNewViews.end();)
+    {
+        if (it->first.view <= _view)
+        {
+            it = m_pendingFutureNewViews.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
     m_config->resetNewViewState(_view);
     m_cacheProcessor->resetCacheAfterViewChange(
         m_config->view(), m_config->committedProposal()->index());
@@ -1915,6 +2100,7 @@ void PBFTEngine::finalizeConsensus(LedgerConfig::Ptr _ledgerConfig, bool _synced
         m_cacheProcessor->resetTimer();
         m_timer->restart();
     }
+    tryProcessPendingNewViews();
 }
 
 bool PBFTEngine::handleCheckPointMsg(std::shared_ptr<PBFTMessageInterface> _checkPointMsg)

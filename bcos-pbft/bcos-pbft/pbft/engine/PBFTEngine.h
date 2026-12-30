@@ -28,11 +28,15 @@
 #include <bcos-utilities/Timer.h>
 #include <oneapi/tbb/concurrent_queue.h>
 #include <atomic>
+#include <map>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace bcos
 {
@@ -174,6 +178,9 @@ protected:
         std::shared_ptr<ViewChangeMsgInterface> _viewChangeMsg, bool _shouldCheckSig = true);
 
     virtual bool handleNewViewMsg(std::shared_ptr<NewViewMsgInterface> _newViewMsg);
+    virtual bool deferFutureNewViewMsg(std::shared_ptr<NewViewMsgInterface> _newViewMsg,
+        bcos::protocol::BlockNumber _localCommittedIndex);
+    virtual void tryProcessPendingNewViews();
     virtual void reHandlePrePrepareProposals(std::shared_ptr<NewViewMsgInterface> _newViewMsg);
     virtual bool isValidNewViewMsg(std::shared_ptr<NewViewMsgInterface> _newViewMsg);
     // FIB-124: verify every prePrepareList item carried by a NewView is exactly justified
@@ -311,6 +318,25 @@ protected:
     // Resets on any successful pre-prepare from the same peer.
     static constexpr uint32_t c_maxInvalidPrePreparePerPeer = 3;
     std::unordered_map<IndexType, uint32_t> m_invalidPrePrepareCount;
+
+    // Bounded deferred storage for NewView messages referencing a committed height ahead of
+    // this node's local committed height. Entries are revalidated once local consensus catches up
+    // in finalizeConsensus() using locally confirmed m_progressedIndex and validator membership.
+    static constexpr size_t c_maxPendingFutureNewViews = 32;
+    static constexpr size_t c_maxPendingFutureNewViewsPerPeer = 4;
+    struct PendingNewViewKey
+    {
+        bcos::protocol::BlockNumber index = 0;
+        ViewType view = 0;
+        std::string senderKey;
+
+        bool operator<(PendingNewViewKey const& _other) const
+        {
+            return std::tie(index, view, senderKey) <
+                   std::tie(_other.index, _other.view, _other.senderKey);
+        }
+    };
+    std::map<PendingNewViewKey, std::shared_ptr<NewViewMsgInterface>> m_pendingFutureNewViews;
 };
 }  // namespace consensus
 }  // namespace bcos
