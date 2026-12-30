@@ -84,11 +84,36 @@ private:
     std::vector<EVP_MD_CTX*> m_contexts;
 };
 
+/// Trivially destructible slot pointing at the live pool of the current thread, if any. Because it
+/// has static (zero) initialization and a trivial destructor it stays readable even after the
+/// thread's pools have been destroyed during thread/process teardown.
+template <HasherType hasherType>
+EvpContextPool*& livePoolSlot() noexcept
+{
+    thread_local EvpContextPool* slot = nullptr;
+    return slot;
+}
+
 template <HasherType hasherType>
 EvpContextPool& evpContextPool()
 {
-    thread_local EvpContextPool pool;
-    return pool;
+    struct Holder
+    {
+        EvpContextPool pool;
+
+        Holder() { livePoolSlot<hasherType>() = &pool; }
+        ~Holder() { livePoolSlot<hasherType>() = nullptr; }
+    };
+    thread_local Holder holder;
+    return holder.pool;
+}
+
+/// Non-initializing, non-throwing lookup of the current thread's live pool. Returns nullptr if the
+/// pool was never created on this thread or has already been destroyed.
+template <HasherType hasherType>
+EvpContextPool* currentThreadPool() noexcept
+{
+    return livePoolSlot<hasherType>();
 }
 }  // namespace detail
 
@@ -157,20 +182,35 @@ public:
         }
     }
 
+    /// The number of bytes written by final()/digest(): @p outlen for SHAKE256, HASH_SIZE for
+    /// the fixed-size algorithms.
+    constexpr static size_t outputSize(size_t outlen)
+    {
+        if constexpr (hasherType == HasherType::SHAKE256)
+        {
+            return outlen;
+        }
+        else
+        {
+            static_cast<void>(outlen);
+            return HASH_SIZE;
+        }
+    }
+
     /// Finalize the current stream and write the digest to @p out. For SHAKE256 @p outlen
     /// selects the number of output bytes (default 32); fixed-size algorithms always write
     /// HASH_SIZE bytes. The stream state is finalized after this call: call reset() before
     /// reusing the hasher.
     void final(bcos::crypto::trivial::Object auto& out, size_t outlen = HASH_SIZE)
     {
-        bcos::crypto::trivial::resizeTo(out, outlen);
+        bcos::crypto::trivial::resizeTo(out, outputSize(outlen));
         auto view = bcos::crypto::trivial::toView(std::forward<decltype(out)>(out));
         final(view, outlen);
     }
 
     void final(std::span<std::byte> out, size_t outlen = HASH_SIZE)
     {
-        if (out.size() < outlen) [[unlikely]]
+        if (out.size() < outputSize(outlen)) [[unlikely]]
         {
             BOOST_THROW_EXCEPTION(std::invalid_argument{"Output size too short!"});
         }
@@ -185,14 +225,14 @@ public:
     /// algorithms always write HASH_SIZE bytes.
     void digest(bcos::crypto::trivial::Object auto& out, size_t outlen = HASH_SIZE)
     {
-        bcos::crypto::trivial::resizeTo(out, outlen);
+        bcos::crypto::trivial::resizeTo(out, outputSize(outlen));
         auto view = bcos::crypto::trivial::toView(std::forward<decltype(out)>(out));
         digest(view, outlen);
     }
 
     void digest(std::span<std::byte> out, size_t outlen = HASH_SIZE)
     {
-        if (out.size() < outlen) [[unlikely]]
+        if (out.size() < outputSize(outlen)) [[unlikely]]
         {
             BOOST_THROW_EXCEPTION(std::invalid_argument{"Output size too short!"});
         }
@@ -262,11 +302,21 @@ private:
 
     void releaseContext() noexcept
     {
-        if (m_mdCtx != nullptr)
+        if (m_mdCtx == nullptr)
         {
-            detail::evpContextPool<hasherType>().release(m_mdCtx);
-            m_mdCtx = nullptr;
+            return;
         }
+        // Never lazily construct a pool here: during thread/process teardown the pool may already
+        // be destroyed, and this function is noexcept. Fall back to freeing the context directly.
+        if (auto* pool = detail::currentThreadPool<hasherType>(); pool != nullptr)
+        {
+            pool->release(m_mdCtx);
+        }
+        else
+        {
+            EVP_MD_CTX_free(m_mdCtx);
+        }
+        m_mdCtx = nullptr;
     }
 
     EVP_MD_CTX* m_mdCtx = nullptr;

@@ -23,8 +23,12 @@
 #include <boost/test/unit_test.hpp>
 #include <boost/test/unit_test_suite.hpp>
 #include <algorithm>
+#include <cstring>
 #include <iterator>
+#include <memory>
 #include <string>
+#include <thread>
+#include <vector>
 
 using namespace bcos::crypto::hasher;
 
@@ -32,6 +36,10 @@ namespace bcos::test
 {
 
 using HashType = std::array<std::byte, 32>;
+
+// Static-storage hasher: constructed on the main thread and destroyed at process teardown, after
+// the thread_local pool may already have been destroyed. Guards against teardown ordering bugs.
+openssl::OpenSSL_Keccak256_Hasher g_staticStorageHasher;
 
 BOOST_FIXTURE_TEST_SUITE(HasherTest, TestPromptFixture)
 
@@ -254,6 +262,159 @@ BOOST_AUTO_TEST_CASE(shake256VariableOutput)
     std::array<std::byte, 32> shortOutput;
     hasher.final(shortOutput);
     BOOST_CHECK(std::equal(shortOutput.begin(), shortOutput.end(), output.begin()));
+
+    // A 16-byte XOF output is the prefix of the 32-byte output.
+    hasher.reset();
+    hasher.update(abc);
+    std::array<std::byte, 16> output16;
+    hasher.final(output16, 16);
+    BOOST_CHECK(std::equal(output16.begin(), output16.end(), shortOutput.begin()));
+
+    // Snapshot digest honours outlen too and preserves the stream.
+    hasher.reset();
+    hasher.update(abc);
+    bcos::bytes snapshot;
+    hasher.digest(snapshot, 64);
+    BOOST_REQUIRE_EQUAL(snapshot.size(), 64);
+    BOOST_CHECK(std::equal(
+        snapshot.begin(), snapshot.end(), output.begin(), [](unsigned char lhs, std::byte rhs) {
+            return std::to_integer<unsigned char>(rhs) == lhs;
+        }));
+}
+
+BOOST_AUTO_TEST_CASE(fixedSizeOutputLengthIsIgnored)
+{
+    std::string abc = "abc";
+    openssl::OpenSSL_Keccak256_Hasher reference;
+    reference.update(abc);
+    bcos::bytes expected;
+    reference.final(expected);
+    BOOST_REQUIRE_EQUAL(expected.size(), 32);
+
+    // A short outlen does not shrink the required buffer: rejected before touching the stream.
+    openssl::OpenSSL_Keccak256_Hasher hasher;
+    hasher.update(abc);
+    std::array<std::byte, 16> shortSpan{};
+    BOOST_CHECK_THROW(hasher.final(std::span<std::byte>{shortSpan}, 16),
+        boost::wrapexcept<std::invalid_argument>);
+    BOOST_CHECK_THROW(hasher.digest(std::span<std::byte>{shortSpan}, 16),
+        boost::wrapexcept<std::invalid_argument>);
+
+    // Stream state is preserved after the rejected calls.
+    std::string def = "def";
+    hasher.update(def);
+    bcos::bytes snapshot;
+    hasher.digest(snapshot);
+    openssl::OpenSSL_Keccak256_Hasher reference2;
+    std::string abcdef = "abcdef";
+    reference2.update(abcdef);
+    bcos::bytes expected2;
+    reference2.final(expected2);
+    BOOST_CHECK_EQUAL(snapshot, expected2);
+
+    // Object overload: fixed-size algorithms always produce HASH_SIZE bytes regardless of outlen.
+    hasher.reset();
+    hasher.update(abc);
+    bcos::bytes shortOut;
+    hasher.final(shortOut, 16);
+    BOOST_CHECK_EQUAL(shortOut.size(), 32);
+    BOOST_CHECK_EQUAL(shortOut, expected);
+
+    hasher.reset();
+    hasher.update(abc);
+    bcos::bytes longOut;
+    hasher.final(longOut, 64);
+    BOOST_CHECK_EQUAL(longOut.size(), 32);
+    BOOST_CHECK_EQUAL(longOut, expected);
+
+    hasher.reset();
+    hasher.update(abc);
+    bcos::bytes digestOut;
+    hasher.digest(digestOut, 64);
+    BOOST_CHECK_EQUAL(digestOut.size(), 32);
+    BOOST_CHECK_EQUAL(digestOut, expected);
+
+    // A span that is large enough still works when a non-default outlen is passed.
+    hasher.reset();
+    hasher.update(abc);
+    std::array<std::byte, 32> span32{};
+    hasher.final(std::span<std::byte>{span32}, 16);
+    BOOST_CHECK(std::equal(
+        span32.begin(), span32.end(), expected.begin(), [](std::byte lhs, unsigned char rhs) {
+            return std::to_integer<unsigned char>(lhs) == rhs;
+        }));
+}
+
+BOOST_AUTO_TEST_CASE(poolReuseAndOverflow)
+{
+    std::string abc = "abc";
+    openssl::OpenSSL_Keccak256_Hasher reference;
+    reference.update(abc);
+    bcos::bytes expected;
+    reference.final(expected);
+
+    // More live hashers than the per-thread pool cap must still all work.
+    std::vector<std::unique_ptr<openssl::OpenSSL_Keccak256_Hasher>> hashers;
+    hashers.reserve(16);
+    for (int i = 0; i < 16; ++i)
+    {
+        hashers.push_back(std::make_unique<openssl::OpenSSL_Keccak256_Hasher>());
+    }
+    for (auto& hasher : hashers)
+    {
+        hasher->reset();
+        hasher->update(abc);
+        bcos::bytes out;
+        hasher->final(out);
+        BOOST_CHECK_EQUAL(out, expected);
+    }
+    hashers.clear();
+
+    // Released contexts return to the pool and are reused correctly.
+    for (int i = 0; i < 16; ++i)
+    {
+        openssl::OpenSSL_Keccak256_Hasher hasher;
+        hasher.update(abc);
+        bcos::bytes out;
+        hasher.final(out);
+        BOOST_CHECK_EQUAL(out, expected);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(staticStorageAndCrossThreadDestruction)
+{
+    std::string abc = "abc";
+    openssl::OpenSSL_Keccak256_Hasher reference;
+    reference.update(abc);
+    bcos::bytes expected;
+    reference.final(expected);
+
+    // Exercise the static-storage hasher; it is destroyed during process teardown.
+    g_staticStorageHasher.reset();
+    g_staticStorageHasher.update(abc);
+    bcos::bytes staticOut;
+    g_staticStorageHasher.final(staticOut);
+    BOOST_CHECK_EQUAL(staticOut, expected);
+
+    // Move a hasher to a fresh thread that never used this algorithm and destroy it there.
+    openssl::OpenSSL_Keccak256_Hasher toDestroy;
+    toDestroy.update(abc);
+    std::thread destroyer([hasher = std::move(toDestroy)]() {});
+    destroyer.join();
+
+    // Use a pooled hasher on another thread, then destroy it there.
+    openssl::OpenSSL_Keccak256_Hasher toUse;
+    toUse.update(abc);
+    std::array<std::byte, 32> workerOut{};
+    std::thread worker([hasher = std::move(toUse), &workerOut]() mutable {
+        hasher.reset();
+        hasher.update(std::string_view{"abc"});
+        hasher.final(std::span<std::byte>{workerOut});
+    });
+    worker.join();
+    std::array<std::byte, 32> expectedArray{};
+    std::memcpy(expectedArray.data(), expected.data(), expectedArray.size());
+    BOOST_CHECK_EQUAL(workerOut, expectedArray);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
