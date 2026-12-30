@@ -23,7 +23,9 @@
 #include "bcos-framework/storage2/MemoryStorage.h"
 #include "bcos-framework/storage2/Storage.h"
 #include "bcos-framework/storage2/VersionedMultiLayerStorage.h"
+#include "bcos-framework/testutils/faker/FakeBlock.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
+#include "bcos-rlp-protocol/EthBlockHeader.h"
 #include "bcos-task/Wait.h"
 #include "bcos-transaction-scheduler/StorageChainViews.h"
 #include <boost/test/unit_test.hpp>
@@ -124,6 +126,8 @@ public:
     BackendStorage backendStorage;
     CheckpointBackend checkpointBackend;
     MLS multiLayerStorage;
+    protocol::BlockFactory::Ptr blockFactory =
+        bcos::test::createBlockFactory(bcos::test::createNormalCryptoSuite());
 };
 
 struct FailingBackendStorage : VersionedForkChainFixture::BackendStorage
@@ -224,6 +228,35 @@ public:
     CheckpointBackend checkpointBackend;
     MLS multiLayerStorage;
 };
+
+task::Task<h256> writeEthHeader(VersionedForkChainFixture::BackendStorage& storage,
+    protocol::BlockFactory& blockFactory, protocol::BlockNumber number,
+    bcos::crypto::HashType const& parentHash)
+{
+    protocol::EthBlockHeaderData ethHeader;
+    ethHeader.number = number;
+    ethHeader.timestamp = 1600000000 + number;
+    ethHeader.parentInfo = {number - 1, parentHash};
+    ethHeader.uncleHash = protocol::c_emptyOmmersHash;
+    ethHeader.stateRoot = h256(1);
+    ethHeader.txsRoot = h256(1);
+    ethHeader.receiptsRoot = h256(1);
+    ethHeader.gasLimit = 30000000;
+    ethHeader.baseFee = bcos::u256(1);
+    ethHeader.withdrawalsHash = h256(1);
+
+    bcos::bytes rlp;
+    bcos::codec::rlp::encode(rlp, ethHeader);
+    auto header = blockFactory.blockHeaderFactory()->createBlockHeader();
+    protocol::EthBlockHeader::toTarsHeader(header, bcos::bytesConstRef(rlp.data(), rlp.size()));
+    bcos::bytes encoded;
+    header->encode(encoded);
+    storage::Entry entry;
+    entry.set(std::move(encoded));
+    co_await storage2::writeOne(storage,
+        StateKey{ledger::SYS_NUMBER_2_BLOCK_HEADER, std::to_string(number)}, std::move(entry));
+    co_return protocol::ethHeaderHash(ethHeader);
+}
 }  // namespace
 
 BOOST_FIXTURE_TEST_SUITE(TestVersionedMultiLayerStorageForkChain, VersionedForkChainFixture)
@@ -657,23 +690,43 @@ BOOST_AUTO_TEST_CASE(treeBootstrapOnlyInitializesOnce)
 
 BOOST_AUTO_TEST_CASE(treeAttachFailureRollsBackBothIndexesAndRetries)
 {
-    VersionedPreparationFixture fixture;
-    PublicationFailureNodeId const root{900};
-    PublicationFailureNodeId const target{901};
-    fixture.multiLayerStorage.initializeFinalized(root);
+    bool attachedWithoutFailure = false;
+    for (int failAt = 1; failAt < 1024 && !attachedWithoutFailure; ++failAt)
+    {
+        VersionedPreparationFixture fixture;
+        PublicationFailureNodeId const root{900};
+        PublicationFailureNodeId const parent{901};
+        PublicationFailureNodeId const target{902};
+        fixture.multiLayerStorage.initializeFinalized(root);
+        fixture.multiLayerStorage.attach(parent, root, {});
 
-    PublicationHashState::arm(4);
-    BOOST_CHECK_THROW(fixture.multiLayerStorage.attach(target, root, {}), std::runtime_error);
-    PublicationHashState::disarm();
-    BOOST_CHECK(fixture.multiLayerStorage.empty());
-    BOOST_CHECK(!fixture.multiLayerStorage.contains(target));
-    BOOST_CHECK(!fixture.multiLayerStorage.layersAt(target).has_value());
-    BOOST_CHECK_THROW(fixture.multiLayerStorage.pathTo(target), InvalidStorageFinalizationError);
+        PublicationHashState::arm(failAt);
+        try
+        {
+            fixture.multiLayerStorage.attach(target, parent, {});
+            PublicationHashState::disarm();
+            attachedWithoutFailure = true;
+        }
+        catch (std::runtime_error const&)
+        {
+            PublicationHashState::disarm();
+            BOOST_CHECK(!fixture.multiLayerStorage.contains(target));
+            BOOST_CHECK(!fixture.multiLayerStorage.layersAt(target).has_value());
+            BOOST_CHECK_THROW(
+                fixture.multiLayerStorage.pathTo(target), InvalidStorageFinalizationError);
+            BOOST_REQUIRE(fixture.multiLayerStorage.contains(parent));
 
-    BOOST_CHECK_NO_THROW(fixture.multiLayerStorage.attach(target, root, {}));
-    BOOST_REQUIRE(fixture.multiLayerStorage.contains(target));
-    auto report = task::syncWait(fixture.multiLayerStorage.finalizeUpTo(target));
-    BOOST_CHECK_EQUAL(report.finalizedTip, target);
+            BOOST_CHECK_NO_THROW(fixture.multiLayerStorage.attach(target, parent, {}));
+            auto discarded = fixture.multiLayerStorage.discardBranch(parent);
+            BOOST_CHECK_EQUAL(discarded.size(), 2U);
+
+            fixture.multiLayerStorage.attach(parent, root, {});
+            fixture.multiLayerStorage.attach(target, parent, {});
+            auto report = task::syncWait(fixture.multiLayerStorage.finalizeUpTo(target));
+            BOOST_CHECK_EQUAL(report.finalizedTip, target);
+        }
+    }
+    BOOST_CHECK(attachedWithoutFailure);
 }
 
 BOOST_AUTO_TEST_CASE(treeHooksFinalizeMergesExtraLayersAndKeepsAllPrunedBranches)
@@ -831,8 +884,8 @@ BOOST_AUTO_TEST_CASE(treeRollbackFinalizedPublishesRootAndRejectsStale)
 
 BOOST_AUTO_TEST_CASE(treeBootstrapRejectsSurvivingCanonicalSuccessor)
 {
-    auto const root = h256(880);
-    auto const successor = h256(881);
+    auto const root = task::syncWait(writeEthHeader(backendStorage, *blockFactory, 0, h256{}));
+    auto const successor = task::syncWait(writeEthHeader(backendStorage, *blockFactory, 1, root));
     auto writeHash = [&](protocol::BlockNumber number, h256 const& hash) {
         storage::Entry hashEntry;
         hashEntry.set(hash.asBytes());
@@ -850,7 +903,8 @@ BOOST_AUTO_TEST_CASE(treeBootstrapRejectsSurvivingCanonicalSuccessor)
 
     auto preSnap = multiLayerStorage.finalizedViewSnapshot();
     BOOST_REQUIRE(preSnap.has_value());
-    BOOST_CHECK(!task::syncWait(scheduler_v1::viewAtParentSnapshot(multiLayerStorage, root, 0)));
+    BOOST_CHECK(!task::syncWait(
+        scheduler_v1::viewAtParentSnapshot(multiLayerStorage, *blockFactory, root, 0)));
     auto postSnap = multiLayerStorage.finalizedViewSnapshot();
     BOOST_REQUIRE(postSnap.has_value());
     BOOST_CHECK(!postSnap->rootInitialized);
@@ -858,7 +912,17 @@ BOOST_AUTO_TEST_CASE(treeBootstrapRejectsSurvivingCanonicalSuccessor)
 
     task::syncWait(
         storage2::removeOne(backendStorage, StateKey{ledger::SYS_NUMBER_2_HASH, std::string("1")}));
-    auto parent = task::syncWait(scheduler_v1::viewAtParentSnapshot(multiLayerStorage, root, 0));
+    BOOST_CHECK(!task::syncWait(
+        scheduler_v1::viewAtParentSnapshot(multiLayerStorage, *blockFactory, root, 0)));
+    postSnap = multiLayerStorage.finalizedViewSnapshot();
+    BOOST_REQUIRE(postSnap.has_value());
+    BOOST_CHECK(!postSnap->rootInitialized);
+    BOOST_CHECK_EQUAL(postSnap->generation, preSnap->generation);
+
+    task::syncWait(storage2::removeOne(
+        backendStorage, StateKey{ledger::SYS_NUMBER_2_BLOCK_HEADER, std::string("1")}));
+    auto parent = task::syncWait(
+        scheduler_v1::viewAtParentSnapshot(multiLayerStorage, *blockFactory, root, 0));
     BOOST_REQUIRE(parent.has_value());
     BOOST_CHECK(parent->rootInitialized);
     BOOST_CHECK(parent->root == root);
@@ -876,18 +940,21 @@ BOOST_AUTO_TEST_CASE(treeActiveParentLookupExcludesRetiredBranches)
     multiLayerStorage.attach(a, root, {layerA});
     multiLayerStorage.attach(b, root, {layerWith("shared", "b")});
 
-    auto parent = task::syncWait(scheduler_v1::viewAtParentSnapshot(multiLayerStorage, a, 1));
+    auto parent =
+        task::syncWait(scheduler_v1::viewAtParentSnapshot(multiLayerStorage, *blockFactory, a, 1));
     BOOST_REQUIRE(parent.has_value());
     BOOST_CHECK_EQUAL(readRow(parent->view, "shared").value(), "a");
     // Active view current_number mismatch with supplied parent height is also rejected.
     BOOST_CHECK(
-        !task::syncWait(scheduler_v1::viewAtParentSnapshot(multiLayerStorage, a, 2)).has_value());
+        !task::syncWait(scheduler_v1::viewAtParentSnapshot(multiLayerStorage, *blockFactory, a, 2))
+            .has_value());
 
     task::syncWait(multiLayerStorage.finalizeUpTo(b));
     BOOST_CHECK(multiLayerStorage.viewAt(a).has_value());
     BOOST_CHECK(!multiLayerStorage.activeViewSnapshot(a).has_value());
     BOOST_CHECK(
-        !task::syncWait(scheduler_v1::viewAtParentSnapshot(multiLayerStorage, a, 1)).has_value());
+        !task::syncWait(scheduler_v1::viewAtParentSnapshot(multiLayerStorage, *blockFactory, a, 1))
+            .has_value());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

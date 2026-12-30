@@ -16,8 +16,11 @@
 #pragma once
 
 #include <bcos-framework/ledger/Ledger.h>
+#include <bcos-framework/protocol/BlockFactory.h>
 #include <bcos-framework/storage2/StorageTreeErrors.h>
 #include <bcos-ledger/LedgerMethods.h>
+#include <bcos-rlp-protocol/BlockHeaderHash.h>
+#include <bcos-rlp-protocol/EthBlockHeader.h>
 #include <bcos-task/Task.h>
 #include <limits>
 #include <optional>
@@ -50,6 +53,35 @@ auto committedView(GlobalStateStorage& storage)
 }
 
 template <class View>
+task::Task<protocol::BlockHeader::Ptr> readCanonicalHeader(View& view,
+    protocol::BlockFactory& blockFactory, protocol::BlockNumber number,
+    bcos::crypto::HashType const& expectedHash)
+{
+    auto entry = co_await storage2::readOne(
+        view, executor_v1::StateKeyView{ledger::SYS_NUMBER_2_BLOCK_HEADER, std::to_string(number)});
+    if (!entry)
+    {
+        co_return nullptr;
+    }
+    auto field = entry->get();
+    auto header = blockFactory.blockHeaderFactory()->createBlockHeader(
+        bcos::bytesConstRef(reinterpret_cast<bcos::byte const*>(field.data()), field.size()));
+    if (header->number() != number)
+    {
+        co_return nullptr;
+    }
+    auto const actualHash = header->ethBlockVersion() == protocol::EthBlockVersion::NON_ETH &&
+                                    !protocol::isOpEthereumBlock(*header) ?
+                                protocol::canonicalBlockHash(*header) :
+                                protocol::EthBlockHeader::computeHash(*header);
+    if (actualHash != expectedHash)
+    {
+        co_return nullptr;
+    }
+    co_return header;
+}
+
+template <class View>
 task::Task<bool> canonicalTipHasNoSurvivingSuccessor(View& view, bcos::protocol::BlockNumber tip)
 {
     if (tip < 0)
@@ -61,7 +93,19 @@ task::Task<bool> canonicalTipHasNoSurvivingSuccessor(View& view, bcos::protocol:
         co_return true;
     }
     auto successor = co_await ledger::getBlockHash(view, tip + 1, ledger::fromStorage);
-    co_return !successor.has_value();
+    if (successor)
+    {
+        co_return false;
+    }
+    auto const key = std::to_string(tip + 1);
+    if (co_await storage2::existsOne(
+            view, executor_v1::StateKeyView{ledger::SYS_NUMBER_2_BLOCK_HEADER, key}))
+    {
+        co_return false;
+    }
+    auto journalExists = co_await storage2::existsOne(
+        view, executor_v1::StateKeyView{ledger::SYS_ROLLBACK_JOURNAL, key});
+    co_return !journalExists;
 }
 
 /// Resolve the active parent view for a block whose parent may be a pending candidate or the
@@ -72,8 +116,8 @@ task::Task<bool> canonicalTipHasNoSurvivingSuccessor(View& view, bcos::protocol:
 /// canonical successor survives above the reported tip.
 template <VersionedStorage GlobalStateStorage>
 task::Task<std::optional<typename GlobalStateStorage::ViewSnapshot>> viewAtParentSnapshot(
-    GlobalStateStorage& storage, bcos::crypto::HashType parentHash,
-    bcos::protocol::BlockNumber expectedParentNumber)
+    GlobalStateStorage& storage, protocol::BlockFactory& blockFactory,
+    bcos::crypto::HashType parentHash, bcos::protocol::BlockNumber expectedParentNumber)
 {
     if (auto snapshot = storage.activeViewSnapshot(parentHash))
     {
@@ -112,6 +156,10 @@ task::Task<std::optional<typename GlobalStateStorage::ViewSnapshot>> viewAtParen
         co_return std::nullopt;
     }
     if (!co_await canonicalTipHasNoSurvivingSuccessor(committed, backendTip))
+    {
+        co_return std::nullopt;
+    }
+    if (!co_await readCanonicalHeader(committed, blockFactory, backendTip, parentHash))
     {
         co_return std::nullopt;
     }

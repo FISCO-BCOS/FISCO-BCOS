@@ -1160,8 +1160,8 @@ public:
             }
 
             validateParentLink(ethHeader, parentHeader);
-            auto parentSnapshot = co_await viewAtParentSnapshot(
-                globalStateStorage, ethHeader.parentInfo.blockHash, parentHeader.number);
+            auto parentSnapshot = co_await viewAtParentSnapshot(globalStateStorage,
+                m_blockFactory.get(), ethHeader.parentInfo.blockHash, parentHeader.number);
             if (!parentSnapshot)
             {
                 BOOST_THROW_EXCEPTION(StaleOrOutOfOrderBlock{

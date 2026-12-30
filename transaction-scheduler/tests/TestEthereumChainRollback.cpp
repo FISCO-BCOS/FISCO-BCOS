@@ -325,6 +325,7 @@ task::Task<void> RBSetupGenesis(RBFixture& fixture, RBChain& chain)
     chain.genesisHeader = RBBaseHeader(0, 1600000000, bcos::h256{}, kGasLimit, RBBaseFee);
     chain.genesisHash = bcos::protocol::ethHeaderHash(chain.genesisHeader);
     co_await RBWriteBlockHash(fixture.backendStorage, 0, chain.genesisHash);
+    co_await RBWriteHeaderRow(fixture.backendStorage, *fixture.blockFactory, chain.genesisHeader);
     co_await RBWriteCurrentNumber(fixture.backendStorage, 0);
     co_await RBWriteSystemConfig(fixture.backendStorage,
         std::string(magic_enum::enum_name(ledger::SystemConfig::executor_version)),
@@ -1192,6 +1193,41 @@ BOOST_FIXTURE_TEST_CASE(versionedRollbackCleanupKeepsTargetReverse, RBVersionedF
 }
 
 
+BOOST_FIXTURE_TEST_CASE(versionedRollbackValidatesRetainedTargetHeader, RBVersionedFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testRBTargetHeader");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        RBChain chain;
+        co_await RBSetupTwoVersionedBlocks(*this, scheduler, chain);
+        EthereumBlockVerifier<SchedulerSerialImpl, EthereumExecutor> verifier(
+            scheduler, *executor, *blockFactory, nullptr, 4);
+        auto const genBefore = versionedStorage.generation();
+        auto const tipBefore = versionedStorage.finalizedTip();
+
+        task::syncWait(storage2::removeOne(
+            backendStorage, StateKey{ledger::SYS_NUMBER_2_BLOCK_HEADER, std::string("1")}));
+        BOOST_CHECK_THROW(co_await verifier.rollbackChain(versionedStorage, 1), RollbackRefused);
+        BOOST_CHECK_EQUAL(versionedStorage.generation(), genBefore);
+        BOOST_CHECK_EQUAL(versionedStorage.finalizedTip(), tipBefore);
+        BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(200));
+        BOOST_CHECK(rowInBackend(backendStorage, ledger::SYS_ROLLBACK_JOURNAL, "1"));
+        BOOST_CHECK(rowInBackend(backendStorage, ledger::SYS_ROLLBACK_JOURNAL, "2"));
+
+        auto alternate = chain.headers.front();
+        ++alternate.timestamp;
+        co_await RBWriteHeaderRow(backendStorage, *blockFactory, alternate);
+        BOOST_CHECK_THROW(co_await verifier.rollbackChain(versionedStorage, 1), RollbackRefused);
+        BOOST_CHECK_EQUAL(versionedStorage.generation(), genBefore);
+        BOOST_CHECK_EQUAL(versionedStorage.finalizedTip(), tipBefore);
+        BOOST_CHECK_EQUAL(co_await RBReadBalance(backendStorage, chain.recipient), u256(200));
+        BOOST_CHECK(rowInBackend(backendStorage, ledger::SYS_ROLLBACK_JOURNAL, "1"));
+        BOOST_CHECK(rowInBackend(backendStorage, ledger::SYS_ROLLBACK_JOURNAL, "2"));
+        auto view = versionedStorage.finalizedView();
+        BOOST_CHECK_EQUAL(co_await ledger::getCurrentBlockNumber(view, ledger::fromStorage), 2);
+    }());
+}
+
 BOOST_FIXTURE_TEST_CASE(versionedRollbackRejectsAlternateForkTarget, RBVersionedFixture)
 {
     task::syncWait([&, this]() -> task::Task<void> {
@@ -1227,6 +1263,44 @@ BOOST_FIXTURE_TEST_CASE(versionedRollbackRejectsAlternateForkTarget, RBVersioned
     }());
 }
 
+
+BOOST_FIXTURE_TEST_CASE(versionedBootstrapRejectsAlternatePersistedTip, RBVersionedFixture)
+{
+    task::syncWait([&, this]() -> task::Task<void> {
+        auto ioServicePool = std::make_shared<bcos::IOServicePool>(1, "testRBAltTipHeader");
+        SchedulerSerialImpl scheduler(ioServicePool);
+        RBChain chain;
+        co_await RBSetupTwoVersionedBlocks(*this, scheduler, chain);
+
+        auto alternate = chain.hashes[1];
+        alternate[0] ^= 0x01;
+        storage::Entry alternateHash;
+        alternateHash.set(alternate.asBytes());
+        task::syncWait(storage2::writeOne(backendStorage,
+            StateKey{ledger::SYS_NUMBER_2_HASH, std::string("2")}, std::move(alternateHash)));
+        task::syncWait(storage2::writeOne(backendStorage,
+            StateKey{ledger::SYS_HASH_2_NUMBER, bcos::concepts::bytebuffer::toView(alternate)},
+            storage::Entry{"2"}));
+
+        RBVersionedMultiLayerStorage freshTree{checkpointBackend};
+        auto preSnap = freshTree.finalizedViewSnapshot();
+        BOOST_REQUIRE(preSnap.has_value());
+        auto rejected = task::syncWait(
+            scheduler_v1::viewAtParentSnapshot(freshTree, *blockFactory, alternate, 2));
+        BOOST_CHECK(!rejected.has_value());
+        auto postSnap = freshTree.finalizedViewSnapshot();
+        BOOST_REQUIRE(postSnap.has_value());
+        BOOST_CHECK(!postSnap->rootInitialized);
+        BOOST_CHECK_EQUAL(postSnap->generation, preSnap->generation);
+
+        co_await RBWriteBlockHash(backendStorage, 2, chain.hashes[2]);
+        auto accepted = task::syncWait(
+            scheduler_v1::viewAtParentSnapshot(freshTree, *blockFactory, chain.hashes[2], 2));
+        BOOST_REQUIRE(accepted.has_value());
+        BOOST_CHECK(accepted->rootInitialized);
+        BOOST_CHECK(accepted->root == chain.hashes[2]);
+    }());
+}
 
 BOOST_FIXTURE_TEST_CASE(versionedRollbackRejectsStaleHeadHeightRow, RBVersionedFixture)
 {
@@ -1268,6 +1342,19 @@ BOOST_FIXTURE_TEST_CASE(versionedRollbackRejectsStaleHeadHeightRow, RBVersionedF
         BOOST_CHECK_EQUAL(
             co_await ledger::getCurrentBlockNumber(staleView, ledger::fromStorage), 1);
         BOOST_CHECK(rowInBackend(backendStorage, ledger::SYS_ROLLBACK_JOURNAL, "2"));
+
+        task::syncWait(storage2::removeOne(
+            backendStorage, StateKey{ledger::SYS_NUMBER_2_HASH, std::string("2")}));
+        RBVersionedMultiLayerStorage missingForwardTree{checkpointBackend};
+        auto missingPreSnap = missingForwardTree.finalizedViewSnapshot();
+        BOOST_REQUIRE(missingPreSnap.has_value());
+        BOOST_CHECK_THROW(co_await verifier.rollbackChain(missingForwardTree, 0), RollbackRefused);
+        auto missingPostSnap = missingForwardTree.finalizedViewSnapshot();
+        BOOST_REQUIRE(missingPostSnap.has_value());
+        BOOST_CHECK(!missingPostSnap->rootInitialized);
+        BOOST_CHECK_EQUAL(missingPostSnap->generation, missingPreSnap->generation);
+        BOOST_CHECK(rowInBackend(backendStorage, ledger::SYS_ROLLBACK_JOURNAL, "2"));
+        co_await RBWriteBlockHash(backendStorage, 2, chain.hashes[2]);
 
         // Restore backend current_number to real committed head 2, then roll back on a
         // fresh uninitialized tree (restart-before-bootstrap case).

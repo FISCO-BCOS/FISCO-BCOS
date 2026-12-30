@@ -63,7 +63,6 @@
 #include "bcos-framework/storage2/Storage.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
 #include "bcos-ledger/LedgerMethods.h"
-#include "bcos-rlp-protocol/EthBlockHeader.h"
 #include "bcos-storage/KeyPrefixes.h"
 #include "bcos-task/Task.h"
 #include <boost/throw_exception.hpp>
@@ -240,21 +239,11 @@ task::Task<protocol::BlockHeader::Ptr> getRollbackHeaderChecked(View& view,
     protocol::BlockFactory& blockFactory, protocol::BlockNumber number,
     bcos::crypto::HashType const& expectedHash)
 {
-    auto entry = co_await storage2::readOne(
-        view, executor_v1::StateKeyView{ledger::SYS_NUMBER_2_BLOCK_HEADER, std::to_string(number)});
-    if (!entry)
-    {
-        BOOST_THROW_EXCEPTION(
-            RollbackRefused{"rollback header missing for block " + std::to_string(number)});
-    }
-    auto field = entry->get();
-    auto header = blockFactory.blockHeaderFactory()->createBlockHeader(
-        bcos::bytesConstRef(reinterpret_cast<bcos::byte const*>(field.data()), field.size()));
-    if (header->number() != number ||
-        protocol::EthBlockHeader::computeHash(*header) != expectedHash)
+    auto header = co_await readCanonicalHeader(view, blockFactory, number, expectedHash);
+    if (!header)
     {
         BOOST_THROW_EXCEPTION(RollbackRefused{
-            "rollback header identity mismatch for block " + std::to_string(number)});
+            "rollback header missing or inconsistent for block " + std::to_string(number)});
     }
     co_return header;
 }
@@ -359,6 +348,8 @@ task::Task<RollbackResult> rollbackCommittedChain(GlobalStateStorage& globalStat
                     "rollback head hash does not match established finalized root"});
             }
         }
+
+        co_await getRollbackHeaderChecked(committed, blockFactory, targetNumber, *targetHash);
 
         std::optional<bcos::crypto::HashType> childParentHash;
         for (auto block = head;;)

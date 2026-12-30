@@ -259,6 +259,22 @@ task::Task<void> EEBVWriteBlockHash(
         storage, StateKey{ledger::SYS_NUMBER_2_HASH, std::to_string(number)}, std::move(entry));
 }
 
+task::Task<void> EEBVWriteHeaderRow(EEBVBackendStorage& storage,
+    protocol::BlockFactory& blockFactory, protocol::EthBlockHeaderData const& ethHeader)
+{
+    bcos::bytes rlp;
+    bcos::codec::rlp::encode(rlp, ethHeader);
+    auto header = blockFactory.blockHeaderFactory()->createBlockHeader();
+    protocol::EthBlockHeader::toTarsHeader(header, bcos::bytesConstRef(rlp.data(), rlp.size()));
+    bcos::bytes encoded;
+    header->encode(encoded);
+    storage::Entry entry;
+    entry.set(std::move(encoded));
+    co_await storage2::writeOne(storage,
+        StateKey{ledger::SYS_NUMBER_2_BLOCK_HEADER, std::to_string(ethHeader.number)},
+        std::move(entry));
+}
+
 task::Task<void> EEBVWriteCurrentNumber(EEBVBackendStorage& storage, int64_t number)
 {
     storage::Entry entry(std::to_string(number));
@@ -2181,6 +2197,7 @@ bcos::protocol::EthBlockHeaderData EEBVGenesisHeader(bool shanghai = true)
         header.withdrawalsHash = ledger::mpt::emptyRootHash();
         header.blobGasUsed = u256(0);
         header.excessBlobGas = u256(0);
+        header.parentBeaconRoot = bcos::h256{};
     }
     return header;
 }
@@ -2271,6 +2288,24 @@ struct EEBVVersionedBackendStorage : EEBVBackendStorage
     std::shared_ptr<std::atomic<int>> number2HashReadFail = std::make_shared<std::atomic<int>>(0);
 };
 
+struct EEBVCountingBackendStorage : EEBVBackendStorage
+{
+    using Base = EEBVBackendStorage;
+    using Base::Base;
+
+    auto readOne(auto key, auto&&... args) -> task::Task<std::optional<bcos::storage::Entry>>
+    {
+        if (executor_v1::StateKeyView{key}.m_table == ledger::SYS_NUMBER_2_BLOCK_HEADER)
+        {
+            ++headerReads;
+        }
+        co_return co_await EEBVBackendStorage::readOne(
+            std::move(key), std::forward<decltype(args)>(args)...);
+    }
+
+    int headerReads = 0;
+};
+
 using EEBVVersionedCheckpoint =
     TrivialCheckpointStorage<StateKey, StateValue, EEBVVersionedBackendStorage>;
 using EEBVVersionedStorage =
@@ -2334,6 +2369,8 @@ task::Task<void> EEBVSetupVersionedGenesis(EEBVVersionedFixture& fixture, bool s
     co_await EEBVFundAccount(fixture.backendStorage, EEBVAddress(0x21), 0);
     auto const genesisHash = bcos::protocol::ethHeaderHash(EEBVGenesisHeader(shanghai));
     co_await EEBVWriteBlockHash(fixture.backendStorage, 0, genesisHash);
+    co_await EEBVWriteHeaderRow(
+        fixture.backendStorage, *fixture.blockFactory, EEBVGenesisHeader(shanghai));
     storage::Entry numberEntry(std::to_string(0));
     co_await storage2::writeOne(fixture.backendStorage,
         StateKey{ledger::SYS_HASH_2_NUMBER, bcos::concepts::bytebuffer::toView(genesisHash)},
@@ -2626,6 +2663,7 @@ BOOST_FIXTURE_TEST_CASE(candidateChildrenResolveBlockHashOnTheirOwnBranch, EEBVV
         auto parentHeader = EEBVGenesisHeader();
         auto const genesisHash = bcos::protocol::ethHeaderHash(parentHeader);
         co_await EEBVWriteBlockHash(backendStorage, 0, genesisHash);
+        co_await EEBVWriteHeaderRow(backendStorage, *blockFactory, parentHeader);
         storage::Entry numberEntry(std::to_string(0));
         co_await storage2::writeOne(backendStorage,
             StateKey{ledger::SYS_HASH_2_NUMBER, bcos::concepts::bytebuffer::toView(genesisHash)},
@@ -3025,6 +3063,54 @@ BOOST_FIXTURE_TEST_CASE(versionedBlockHashAlternateForkThrowsEthStorageError, EE
     task::syncWait(EEBVRunBlockHashStorageFaultScenario(*this, /*faultMode=*/3));
 }
 
+
+BOOST_AUTO_TEST_CASE(branchBlockHashReusesVerifiedAncestorChain)
+{
+    task::syncWait([]() -> task::Task<void> {
+        auto blockFactory = bcos::test::createBlockFactory(bcos::test::createNormalCryptoSuite());
+        EEBVCountingBackendStorage backend;
+        std::vector<protocol::EthBlockHeaderData> headers;
+        std::vector<bcos::crypto::HashType> hashes;
+        headers.reserve(256);
+        hashes.reserve(256);
+        for (protocol::BlockNumber number = 0; number < 256; ++number)
+        {
+            auto header = EEBVGenesisHeader();
+            header.blobGasUsed.reset();
+            header.excessBlobGas.reset();
+            header.parentBeaconRoot.reset();
+            header.number = number;
+            header.timestamp += number;
+            header.parentInfo.blockNumber = number - 1;
+            header.parentInfo.blockHash = number == 0 ? bcos::h256{} : hashes.back();
+            auto const hash = bcos::protocol::ethHeaderHash(header);
+            co_await EEBVWriteHeaderRow(backend, *blockFactory, header);
+            co_await EEBVWriteBlockHash(backend, number, hash);
+            co_await storage2::writeOne(backend,
+                StateKey{ledger::SYS_HASH_2_NUMBER, bcos::concepts::bytebuffer::toView(hash)},
+                storage::Entry{std::to_string(number)});
+            headers.emplace_back(std::move(header));
+            hashes.emplace_back(hash);
+        }
+
+        BranchBlockHashLookup lookup(backend, *blockFactory, hashes.back(), headers.back());
+        for (protocol::BlockNumber number = 255; number >= 0; --number)
+        {
+            BOOST_CHECK(lookup(number, 256) == EEBVBytes32FromH256(hashes[number]));
+        }
+        BOOST_CHECK_LE(backend.headerReads, 256);
+        auto const readsAfterDistinct = backend.headerReads;
+        BOOST_CHECK(lookup(0, 256) == EEBVBytes32FromH256(hashes[0]));
+        BOOST_CHECK(lookup(128, 256) == EEBVBytes32FromH256(hashes[128]));
+        BOOST_CHECK_EQUAL(backend.headerReads, readsAfterDistinct);
+
+        auto alternate = headers[128];
+        ++alternate.timestamp;
+        co_await EEBVWriteHeaderRow(backend, *blockFactory, alternate);
+        BranchBlockHashLookup contradictory(backend, *blockFactory, hashes.back(), headers.back());
+        BOOST_CHECK_THROW(contradictory(0, 256), std::runtime_error);
+    }());
+}
 
 BOOST_FIXTURE_TEST_CASE(versionedBootstrapRejectsWrongBackendHeight, EEBVVersionedFixture)
 {

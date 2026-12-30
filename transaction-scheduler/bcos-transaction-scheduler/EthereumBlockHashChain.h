@@ -21,6 +21,7 @@
 #include "bcos-ledger/LedgerMethods.h"
 #include "bcos-rlp-protocol/EthBlockHeader.h"
 #include "bcos-task/TBBWait.h"
+#include "bcos-transaction-scheduler/StorageChainViews.h"
 #include <evmc/evmc.h>
 #include <algorithm>
 #include <cstddef>
@@ -29,6 +30,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace bcos::scheduler_v1
 {
@@ -38,11 +40,16 @@ class BranchBlockHashLookup
 public:
     BranchBlockHashLookup(Backend& backend, protocol::BlockFactory& blockFactory,
         crypto::HashType parentHash, protocol::EthBlockHeaderData const& parentHeader)
-      : m_backend(backend),
-        m_blockFactory(blockFactory),
-        m_parentHash(parentHash),
-        m_parentHeader(parentHeader)
-    {}
+      : m_backend(backend), m_blockFactory(blockFactory), m_parentHeader(parentHeader)
+    {
+        m_ancestors.emplace(parentHeader.number, parentHash);
+        m_oldest = {parentHeader.number, parentHash};
+        if (parentHeader.number > 0)
+        {
+            m_oldest = {parentHeader.number - 1, parentHeader.parentInfo.blockHash};
+            m_ancestors.emplace(m_oldest.number, m_oldest.hash);
+        }
+    }
 
     evmc::bytes32 operator()(int64_t blockNumber, int64_t currentHeight)
     {
@@ -56,9 +63,9 @@ public:
         {
             throw std::runtime_error("BLOCKHASH anchor does not match the executing block");
         }
-        if (auto it = m_cache.find(blockNumber); it != m_cache.end())
+        if (m_indexValidated.contains(blockNumber))
         {
-            return toEvmcHash(it->second);
+            return toEvmcHash(m_ancestors.at(blockNumber));
         }
 
         auto hash = resolve(blockNumber);
@@ -74,55 +81,34 @@ public:
         {
             throw std::runtime_error("Ancestor reverse mapping contradicts the header chain");
         }
-        m_cache.emplace(blockNumber, hash);
+        m_indexValidated.insert(blockNumber);
         return toEvmcHash(hash);
     }
 
 private:
     crypto::HashType resolve(int64_t blockNumber)
     {
-        if (blockNumber == m_parentHeader.number)
+        if (auto it = m_ancestors.find(blockNumber); it != m_ancestors.end())
         {
-            return m_parentHash;
+            return it->second;
         }
 
-        auto cursorNumber = m_parentHeader.number;
-        auto cursorHash = m_parentHash;
-        while (blockNumber < cursorNumber)
+        while (blockNumber < m_oldest.number)
         {
-            if (blockNumber == cursorNumber - 1)
+            auto header = task::tbb::syncWait(
+                readCanonicalHeader(m_backend, m_blockFactory, m_oldest.number, m_oldest.hash));
+            if (!header)
             {
-                if (cursorNumber == m_parentHeader.number)
-                {
-                    return m_parentHeader.parentInfo.blockHash;
-                }
-                return readHeader(cursorNumber, cursorHash)->parentInfo().blockHash;
+                throw std::runtime_error("Stored header contradicts the executing header chain");
             }
-            auto header = readHeader(cursorNumber, cursorHash);
-            cursorHash = header->parentInfo().blockHash;
-            --cursorNumber;
+            m_oldest = {m_oldest.number - 1, header->parentInfo().blockHash};
+            m_ancestors.emplace(m_oldest.number, m_oldest.hash);
+        }
+        if (auto it = m_ancestors.find(blockNumber); it != m_ancestors.end())
+        {
+            return it->second;
         }
         throw std::runtime_error("Requested ancestor is outside the executing header chain");
-    }
-
-    protocol::BlockHeader::Ptr readHeader(
-        protocol::BlockNumber number, crypto::HashType const& expectedHash)
-    {
-        auto entry = task::tbb::syncWait(storage2::readOne(m_backend,
-            executor_v1::StateKeyView{ledger::SYS_NUMBER_2_BLOCK_HEADER, std::to_string(number)}));
-        if (!entry)
-        {
-            throw std::runtime_error("Missing header for in-window ancestor");
-        }
-        auto field = entry->get();
-        auto header = m_blockFactory.blockHeaderFactory()->createBlockHeader(
-            bcos::bytesConstRef(reinterpret_cast<bcos::byte const*>(field.data()), field.size()));
-        if (header->number() != number ||
-            protocol::EthBlockHeader::computeHash(*header) != expectedHash)
-        {
-            throw std::runtime_error("Stored header contradicts the executing header chain");
-        }
-        return header;
     }
 
     static evmc::bytes32 toEvmcHash(crypto::HashType const& hash)
@@ -132,10 +118,17 @@ private:
         return result;
     }
 
+    struct AncestorLink
+    {
+        protocol::BlockNumber number;
+        crypto::HashType hash;
+    };
+
     Backend& m_backend;
     protocol::BlockFactory& m_blockFactory;
-    crypto::HashType m_parentHash;
     protocol::EthBlockHeaderData const& m_parentHeader;
-    std::unordered_map<int64_t, crypto::HashType> m_cache;
+    std::unordered_map<int64_t, crypto::HashType> m_ancestors;
+    std::unordered_set<int64_t> m_indexValidated;
+    AncestorLink m_oldest;
 };
 }  // namespace bcos::scheduler_v1
