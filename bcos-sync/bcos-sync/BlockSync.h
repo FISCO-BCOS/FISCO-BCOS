@@ -139,8 +139,8 @@ protected:
     virtual void syncArchivedBlockBody(bcos::protocol::BlockNumber archivedBlockNumber);
     virtual void verifyAndCommitArchivedBlock(bcos::protocol::BlockNumber archivedBlockNumber);
 
-    void requestBlocks(
-        bcos::protocol::BlockNumber _from, bcos::protocol::BlockNumber _to, int32_t blockDataFlag);
+    void requestBlocks(bcos::protocol::BlockNumber _from, bcos::protocol::BlockNumber _to,
+        int32_t blockDataFlag, bool _isArchive = false);
     void fetchAndSendBlock(bcos::crypto::PublicPtr const& _peer,
         bcos::protocol::BlockNumber _number, int32_t _blockDataFlag);
     void printSyncInfo();

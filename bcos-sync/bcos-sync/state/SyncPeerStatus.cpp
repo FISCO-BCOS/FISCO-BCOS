@@ -117,41 +117,44 @@ bool SyncPeerStatus::updatePeerStatus(
         return false;
     }
 
-    // First try to update an existing peer under shared lock
+    const auto currentHighest = m_config->knownHighestNumber();
+    const auto peerNumber = _peerStatus->number();
+    if (peerNumber < 0 || peerNumber > currentHighest + PeerStatus::MAX_REASONABLE_BLOCK_NUMBER)
     {
-        auto existingPeer = this->peerStatus(_peer);
-        if (existingPeer)
-        {
-            if (existingPeer->update(_peerStatus))
-            {
-                updateKnownMaxBlockInfo(_peerStatus);
-            }
-            return true;
-        }
+        BLKSYNC_LOG(WARNING) << LOG_DESC("updatePeerStatus: reject unreasonable block number")
+                             << LOG_KV("peer", _peer->shortHex())
+                             << LOG_KV("peerNumber", peerNumber)
+                             << LOG_KV("maxReasonable",
+                                    currentHighest + PeerStatus::MAX_REASONABLE_BLOCK_NUMBER);
+        return false;
     }
 
-    // Peer not found — insert under unique lock, but re-check to handle the race
-    // where another thread inserts the same peer between the shared and unique lock
-    auto newPeerStatus = std::make_shared<PeerStatus>(m_config, _peer, _peerStatus);
+    // Keep membership and target publication in the same critical section so a
+    // disconnected peer cannot publish its old height after removal.
+    std::unique_lock lock(x_peersStatus);
+    auto it = m_peersStatus.find(_peer);
+    if (it == m_peersStatus.end())
     {
-        std::unique_lock lock(x_peersStatus);
-        auto [it, inserted] = m_peersStatus.try_emplace(_peer, newPeerStatus);
-        if (!inserted)
+        m_peersStatus.emplace(_peer, std::make_shared<PeerStatus>(m_config, _peer, _peerStatus));
+        BLKSYNC_LOG(DEBUG) << LOG_DESC("updatePeerStatus: new peer")
+                           << LOG_KV("peer", _peer->shortHex()) << LOG_KV("number", peerNumber)
+                           << LOG_KV("hash", _peerStatus->hash().abridged())
+                           << LOG_KV("genesisHash", _peerStatus->genesisHash().abridged())
+                           << LOG_KV("node", m_config->nodeID()->shortHex());
+    }
+    else
+    {
+        auto const previous = it->second->number();
+        if (!it->second->update(_peerStatus))
         {
-            // Another thread inserted first — update that entry instead
-            if (it->second->update(_peerStatus))
-            {
-                updateKnownMaxBlockInfo(_peerStatus);
-            }
+            return true;
+        }
+        if (peerNumber < previous && previous == m_config->knownHighestNumber())
+        {
+            refreshKnownMaxBlockInfoLocked();
             return true;
         }
     }
-    BLKSYNC_LOG(DEBUG) << LOG_DESC("updatePeerStatus: new peer")
-                       << LOG_KV("peer", _peer->shortHex())
-                       << LOG_KV("number", _peerStatus->number())
-                       << LOG_KV("hash", _peerStatus->hash().abridged())
-                       << LOG_KV("genesisHash", _peerStatus->genesisHash().abridged())
-                       << LOG_KV("node", m_config->nodeID()->shortHex());
     updateKnownMaxBlockInfo(_peerStatus);
     return true;
 }
@@ -176,10 +179,36 @@ void SyncPeerStatus::updateKnownMaxBlockInfo(BlockSyncStatusInterface::ConstPtr 
     m_config->updateKnownHighestBlock(peerNumber, _peerStatus->hash());
 }
 
+void SyncPeerStatus::refreshKnownMaxBlockInfoLocked()
+{
+    BlockNumber number = 0;
+    HashType hash;
+    for (auto const& [_, peer] : m_peersStatus)
+    {
+        auto const candidate = peer->number();
+        if (candidate > number)
+        {
+            number = candidate;
+            hash = peer->hash();
+        }
+    }
+    m_config->refreshKnownHighestBlock(number, hash);
+}
+
 void SyncPeerStatus::deletePeer(PublicPtr _peer)
 {
     std::unique_lock lock(x_peersStatus);
-    m_peersStatus.erase(_peer);
+    auto const it = m_peersStatus.find(_peer);
+    if (it == m_peersStatus.end())
+    {
+        return;
+    }
+    auto const number = it->second->number();
+    m_peersStatus.erase(it);
+    if (number > m_config->blockNumber() && number == m_config->knownHighestNumber())
+    {
+        refreshKnownMaxBlockInfoLocked();
+    }
 }
 
 void SyncPeerStatus::foreachPeerRandom(std::function<bool(PeerStatus::Ptr)> const& _f) const
