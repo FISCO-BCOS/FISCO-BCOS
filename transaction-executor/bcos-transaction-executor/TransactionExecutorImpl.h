@@ -16,6 +16,7 @@
 #include <boost/exception/diagnostic_information.hpp>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <span>
 #include <type_traits>
@@ -244,25 +245,30 @@ public:
                 co_return true;
             }
 
-            if (m_data->m_gasLimit <= 0)
+            const bool overflowFix = m_data->m_ledgerConfig.get().features().get(
+                ledger::Features::Flag::bugfix_v1_gas_balance_overflow);
+            if (overflowFix && m_data->m_gasLimit <= 0)
             {
                 co_return true;
             }
 
-            const auto maxGasCost = u256(m_data->m_gasLimit) * gasPrice;
             const auto txValue = u256(m_data->m_transaction.get().value());
-            const auto totalRequired = maxGasCost + txValue;
+            const u512 maxGasCost512 = overflowFix ? (u512(m_data->m_gasLimit) * u512(gasPrice)) :
+                                                     u512(u256(m_data->m_gasLimit) * gasPrice);
+            const u512 totalRequired512 =
+                overflowFix ? (maxGasCost512 + u512(txValue)) :
+                              u512(maxGasCost512.template convert_to<u256>() + txValue);
 
             auto& evmcMessage = m_data->m_hostContext.message();
             auto senderAccount = getAccount(m_data->m_hostContext, evmcMessage.sender);
             auto senderBalance = co_await senderAccount.balance();
 
-            if (senderBalance < totalRequired)
+            if (u512(senderBalance) < totalRequired512)
             {
                 TRANSACTION_EXECUTOR_LOG(ERROR)
                     << "buyGas: insufficient balance" << LOG_KV("balance", senderBalance)
-                    << LOG_KV("maxGasCost", maxGasCost) << LOG_KV("txValue", txValue)
-                    << LOG_KV("totalRequired", totalRequired);
+                    << LOG_KV("maxGasCost", maxGasCost512) << LOG_KV("txValue", txValue)
+                    << LOG_KV("totalRequired", totalRequired512);
 
                 // FIB-75: charge minimum penalty = min(balance, intrinsic_gas * gasPrice).
                 // The transaction is already in a consensus-packed block and consumed
@@ -278,8 +284,12 @@ public:
                                             ledger::Features::Flag::bugfix_tx_intrinsic_gas) ?
                                             std::min(upfrontGas(), m_data->m_gasLimit) :
                                             INTRINSIC_GAS;
-                const auto intrinsicCost = u256(penaltyGas) * gasPrice;
-                const auto penalty = std::min(senderBalance, intrinsicCost);
+                const u256 penalty =
+                    overflowFix ?
+                        std::min(u512(senderBalance),
+                            (penaltyGas > 0) ? (u512(penaltyGas) * u512(gasPrice)) : u512(0))
+                            .template convert_to<u256>() :
+                        std::min(senderBalance, u256(penaltyGas) * gasPrice);
                 if (penalty > 0)
                 {
                     co_await senderAccount.setBalance(senderBalance - penalty);
@@ -301,7 +311,8 @@ public:
                 co_return false;
             }
 
-            // Pre-deduct max gas cost from sender
+            // Pre-deduct max gas cost from sender (guaranteed <= senderBalance <= u256::max)
+            const auto maxGasCost = maxGasCost512.template convert_to<u256>();
             co_await senderAccount.setBalance(senderBalance - maxGasCost);
             m_data->m_afterBuyGasSavepoint = m_data->m_rollbackableStorage.current();
             m_data->m_gasPriceStr = "0x" + gasPrice.str(256, std::ios_base::hex);
@@ -336,14 +347,51 @@ public:
                 co_await m_data->m_rollbackableStorage.rollback(m_data->m_afterBuyGasSavepoint);
             }
 
+            const bool overflowFix = m_data->m_ledgerConfig.get().features().get(
+                ledger::Features::Flag::bugfix_v1_gas_balance_overflow);
+
             // Refund unused gas
-            if (evmcResult.gas_left > 0)
+            if ((!overflowFix || m_data->m_gasLimit > 0) && evmcResult.gas_left > 0)
             {
-                auto refund = u256(evmcResult.gas_left) * gasPrice;
                 auto& evmcMessage = m_data->m_hostContext.message();
                 auto senderAccount = getAccount(m_data->m_hostContext, evmcMessage.sender);
                 auto balance = co_await senderAccount.balance();
-                co_await senderAccount.setBalance(balance + refund);
+                if (!overflowFix)
+                {
+                    const auto refund = u256(evmcResult.gas_left) * gasPrice;
+                    co_await senderAccount.setBalance(balance + refund);
+                    co_return;
+                }
+
+                const u512 refund512 = u512(evmcResult.gas_left) * u512(gasPrice);
+                const u512 maxU256 = u512(std::numeric_limits<u256>::max());
+                if (u512(balance) + refund512 > maxU256)
+                {
+                    // Roll back EVM state changes to post-buyGas savepoint and fail the
+                    // transaction instead of wrapping or clamping, preserving exact value
+                    // conservation across all accounts.
+                    TRANSACTION_EXECUTOR_LOG(ERROR)
+                        << "refundGas: balance overflow, rolling back transaction"
+                        << LOG_KV("balance", balance) << LOG_KV("refund", refund512);
+                    co_await m_data->m_rollbackableStorage.rollback(m_data->m_afterBuyGasSavepoint);
+                    m_data->m_hostContext.logs().clear();
+                    if (evmcResult.release != nullptr)
+                    {
+                        evmcResult.release(std::addressof(evmcResult));
+                    }
+                    evmcResult.output_data = nullptr;
+                    evmcResult.output_size = 0;
+                    evmcResult.release = nullptr;
+                    evmcResult.create_address = {};
+                    evmcResult.status_code = EVMC_INSUFFICIENT_BALANCE;
+                    evmcResult.status = protocol::TransactionStatus::NotEnoughCash;
+                    balance = co_await senderAccount.balance();
+                }
+                const u512 newBalance512 = u512(balance) + refund512;
+                if (newBalance512 <= maxU256) [[likely]]
+                {
+                    co_await senderAccount.setBalance(newBalance512.template convert_to<u256>());
+                }
             }
         }
 
@@ -364,14 +412,21 @@ public:
                     m_data->m_gasPriceStr =
                         "0x" + gasPrice.str(GAS_PRICE_DIGITS, std::ios_base::hex);
 
-                    auto balanceUsed = m_data->m_gasUsed * gasPrice;
+                    const bool overflowFix = m_data->m_ledgerConfig.get().features().get(
+                        ledger::Features::Flag::bugfix_v1_gas_balance_overflow);
+                    const u512 balanceUsed512 =
+                        overflowFix ?
+                            ((m_data->m_gasUsed > 0) ? (u512(m_data->m_gasUsed) * u512(gasPrice)) :
+                                                       u512(0)) :
+                            u512(u256(m_data->m_gasUsed * gasPrice));
                     auto senderAccount = getAccount(m_data->m_hostContext, evmcMessage.sender);
                     auto senderBalance = co_await senderAccount.balance();
 
-                    if (senderBalance < balanceUsed)
+                    if ((overflowFix && m_data->m_gasUsed < 0) ||
+                        u512(senderBalance) < balanceUsed512)
                     {
                         TRANSACTION_EXECUTOR_LOG(ERROR) << "Insufficient balance: " << senderBalance
-                                                        << ", balanceUsed: " << balanceUsed;
+                                                        << ", balanceUsed: " << balanceUsed512;
                         evmcResult.status_code = EVMC_INSUFFICIENT_BALANCE;
                         evmcResult.status = protocol::TransactionStatus::NotEnoughCash;
                         if (evmcResult.release != nullptr)
@@ -386,7 +441,8 @@ public:
                     }
                     else
                     {
-                        co_await senderAccount.setBalance(senderBalance - balanceUsed);
+                        co_await senderAccount.setBalance(
+                            senderBalance - balanceUsed512.template convert_to<u256>());
                     }
                 }
             }

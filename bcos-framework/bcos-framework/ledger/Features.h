@@ -129,6 +129,11 @@ public:
                                   // byte of deployed code; was nothing up front on v0 (21000
                                   // for a value transfer only), 21000 for a top-level call
                                   // only on v1, and 20 gas per byte on both.
+        bugfix_v1_gas_balance_overflow,  // v1 executor settlement: use u512 arithmetic in
+                                         // buyGas(), refundGas(), consumeBalance(), and
+                                         // HostContext::transferBalance(), and roll back to
+                                         // post-buyGas savepoint on refundGas() overflow
+                                         // instead of wrapping in u256.
     };
 
     // magic_enum reflects values in its default range [-128, 127]; a flag past it would drop out

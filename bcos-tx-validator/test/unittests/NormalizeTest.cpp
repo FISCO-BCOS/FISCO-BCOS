@@ -28,6 +28,7 @@
 #include "bcos-tx-validator/Normalize.h"
 #include "bcos-rlp-protocol/Web3Transaction.h"
 #include "bcos-tars-protocol/protocol/TransactionImpl.h"
+#include "bcos-tars-protocol/protocol/Web3RawTransaction.h"
 #include <bcos-crypto/hash/Keccak256.h>
 #include <bcos-utilities/DataConvertUtility.h>
 #include <boost/test/unit_test.hpp>
@@ -57,6 +58,46 @@ constexpr std::string_view kRawLegacy =
     "9cbb000000000213ed0f886efd100b67c7e4ec0a85a7d20dc971600000000000000000000015af1d78b58c40002"
     "6a0be67e0a07db67da8d446f76add590e54b6e92cb6b8f9835aeb67540579a27717a02d690516512020171c1ec8"
     "70f6ff45398cc8609250326be89915fb538e7bd718";
+// Real Sepolia EIP-4844 blob transaction (1 KZG versioned hash).
+constexpr std::string_view kRaw4844 =
+    "0x03f89883aa36a783018d76843b9aca0085018a917f4482520894256c2a2c24ca6afff72726b43dc9022469012c"
+    "3e8080c0843b9aca00e1a0013fc3ae05167af931bb2a3329fedfaf13d61c728c593d3346968c8f258b224780a03e"
+    "09517416805d15670bb8647bd83d927df348b939d0841ba5459d9cbfb8dfeda07288d56dfff3ee2ae65eca9e81"
+    "bde0d6d3b5571ecd67a688c891c6f2bcb098e2";
+
+void forgeAllMutableMirrors(bcostars::protocol::TransactionImpl& tx)
+{
+    auto& inner = tx.mutableInner();
+    inner.data.to = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    inner.data.input = {'\xca', '\xfe'};
+    inner.data.value = "0xffffffffffffffffffffffff";
+    inner.data.nonce = "0x7fffffff";
+    inner.data.gasLimit = 1;
+    inner.data.gasPrice = "0xdeadbeef";
+    inner.data.maxFeePerGas = "0x1";
+    inner.data.maxPriorityFeePerGas = "0x1";
+    inner.data.maxFeePerBlobGas = "0x999";
+    inner.data.chainID = "999999";
+    inner.data.groupID = "forged-group";
+    inner.data.blockLimit = 12345;
+    inner.data.abi = "[{\"forged\":true}]";
+    inner.data.extension.assign(8, static_cast<tars::Char>(0x22));
+    inner.data.version = 7;
+    bcostars::Web3AccessListEntry forgedAccess;
+    forgedAccess.account = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    inner.data.accessList = {forgedAccess};
+    inner.data.blobVersionedHashes = {std::vector<tars::Char>(32, static_cast<tars::Char>(0x33))};
+    inner.web3TypedTxKind = static_cast<tars::Char>(0x7e);
+    inner.attribute = static_cast<int32_t>(Transaction::Attribute::LIQUID_SCALE_CODEC) |
+                      static_cast<int32_t>(Transaction::Attribute::DAG);
+    inner.extraData = "forged-extra";
+    inner.dataHash.assign(32, static_cast<tars::Char>(0x11));
+    inner.sourceHash = "0xdeadbeef";
+    inner.mint = "1000000";
+    inner.isSystemTransaction = 1;
+    inner.importTime = 7777;
+    inner.sender.assign(20, static_cast<tars::Char>(0x5a));
+}
 
 /// Project a signed raw transaction to tars the way the RPC ingress does, then fill
 /// extraTransactionHash with the canonical hash (what calculateHash does on that path).
@@ -401,6 +442,77 @@ BOOST_AUTO_TEST_CASE(bcosTransactionIsNotTouched)
     BOOST_CHECK_EQUAL(tx->inner().data.groupID, "group0");
     BOOST_CHECK_EQUAL(tx->inner().data.blockLimit, 500);
     BOOST_CHECK_EQUAL(tx->inner().attribute, 4);
+}
+
+// ---------------------------------------------------------------- admission/execution parity
+
+BOOST_AUTO_TEST_CASE(admissionAndExecutionProjectionParity)
+{
+    auto const checkParity = [](std::string_view rawHex, BlobPolicy policy) {
+        auto admissionTx = makeSignedTx(rawHex);
+        auto executionTx = makeSignedTx(rawHex);
+        forgeAllMutableMirrors(*admissionTx);
+        forgeAllMutableMirrors(*executionTx);
+
+        BOOST_REQUIRE(normalize(*admissionTx, policy) == TransactionStatus::None);
+        BOOST_REQUIRE_NO_THROW(
+            bcostars::protocol::normalizeWeb3TransactionForExecution(*executionTx, true));
+
+        auto const& lhs = admissionTx->inner();
+        auto const& rhs = executionTx->inner();
+        BOOST_CHECK(lhs == rhs);
+        BOOST_CHECK_EQUAL(lhs.data.to, rhs.data.to);
+        BOOST_CHECK_EQUAL(lhs.data.value, rhs.data.value);
+        BOOST_CHECK_EQUAL(lhs.data.nonce, rhs.data.nonce);
+        BOOST_CHECK_EQUAL(lhs.data.gasLimit, rhs.data.gasLimit);
+        BOOST_CHECK_EQUAL(lhs.data.gasPrice, rhs.data.gasPrice);
+        BOOST_CHECK_EQUAL(lhs.data.maxFeePerGas, rhs.data.maxFeePerGas);
+        BOOST_CHECK_EQUAL(lhs.data.maxPriorityFeePerGas, rhs.data.maxPriorityFeePerGas);
+        BOOST_CHECK_EQUAL(lhs.data.maxFeePerBlobGas, rhs.data.maxFeePerBlobGas);
+        BOOST_CHECK_EQUAL(lhs.data.chainID, rhs.data.chainID);
+        BOOST_CHECK_EQUAL(lhs.data.accessList.size(), rhs.data.accessList.size());
+        BOOST_CHECK_EQUAL(lhs.data.blobVersionedHashes.size(), rhs.data.blobVersionedHashes.size());
+        BOOST_CHECK_EQUAL(
+            static_cast<int>(lhs.web3TypedTxKind), static_cast<int>(rhs.web3TypedTxKind));
+        BOOST_CHECK(lhs.extraTransactionHash == rhs.extraTransactionHash);
+        BOOST_CHECK_EQUAL(lhs.attribute, 0);
+        BOOST_CHECK(lhs.extraData.empty());
+        BOOST_CHECK(lhs.dataHash.empty());
+        BOOST_CHECK(lhs.sourceHash.empty());
+        BOOST_CHECK(lhs.mint.empty());
+        BOOST_CHECK_EQUAL(lhs.isSystemTransaction, 0);
+        BOOST_CHECK_EQUAL(lhs.importTime, 7777);
+        BOOST_CHECK(lhs.sender == rhs.sender);
+        BOOST_CHECK(lhs.signature == rhs.signature);
+    };
+
+    checkParity(kRawLegacy, BlobPolicy{});
+    checkParity(kRaw1559, BlobPolicy{});
+    checkParity(kRaw4844, BlobPolicy{.allow = true, .maxBlobsPerTransaction = 6});
+}
+
+BOOST_AUTO_TEST_CASE(admissionAndExecutionRejectWireHashMismatchParity)
+{
+    auto const checkRejectParity = [](std::string_view rawHex, BlobPolicy policy) {
+        auto admissionTx = makeSignedTx(rawHex);
+        auto executionTx = makeSignedTx(rawHex);
+        forgeAllMutableMirrors(*admissionTx);
+        forgeAllMutableMirrors(*executionTx);
+        admissionTx->mutableInner().extraTransactionHash.assign(32, static_cast<tars::Char>(0x11));
+        executionTx->mutableInner().extraTransactionHash.assign(32, static_cast<tars::Char>(0x11));
+
+        auto const before = admissionTx->inner();
+        BOOST_CHECK(normalize(*admissionTx, policy) == TransactionStatus::InvalidSignature);
+        BOOST_CHECK_THROW(
+            bcostars::protocol::normalizeWeb3TransactionForExecution(*executionTx, true),
+            std::invalid_argument);
+        BOOST_CHECK(admissionTx->inner() == before);
+        BOOST_CHECK(executionTx->inner() == before);
+    };
+
+    checkRejectParity(kRawLegacy, BlobPolicy{});
+    checkRejectParity(kRaw1559, BlobPolicy{});
+    checkRejectParity(kRaw4844, BlobPolicy{.allow = true, .maxBlobsPerTransaction = 6});
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -221,6 +221,57 @@ BOOST_AUTO_TEST_CASE(testAcceptPrePrepareWithMatchingBlockNumber)
         nonLeaderFaker->ledger()->blockNumber(), static_cast<protocol::BlockNumber>(expectedIndex));
 }
 
+// A PBFT pre-prepare carrying inline full transactions (block->transactionsSize() > 0) would
+// bypass txpool::asyncVerifyBlock and Web3 mirror normalization, so handlePrePrepareMsg must
+// reject it before caching even when header.txsRoot and header.hash match the inline body.
+BOOST_AUTO_TEST_CASE(testRejectPrePrepareWithInlineTransactions)
+{
+    auto hashImpl = std::make_shared<Keccak256>();
+    auto signatureImpl = std::make_shared<Secp256k1Crypto>();
+    auto cryptoSuite = std::make_shared<CryptoSuite>(hashImpl, signatureImpl, nullptr);
+
+    size_t consensusNodeSize = 4;
+    size_t currentBlockNumber = 10;
+    auto fakerMap =
+        createFakers(cryptoSuite, consensusNodeSize, currentBlockNumber, consensusNodeSize);
+
+    IndexType expectedIndex = fakerMap[0]->pbftConfig()->progressedIndex();
+    IndexType leaderIdx = fakerMap[0]->pbftConfig()->leaderIndex(expectedIndex);
+    auto leaderFaker = fakerMap[leaderIdx];
+    auto nonLeaderFaker = fakerMap[(leaderIdx + 1) % consensusNodeSize];
+
+    auto block = fakeBlock(cryptoSuite, leaderFaker, expectedIndex, 0);
+    auto inlineTx = fakeTransaction(cryptoSuite, false);
+    block->appendTransaction(inlineTx);
+    block->blockHeader()->setTxsRoot(block->calculateTransactionRoot(*hashImpl));
+    block->blockHeader()->calculateHash(*hashImpl);
+
+    auto blockData = std::make_shared<bytes>();
+    block->encode(*blockData);
+    auto blockHeader = block->blockHeader();
+    auto realHash = blockHeader->hash();
+
+    auto leaderMsgFixture =
+        std::make_shared<PBFTMessageFixture>(cryptoSuite, leaderFaker->keyPair());
+    auto pbftMsg = fakePBFTMessage(utcTime(), 1, leaderFaker->pbftConfig()->view(), leaderIdx,
+        realHash, expectedIndex, *blockData, 0, leaderMsgFixture, PacketType::PrePreparePacket);
+    auto proposal = leaderMsgFixture->fakePBFTProposal(expectedIndex, realHash, *blockData, {}, {});
+    pbftMsg->setConsensusProposal(proposal);
+
+    auto encodedData = leaderFaker->pbftConfig()->codec()->encode(pbftMsg);
+    nonLeaderFaker->txpool()->setVerifyResult(true);
+    nonLeaderFaker->pbftEngine()->onReceivePBFTMessage(
+        nullptr, nonLeaderFaker->keyPair()->publicKey(), ref(*encodedData), nullptr);
+    nonLeaderFaker->pbftEngine()->executeWorker();
+
+    BOOST_CHECK(!nonLeaderFaker->pbftEngine()->cacheProcessor()->existPrePrepare(pbftMsg));
+
+    for (auto& [_, node] : fakerMap)
+    {
+        node->stop();
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 }  // namespace test

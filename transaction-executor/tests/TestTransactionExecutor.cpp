@@ -4,18 +4,26 @@
 #include "bcos-codec/bcos-codec/abi/ContractABICodec.h"
 #include "bcos-crypto/ChecksumAddress.h"
 #include "bcos-executor/src/Common.h"
+#include "bcos-framework/executor/PrecompiledTypeDef.h"
 #include "bcos-framework/ledger/EVMAccount.h"
 #include "bcos-framework/ledger/Features.h"
+#include "bcos-framework/ledger/LedgerTypeDef.h"
+#include "bcos-framework/ledger/SystemConfigs.h"
 #include "bcos-framework/protocol/Protocol.h"
+#include "bcos-framework/storage/Serialize.h"
 #include "bcos-framework/transaction-executor/TransactionExecutor.h"
+#include "bcos-table/src/LegacyStorageWrapper.h"
 #include "bcos-tars-protocol/protocol/TransactionImpl.h"
 #include "bcos-tars-protocol/tars/Transaction.h"
+#include "bcos-transaction-executor/EVMCResult.h"
 #include <bcos-crypto/hash/Keccak256.h>
 #include <bcos-tars-protocol/protocol/BlockHeaderImpl.h>
 #include <bcos-tars-protocol/protocol/TransactionFactoryImpl.h>
 #include <bcos-tars-protocol/protocol/TransactionReceiptFactoryImpl.h>
 #include <evmc/evmc.h>
 #include <boost/test/unit_test.hpp>
+#include <future>
+#include <magic_enum/magic_enum.hpp>
 #include <memory>
 #include <ranges>
 
@@ -728,6 +736,434 @@ BOOST_AUTO_TEST_CASE(buyGasChargesOnEvmFailure)
     }());
 }
 
+BOOST_AUTO_TEST_CASE(buyGasOverflowDoesNotMintBalance)
+{
+    // gasLimit * gasPrice = 2^17 * 2^239 = 2^256 wraps to 0 in u256. With u512 arithmetic,
+    // buyGas must reject the underfunded transaction instead of minting balance on refundGas.
+    using namespace std::string_view_literals;
+    task::syncWait([this]() mutable -> task::Task<void> {
+        bcostars::protocol::BlockHeaderImpl blockHeader;
+        blockHeader.setVersion((uint32_t)bcos::protocol::BlockVersion::MAX_VERSION);
+        blockHeader.calculateHash(*cryptoSuite->hashImpl());
+
+        auto features = ledgerConfig.features();
+        features.setGenesisFeatures(protocol::BlockVersion::MAX_VERSION);
+        features.set(bcos::ledger::Features::Flag::feature_balance);
+        features.set(bcos::ledger::Features::Flag::feature_balance_policy1);
+        features.set(bcos::ledger::Features::Flag::bugfix_gas_payment_balance_precheck);
+        ledgerConfig.setFeatures(features);
+        ledgerConfig.setGasPrice({"1", 0});
+
+        const u256 overflowGasPrice = u256(1) << 239;
+        const std::string gasPriceHex = "0x" + overflowGasPrice.str(0, std::ios_base::hex);
+        constexpr int64_t overflowGasLimit = 1LL << 17;  // 131072 * 2^239 == 2^256
+
+        auto transaction = transactionFactory.createTransaction(1,
+            "00000000000000000000000000000000000000ee", bcos::bytes{}, "0x5", 0, "", "", 0,
+            std::string{}, "0x0", gasPriceHex, overflowGasLimit, "0x0", "0x0");
+        evmc_address senderAddress = unhexAddress("e0e794ca86d198042b64285c5ce667aee747509b"sv);
+        transaction->forceSender(
+            bytes(senderAddress.bytes, senderAddress.bytes + sizeof(senderAddress.bytes)));
+        auto& inner =
+            dynamic_cast<bcostars::protocol::TransactionImpl&>(*transaction).mutableInner();
+        inner.type = 1;
+        inner.extraTransactionHash.assign(32, static_cast<tars::Char>(0x01));
+
+        ledger::account::EVMAccount senderAccount(
+            storage, senderAddress, bcos::ledger::account::AddressTableMode::Hex);
+        co_await senderAccount.setBalance(1);
+
+        auto receipt = co_await executor.executeTransaction(
+            storage, blockHeader, *transaction, 0, ledgerConfig, false);
+
+        BOOST_CHECK_EQUAL(
+            receipt->status(), static_cast<int32_t>(protocol::TransactionStatus::NotEnoughCash));
+        BOOST_CHECK_EQUAL((co_await senderAccount.nonce()).value(), "6");
+        // Penalty = min(1, intrinsicGas * 2^239) = 1; final balance must be 0 (no minted coins).
+        BOOST_CHECK_EQUAL(co_await senderAccount.balance(), u256(0));
+    }());
+}
+
+BOOST_AUTO_TEST_CASE(buyGasOverflowLegacyPreservedBeforeFeatureActivation)
+{
+    // Pre-activation (bugfix_v1_gas_balance_overflow OFF): historical v1 u256 wrap behavior
+    // must remain reproducible for blocks prior to the feature activation height.
+    using namespace std::string_view_literals;
+    task::syncWait([this]() mutable -> task::Task<void> {
+        bcostars::protocol::BlockHeaderImpl blockHeader;
+        blockHeader.setVersion((uint32_t)bcos::protocol::BlockVersion::V3_17_0_VERSION);
+        blockHeader.calculateHash(*cryptoSuite->hashImpl());
+
+        ledger::Features features;
+        features.setGenesisFeatures(protocol::BlockVersion::V3_17_0_VERSION);
+        features.set(bcos::ledger::Features::Flag::feature_balance);
+        features.set(bcos::ledger::Features::Flag::feature_balance_policy1);
+        BOOST_REQUIRE(!features.get(bcos::ledger::Features::Flag::bugfix_v1_gas_balance_overflow));
+        ledgerConfig.setFeatures(features);
+        ledgerConfig.setGasPrice({"1", 0});
+
+        const u256 overflowGasPrice = u256(1) << 239;
+        const std::string gasPriceHex = "0x" + overflowGasPrice.str(0, std::ios_base::hex);
+        constexpr int64_t overflowGasLimit = 1LL << 17;  // 131072 * 2^239 == 2^256 (wraps to 0)
+
+        auto transaction = transactionFactory.createTransaction(1,
+            "00000000000000000000000000000000000000ee", bcos::bytes{}, "0x5", 0, "", "", 0,
+            std::string{}, "0x0", gasPriceHex, overflowGasLimit, "0x0", "0x0");
+        evmc_address senderAddress = unhexAddress("e0e794ca86d198042b64285c5ce667aee747509b"sv);
+        transaction->forceSender(
+            bytes(senderAddress.bytes, senderAddress.bytes + sizeof(senderAddress.bytes)));
+        auto& inner =
+            dynamic_cast<bcostars::protocol::TransactionImpl&>(*transaction).mutableInner();
+        inner.type = 1;
+        inner.extraTransactionHash.assign(32, static_cast<tars::Char>(0x11));
+
+        ledger::account::EVMAccount senderAccount(
+            storage, senderAddress, bcos::ledger::account::AddressTableMode::Hex);
+        co_await senderAccount.setBalance(1);
+
+        auto receipt = co_await executor.executeTransaction(
+            storage, blockHeader, *transaction, 0, ledgerConfig, false);
+
+        BOOST_CHECK_EQUAL(receipt->status(), 0);
+        const u256 expectedLegacyBalance =
+            u256(1) + u256(overflowGasLimit - receipt->gasUsed()) * overflowGasPrice;
+        BOOST_CHECK_EQUAL(co_await senderAccount.balance(), expectedLegacyBalance);
+    }());
+}
+
+BOOST_AUTO_TEST_CASE(refundGasOverflowRollsBackAndPreservesConservation)
+{
+    // If EVM execution credits the sender so close to u256::max that refunding unused gas would
+    // overflow u256, refundGas must roll back to m_afterBuyGasSavepoint and fail the transaction
+    // rather than wrapping or clamping, preserving exact value conservation across accounts.
+    using namespace std::string_view_literals;
+    task::syncWait([this]() mutable -> task::Task<void> {
+        bcostars::protocol::BlockHeaderImpl blockHeader;
+        blockHeader.setVersion((uint32_t)bcos::protocol::BlockVersion::MAX_VERSION);
+        blockHeader.calculateHash(*cryptoSuite->hashImpl());
+
+        auto features = ledgerConfig.features();
+        features.setGenesisFeatures(protocol::BlockVersion::MAX_VERSION);
+        features.set(bcos::ledger::Features::Flag::feature_balance);
+        features.set(bcos::ledger::Features::Flag::feature_balance_policy1);
+        features.set(bcos::ledger::Features::Flag::bugfix_gas_payment_balance_precheck);
+        ledgerConfig.setFeatures(features);
+        ledgerConfig.setBalanceTransfer(true);
+        ledgerConfig.setGasPrice({"1", 0});
+
+        evmc_address senderAddress = unhexAddress("e0e794ca86d198042b64285c5ce667aee747509b"sv);
+        evmc_address contractAddress = unhexAddress("00000000000000000000000000000000000000c0"sv);
+
+        // Runtime bytecode: PUSH1 0 x4, ADDRESS, BALANCE, CALLER, GAS, CALL, STOP.
+        // Transfers the contract's entire balance to msg.sender.
+        bcos::bytes sendAllCode;
+        boost::algorithm::unhex("60006000600060003031335af100"sv, std::back_inserter(sendAllCode));
+        auto codeHash = cryptoSuite->hashImpl()->hash(sendAllCode);
+
+        constexpr int64_t gasLimit = 100'000;
+        const u256 gasPrice = 1'000;  // maxGasCost = 100,000,000
+        const u256 maxU256 = std::numeric_limits<u256>::max();
+        const u256 senderInitBalance = maxU256 - u256(50'000'000);
+        const u256 contractInitBalance = u256(140'000'000);
+
+        ledger::account::EVMAccount senderAccount(
+            storage, senderAddress, bcos::ledger::account::AddressTableMode::Hex);
+        co_await senderAccount.setBalance(senderInitBalance);
+
+        ledger::account::EVMAccount contractAccount(
+            storage, contractAddress, bcos::ledger::account::AddressTableMode::Hex);
+        co_await contractAccount.create();
+        co_await contractAccount.setCode(sendAllCode, "", codeHash);
+        co_await contractAccount.setBalance(contractInitBalance);
+
+        auto transaction = transactionFactory.createTransaction(1,
+            "00000000000000000000000000000000000000c0", bcos::bytes{}, "0x5", 0, "", "", 0,
+            std::string{}, "0x0", "0x3e8", gasLimit, "0x0", "0x0");
+        transaction->forceSender(
+            bytes(senderAddress.bytes, senderAddress.bytes + sizeof(senderAddress.bytes)));
+        auto& inner =
+            dynamic_cast<bcostars::protocol::TransactionImpl&>(*transaction).mutableInner();
+        inner.type = 1;
+        inner.extraTransactionHash.assign(32, static_cast<tars::Char>(0x02));
+
+        auto receipt = co_await executor.executeTransaction(
+            storage, blockHeader, *transaction, 0, ledgerConfig, false);
+
+        BOOST_CHECK_EQUAL(
+            receipt->status(), static_cast<int32_t>(protocol::TransactionStatus::NotEnoughCash));
+        BOOST_CHECK_GT(receipt->gasUsed(), 0);
+        BOOST_CHECK_LT(receipt->gasUsed(), gasLimit);
+        // EVM state rolled back: contract keeps its full balance (no silent coin burn).
+        BOOST_CHECK_EQUAL(co_await contractAccount.balance(), contractInitBalance);
+        // Sender pays exact gasUsed * gasPrice and keeps the remaining balance.
+        const u256 expectedSenderBalance = senderInitBalance - u256(receipt->gasUsed()) * gasPrice;
+        BOOST_CHECK_EQUAL(co_await senderAccount.balance(), expectedSenderBalance);
+        BOOST_CHECK_EQUAL((co_await senderAccount.nonce()).value(), "6");
+    }());
+}
+
+BOOST_AUTO_TEST_CASE(refundGasOverflowLegacyPreservedBeforeFeatureActivation)
+{
+    // Pre-activation (bugfix_v1_gas_balance_overflow OFF): refundGas preserves legacy u256
+    // wrapping so historical blocks replay identically.
+    using namespace std::string_view_literals;
+    task::syncWait([this]() mutable -> task::Task<void> {
+        bcostars::protocol::BlockHeaderImpl blockHeader;
+        blockHeader.setVersion((uint32_t)bcos::protocol::BlockVersion::V3_17_0_VERSION);
+        blockHeader.calculateHash(*cryptoSuite->hashImpl());
+
+        ledger::Features features;
+        features.setGenesisFeatures(protocol::BlockVersion::V3_17_0_VERSION);
+        features.set(bcos::ledger::Features::Flag::feature_balance);
+        features.set(bcos::ledger::Features::Flag::feature_balance_policy1);
+        BOOST_REQUIRE(!features.get(bcos::ledger::Features::Flag::bugfix_v1_gas_balance_overflow));
+        ledgerConfig.setFeatures(features);
+        ledgerConfig.setBalanceTransfer(true);
+        ledgerConfig.setGasPrice({"1", 0});
+
+        evmc_address senderAddress = unhexAddress("e0e794ca86d198042b64285c5ce667aee747509b"sv);
+        evmc_address contractAddress = unhexAddress("00000000000000000000000000000000000000c0"sv);
+
+        bcos::bytes sendAllCode;
+        boost::algorithm::unhex("60006000600060003031335af100"sv, std::back_inserter(sendAllCode));
+        auto codeHash = cryptoSuite->hashImpl()->hash(sendAllCode);
+
+        constexpr int64_t gasLimit = 100'000;
+        const u256 gasPrice = 1'000;
+        const u256 maxU256 = std::numeric_limits<u256>::max();
+        const u256 senderInitBalance = maxU256 - u256(50'000'000);
+        const u256 contractInitBalance = u256(140'000'000);
+
+        ledger::account::EVMAccount senderAccount(
+            storage, senderAddress, bcos::ledger::account::AddressTableMode::Hex);
+        co_await senderAccount.setBalance(senderInitBalance);
+
+        ledger::account::EVMAccount contractAccount(
+            storage, contractAddress, bcos::ledger::account::AddressTableMode::Hex);
+        co_await contractAccount.create();
+        co_await contractAccount.setCode(sendAllCode, "", codeHash);
+        co_await contractAccount.setBalance(contractInitBalance);
+
+        auto transaction = transactionFactory.createTransaction(1,
+            "00000000000000000000000000000000000000c0", bcos::bytes{}, "0x5", 0, "", "", 0,
+            std::string{}, "0x0", "0x3e8", gasLimit, "0x0", "0x0");
+        transaction->forceSender(
+            bytes(senderAddress.bytes, senderAddress.bytes + sizeof(senderAddress.bytes)));
+        auto& inner =
+            dynamic_cast<bcostars::protocol::TransactionImpl&>(*transaction).mutableInner();
+        inner.type = 1;
+        inner.extraTransactionHash.assign(32, static_cast<tars::Char>(0x12));
+
+        auto receipt = co_await executor.executeTransaction(
+            storage, blockHeader, *transaction, 0, ledgerConfig, false);
+
+        BOOST_CHECK_EQUAL(receipt->status(), 0);
+        BOOST_CHECK_EQUAL(co_await contractAccount.balance(), u256(0));
+        const u256 preRefund = senderInitBalance - u256(gasLimit) * gasPrice + contractInitBalance;
+        const u256 expectedWrapped = preRefund + u256(gasLimit - receipt->gasUsed()) * gasPrice;
+        BOOST_CHECK_EQUAL(co_await senderAccount.balance(), expectedWrapped);
+    }());
+}
+
+BOOST_AUTO_TEST_CASE(transferBalanceRecipientOverflowRejected)
+{
+    // Value transfer that would overflow the recipient's u256 balance must fail with NotEnoughCash
+    // and leave both accounts untouched.
+    using namespace std::string_view_literals;
+    task::syncWait([this]() mutable -> task::Task<void> {
+        bcostars::protocol::BlockHeaderImpl blockHeader;
+        blockHeader.setVersion((uint32_t)bcos::protocol::BlockVersion::MAX_VERSION);
+        blockHeader.calculateHash(*cryptoSuite->hashImpl());
+
+        auto features = ledgerConfig.features();
+        features.setGenesisFeatures(protocol::BlockVersion::MAX_VERSION);
+        features.set(bcos::ledger::Features::Flag::feature_balance);
+        features.set(bcos::ledger::Features::Flag::feature_balance_policy1);
+        ledgerConfig.setFeatures(features);
+        ledgerConfig.setBalanceTransfer(true);
+
+        evmc_address senderAddress = unhexAddress("e0e794ca86d198042b64285c5ce667aee747509b"sv);
+        evmc_address recipientAddress = unhexAddress("00000000000000000000000000000000000000ee"sv);
+
+        const u256 maxU256 = std::numeric_limits<u256>::max();
+        const u256 recipientInit = maxU256 - u256(10);
+
+        ledger::account::EVMAccount senderAccount(
+            storage, senderAddress, bcos::ledger::account::AddressTableMode::Hex);
+        co_await senderAccount.setBalance(100);
+
+        ledger::account::EVMAccount recipientAccount(
+            storage, recipientAddress, bcos::ledger::account::AddressTableMode::Hex);
+        co_await recipientAccount.setBalance(recipientInit);
+
+        auto transaction = transactionFactory.createTransaction(1,
+            "00000000000000000000000000000000000000ee", bcos::bytes{}, "0x5", 0, "", "", 0,
+            std::string{}, "0x14", "0x0", 100000, "0x0", "0x0");
+        transaction->forceSender(
+            bytes(senderAddress.bytes, senderAddress.bytes + sizeof(senderAddress.bytes)));
+        auto& inner =
+            dynamic_cast<bcostars::protocol::TransactionImpl&>(*transaction).mutableInner();
+        inner.type = 1;
+        inner.extraTransactionHash.assign(32, static_cast<tars::Char>(0x03));
+
+        auto receipt = co_await executor.executeTransaction(
+            storage, blockHeader, *transaction, 0, ledgerConfig, false);
+
+        BOOST_CHECK_EQUAL(
+            receipt->status(), static_cast<int32_t>(protocol::TransactionStatus::NotEnoughCash));
+        BOOST_CHECK_EQUAL(co_await senderAccount.balance(), u256(100));
+        BOOST_CHECK_EQUAL(co_await recipientAccount.balance(), recipientInit);
+    }());
+}
+
+BOOST_AUTO_TEST_CASE(transferBalanceRecipientOverflowLegacyPreservedBeforeFeatureActivation)
+{
+    // Pre-activation (bugfix_v1_gas_balance_overflow OFF): transferBalance preserves legacy u256
+    // wrapping for historical replay compatibility.
+    using namespace std::string_view_literals;
+    task::syncWait([this]() mutable -> task::Task<void> {
+        bcostars::protocol::BlockHeaderImpl blockHeader;
+        blockHeader.setVersion((uint32_t)bcos::protocol::BlockVersion::V3_17_0_VERSION);
+        blockHeader.calculateHash(*cryptoSuite->hashImpl());
+
+        ledger::Features features;
+        features.setGenesisFeatures(protocol::BlockVersion::V3_17_0_VERSION);
+        features.set(bcos::ledger::Features::Flag::feature_balance);
+        features.set(bcos::ledger::Features::Flag::feature_balance_policy1);
+        BOOST_REQUIRE(!features.get(bcos::ledger::Features::Flag::bugfix_v1_gas_balance_overflow));
+        ledgerConfig.setFeatures(features);
+        ledgerConfig.setBalanceTransfer(true);
+
+        evmc_address senderAddress = unhexAddress("e0e794ca86d198042b64285c5ce667aee747509b"sv);
+        evmc_address recipientAddress = unhexAddress("00000000000000000000000000000000000000ee"sv);
+
+        const u256 maxU256 = std::numeric_limits<u256>::max();
+        const u256 recipientInit = maxU256 - u256(10);
+
+        ledger::account::EVMAccount senderAccount(
+            storage, senderAddress, bcos::ledger::account::AddressTableMode::Hex);
+        co_await senderAccount.setBalance(100);
+
+        ledger::account::EVMAccount recipientAccount(
+            storage, recipientAddress, bcos::ledger::account::AddressTableMode::Hex);
+        co_await recipientAccount.setBalance(recipientInit);
+
+        auto transaction = transactionFactory.createTransaction(1,
+            "00000000000000000000000000000000000000ee", bcos::bytes{}, "0x5", 0, "", "", 0,
+            std::string{}, "0x14", "0x0", 100000, "0x0", "0x0");
+        transaction->forceSender(
+            bytes(senderAddress.bytes, senderAddress.bytes + sizeof(senderAddress.bytes)));
+        auto& inner =
+            dynamic_cast<bcostars::protocol::TransactionImpl&>(*transaction).mutableInner();
+        inner.type = 1;
+        inner.extraTransactionHash.assign(32, static_cast<tars::Char>(0x13));
+
+        auto receipt = co_await executor.executeTransaction(
+            storage, blockHeader, *transaction, 0, ledgerConfig, false);
+
+        BOOST_CHECK_EQUAL(receipt->status(), 0);
+        BOOST_CHECK_EQUAL(co_await senderAccount.balance(), u256(80));
+        BOOST_CHECK_EQUAL(co_await recipientAccount.balance(), u256(recipientInit + u256(20)));
+    }());
+}
+
+BOOST_AUTO_TEST_CASE(legacyConsumeBalanceOverflowRejected)
+{
+    // Legacy path (bugfix_gas_payment_balance_precheck OFF) with bugfix_v1_gas_balance_overflow ON:
+    // gasUsed * gasPrice overflows u256. With u512 arithmetic, consumeBalance must detect
+    // insufficient balance and roll back.
+    using namespace std::string_view_literals;
+    task::syncWait([this]() mutable -> task::Task<void> {
+        bcostars::protocol::BlockHeaderImpl blockHeader;
+        blockHeader.setVersion((uint32_t)bcos::protocol::BlockVersion::MAX_VERSION);
+        blockHeader.calculateHash(*cryptoSuite->hashImpl());
+
+        ledger::Features features;
+        features.set(bcos::ledger::Features::Flag::feature_balance);
+        features.set(bcos::ledger::Features::Flag::feature_balance_policy1);
+        features.set(bcos::ledger::Features::Flag::bugfix_v1_gas_balance_overflow);
+        ledgerConfig.setFeatures(features);
+        ledgerConfig.setBalanceTransfer(true);
+
+        const u256 hugeGasPrice = u256(1) << 253;  // 21000 * 2^253 == 0 mod 2^256
+        ledgerConfig.setGasPrice({hugeGasPrice.str(), 0});
+
+        evmc_address senderAddress = unhexAddress("e0e794ca86d198042b64285c5ce667aee747509b"sv);
+        evmc_address recipientAddress = unhexAddress("00000000000000000000000000000000000000ee"sv);
+
+        ledger::account::EVMAccount senderAccount(
+            storage, senderAddress, bcos::ledger::account::AddressTableMode::Hex);
+        co_await senderAccount.setBalance(100);
+
+        auto transaction = transactionFactory.createTransaction(1,
+            "00000000000000000000000000000000000000ee", bcos::bytes{}, "0x5", 0, "", "", 0,
+            std::string{}, "0x10", "0x0", 100000, "0x0", "0x0");
+        transaction->forceSender(
+            bytes(senderAddress.bytes, senderAddress.bytes + sizeof(senderAddress.bytes)));
+        auto& inner =
+            dynamic_cast<bcostars::protocol::TransactionImpl&>(*transaction).mutableInner();
+        inner.type = 1;
+        inner.extraTransactionHash.assign(32, static_cast<tars::Char>(0x04));
+
+        auto receipt = co_await executor.executeTransaction(
+            storage, blockHeader, *transaction, 0, ledgerConfig, false);
+
+        BOOST_CHECK_EQUAL(
+            receipt->status(), static_cast<int32_t>(protocol::TransactionStatus::NotEnoughCash));
+        BOOST_CHECK_EQUAL(co_await senderAccount.balance(), u256(100));
+        ledger::account::EVMAccount recipientAccount(
+            storage, recipientAddress, bcos::ledger::account::AddressTableMode::Hex);
+        BOOST_CHECK_EQUAL(co_await recipientAccount.balance(), u256(0));
+    }());
+}
+
+BOOST_AUTO_TEST_CASE(legacyConsumeBalanceOverflowLegacyPreservedBeforeFeatureActivation)
+{
+    // Pre-activation (bugfix_v1_gas_balance_overflow OFF, bugfix_gas_payment_balance_precheck OFF):
+    // 21000 * 2^253 wraps to 0 in u256 so the legacy consumeBalance path succeeds.
+    using namespace std::string_view_literals;
+    task::syncWait([this]() mutable -> task::Task<void> {
+        bcostars::protocol::BlockHeaderImpl blockHeader;
+        blockHeader.setVersion((uint32_t)bcos::protocol::BlockVersion::V3_17_0_VERSION);
+        blockHeader.calculateHash(*cryptoSuite->hashImpl());
+
+        ledger::Features features;
+        features.set(bcos::ledger::Features::Flag::feature_balance);
+        features.set(bcos::ledger::Features::Flag::feature_balance_policy1);
+        ledgerConfig.setFeatures(features);
+        ledgerConfig.setBalanceTransfer(true);
+
+        const u256 hugeGasPrice = u256(1) << 253;  // 21000 * 2^253 == 0 mod 2^256
+        ledgerConfig.setGasPrice({hugeGasPrice.str(), 0});
+
+        evmc_address senderAddress = unhexAddress("e0e794ca86d198042b64285c5ce667aee747509b"sv);
+        evmc_address recipientAddress = unhexAddress("00000000000000000000000000000000000000ee"sv);
+
+        ledger::account::EVMAccount senderAccount(
+            storage, senderAddress, bcos::ledger::account::AddressTableMode::Hex);
+        co_await senderAccount.setBalance(100);
+
+        auto transaction = transactionFactory.createTransaction(1,
+            "00000000000000000000000000000000000000ee", bcos::bytes{}, "0x5", 0, "", "", 0,
+            std::string{}, "0x10", "0x0", 100000, "0x0", "0x0");
+        transaction->forceSender(
+            bytes(senderAddress.bytes, senderAddress.bytes + sizeof(senderAddress.bytes)));
+        auto& inner =
+            dynamic_cast<bcostars::protocol::TransactionImpl&>(*transaction).mutableInner();
+        inner.type = 1;
+        inner.extraTransactionHash.assign(32, static_cast<tars::Char>(0x14));
+
+        auto receipt = co_await executor.executeTransaction(
+            storage, blockHeader, *transaction, 0, ledgerConfig, false);
+
+        BOOST_CHECK_EQUAL(receipt->status(), 0);
+        BOOST_CHECK_EQUAL(co_await senderAccount.balance(), u256(84));
+        ledger::account::EVMAccount recipientAccount(
+            storage, recipientAddress, bcos::ledger::account::AddressTableMode::Hex);
+        BOOST_CHECK_EQUAL(co_await recipientAccount.balance(), u256(16));
+    }());
+}
+
 BOOST_AUTO_TEST_CASE(proxyReceive)
 {
     task::syncWait([this]() mutable -> task::Task<void> {
@@ -891,6 +1327,104 @@ BOOST_AUTO_TEST_CASE(unhexAddress_upperCasePrefix)
     auto addr = unhexAddress("0X1234567890abcdef1234567890abcdef12345678");
     BOOST_CHECK_EQUAL(addr.bytes[0], 0x12);
     BOOST_CHECK_EQUAL(addr.bytes[19], 0x78);
+}
+
+// End-to-end receipt + SYS_CONFIG row regression for bugfix_v1_gas_balance_overflow governance
+// calls before upgrade (V3_17_0), during compatibility_version upgrade (3.17.0 -> 3.18.0), and
+// after upgrade (V3_18_0).
+BOOST_AUTO_TEST_CASE(bugfixV1GasBalanceOverflowGovernanceReceiptAndConfigRow)
+{
+    task::syncWait([this]() mutable -> task::Task<void> {
+        auto const flagKey = std::string(
+            magic_enum::enum_name(ledger::Features::Flag::bugfix_v1_gas_balance_overflow));
+        bcos::codec::abi::ContractABICodec abiCodec(*cryptoSuite->hashImpl());
+
+        auto initSysConfigTable = [](MutableStorage& targetStorage) {
+            bcos::storage::LegacyStorageWrapper legacyStorage(targetStorage);
+            std::promise<bool> created;
+            legacyStorage.asyncCreateTable(std::string(ledger::SYS_CONFIG), "value",
+                [&created](Error::UniquePtr error, std::optional<storage::Table> table) {
+                    created.set_value(!error && table.has_value());
+                });
+            BOOST_REQUIRE(created.get_future().get());
+        };
+
+        auto execSysConfigSet =
+            [&](MutableStorage& targetStorage, protocol::BlockNumber blockNumber,
+                protocol::BlockVersion blockVersion, int contextID, std::string const& key,
+                std::string const& value) -> task::Task<protocol::TransactionReceipt::Ptr> {
+            bcostars::protocol::BlockHeaderImpl header;
+            header.setNumber(blockNumber);
+            header.setVersion(static_cast<uint32_t>(blockVersion));
+            header.calculateHash(*cryptoSuite->hashImpl());
+
+            ledger::LedgerConfig cfg;
+            ledger::Features features;
+            features.setGenesisFeatures(blockVersion);
+            cfg.setFeatures(features);
+            cfg.setGasLimit({30'000'000, 0});
+
+            auto input = abiCodec.abiIn("setValueByKey(string,string)", key, value);
+            auto tx = transactionFactory.createTransaction(0,
+                std::string(precompiled::SYS_CONFIG_ADDRESS), std::move(input),
+                std::to_string(contextID), 0, "", "", 0);
+            auto sender = unhexAddress("abcdef0123456789abcdef0123456789abcdef01");
+            tx->forceSender(bytes(sender.bytes, sender.bytes + sizeof(sender.bytes)));
+            co_return co_await executor.executeTransaction(
+                targetStorage, header, *tx, contextID, cfg, false);
+        };
+
+        // 1. Pre-upgrade (V3_17_0): governance setValueByKey("bugfix_v1_gas_balance_overflow", "1")
+        //    must fail with the exact pre-3.18 unsupported-key receipt and write no SYS_CONFIG row.
+        MutableStorage preStorage;
+        initSysConfigTable(preStorage);
+        auto preReceipt = co_await execSysConfigSet(
+            preStorage, 1, protocol::BlockVersion::V3_17_0_VERSION, 0, flagKey, "1");
+        BOOST_CHECK_EQUAL(preReceipt->status(),
+            static_cast<int32_t>(protocol::TransactionStatus::PrecompiledError));
+        auto expectedErrOutput =
+            writeErrInfoToOutput(*cryptoSuite->hashImpl(), "unsupported key " + flagKey);
+        BOOST_CHECK(preReceipt->output().toBytes() == expectedErrOutput);
+        auto preRow = co_await storage2::readOne(
+            preStorage, executor_v1::StateKeyView{ledger::SYS_CONFIG, flagKey});
+        BOOST_CHECK(!preRow.has_value());
+
+        // 2. Existing 3.17.0 -> 3.18.0 upgrade call still succeeds and auto-writes the row.
+        auto upgradeReceipt =
+            co_await execSysConfigSet(preStorage, 1, protocol::BlockVersion::V3_17_0_VERSION, 1,
+                std::string(ledger::SYSTEM_KEY_COMPATIBILITY_VERSION), "3.18.0");
+        BOOST_CHECK_EQUAL(
+            upgradeReceipt->status(), static_cast<int32_t>(protocol::TransactionStatus::None));
+        bcos::s256 retCode = -1;
+        abiCodec.abiOut(upgradeReceipt->output(), retCode);
+        BOOST_CHECK_EQUAL(retCode, 0);
+        auto upgRow = co_await storage2::readOne(
+            preStorage, executor_v1::StateKeyView{ledger::SYS_CONFIG, flagKey});
+        BOOST_REQUIRE(upgRow.has_value());
+        auto [upgVal, upgNum] =
+            bcos::storage::serialize::decode<ledger::SystemConfigEntry>(upgRow->get());
+        BOOST_CHECK_EQUAL(upgVal, "1");
+        BOOST_CHECK_EQUAL(upgNum, 0);
+
+        // 3. Post-upgrade (V3_18_0, clean storage): direct governance write succeeds and writes
+        //    the SYS_CONFIG row effective at blockNumber + 1.
+        MutableStorage postStorage;
+        initSysConfigTable(postStorage);
+        auto postReceipt = co_await execSysConfigSet(
+            postStorage, 5, protocol::BlockVersion::V3_18_0_VERSION, 2, flagKey, "1");
+        BOOST_CHECK_EQUAL(
+            postReceipt->status(), static_cast<int32_t>(protocol::TransactionStatus::None));
+        retCode = -1;
+        abiCodec.abiOut(postReceipt->output(), retCode);
+        BOOST_CHECK_EQUAL(retCode, 0);
+        auto postRow = co_await storage2::readOne(
+            postStorage, executor_v1::StateKeyView{ledger::SYS_CONFIG, flagKey});
+        BOOST_REQUIRE(postRow.has_value());
+        auto [postVal, postNum] =
+            bcos::storage::serialize::decode<ledger::SystemConfigEntry>(postRow->get());
+        BOOST_CHECK_EQUAL(postVal, "1");
+        BOOST_CHECK_EQUAL(postNum, 6);
+    }());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
