@@ -215,7 +215,7 @@ private:
 
     struct Waiter : SlotHook
     {
-        std::coroutine_handle<> handle{};
+        std::coroutine_handle<> handle;
         // All writes are under State::mutex. The atomic load lets awaitable destruction skip the
         // mutex for Init/Resuming fast paths; Parked/Queued destruction rechecks under the mutex.
         std::atomic<Phase> phase{Phase::Init};
@@ -247,12 +247,12 @@ private:
         {
             auto previous = low;
             low += value;
-            carry += (low < previous);
+            carry += static_cast<std::size_t>(low < previous);
         }
 
         void sub(std::size_t value) noexcept
         {
-            carry -= (low < value);
+            carry -= static_cast<std::size_t>(low < value);
             low -= value;
         }
 
@@ -302,6 +302,11 @@ private:
             queuedSlots.clear();
             freeSlots.clear();
         }
+
+        State(const State&) = delete;
+        State(State&&) = delete;
+        State& operator=(const State&) = delete;
+        State& operator=(State&&) = delete;
 
         bool hasSpaceFor(std::size_t bytes) const
         {
@@ -471,7 +476,7 @@ private:
         RecvAwaitable& operator=(const RecvAwaitable&) = delete;
         RecvAwaitable& operator=(RecvAwaitable&&) = delete;
 
-        RecvAwaitable(RecvAwaitable&& other)
+        RecvAwaitable(RecvAwaitable&& other) noexcept
           : m_state(std::move(other.m_state)),
             m_value(std::move(other.m_value)),
             m_error(other.m_error),
@@ -573,11 +578,7 @@ private:
                 }
             }
             dispatchReady(selfRecord.state);
-            if (finishSelf(selfRecord, m_selfRecord))
-            {
-                return true;
-            }
-            return false;
+            return finishSelf(selfRecord, m_selfRecord);
         }
 
         RecvResult await_resume() { return RecvResult{std::move(m_value), m_error}; }
@@ -605,7 +606,7 @@ private:
         SendAwaitable& operator=(const SendAwaitable&) = delete;
         SendAwaitable& operator=(SendAwaitable&&) = delete;
 
-        SendAwaitable(SendAwaitable&& other)
+        SendAwaitable(SendAwaitable&& other) noexcept
           : m_state(std::move(other.m_state)),
             m_value(std::move(other.m_value)),
             m_ok(other.m_ok),
@@ -666,7 +667,7 @@ private:
 
         bool await_suspend(std::coroutine_handle<> handle)
         {
-            enum class Action
+            enum class Action : std::uint8_t
             {
                 Direct,
                 Enqueue,
@@ -710,7 +711,7 @@ private:
             if (action == Action::Direct)
             {
                 dispatchReady(selfRecord.state);
-                return static_cast<bool>(finishSelf(selfRecord, m_selfRecord));
+                return finishSelf(selfRecord, m_selfRecord);
             }
             return action == Action::Parked;
         }
