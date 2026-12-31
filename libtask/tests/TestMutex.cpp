@@ -24,6 +24,7 @@
 #include <boost/test/unit_test.hpp>
 #include <atomic>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <new>
 #include <semaphore>
@@ -42,10 +43,29 @@ namespace
 // mismatch. (ASan still instruments the malloc/free underneath.)
 std::atomic<std::size_t> g_allocations{0};
 std::atomic<bool> g_countAllocations{false};
+thread_local std::size_t g_allocationsBeforeFailure = std::numeric_limits<std::size_t>::max();
 }  // namespace
+
+void taskTestFailAllocationAfter(std::size_t count)
+{
+    g_allocationsBeforeFailure = count;
+}
+void taskTestResetAllocationFailure()
+{
+    g_allocationsBeforeFailure = std::numeric_limits<std::size_t>::max();
+}
 
 void* operator new(std::size_t size)
 {
+    if (g_allocationsBeforeFailure == 0)
+    {
+        g_allocationsBeforeFailure = std::numeric_limits<std::size_t>::max();
+        throw std::bad_alloc();
+    }
+    if (g_allocationsBeforeFailure != std::numeric_limits<std::size_t>::max())
+    {
+        --g_allocationsBeforeFailure;
+    }
     if (g_countAllocations.load(std::memory_order_relaxed))
     {
         g_allocations.fetch_add(1, std::memory_order_relaxed);
