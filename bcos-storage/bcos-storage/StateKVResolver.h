@@ -3,8 +3,10 @@
 #include <bcos-framework/storage/Entry.h>
 #include <bcos-utilities/Common.h>
 #include <fmt/format.h>
+#include <rocksdb/slice.h>
 #include <boost/algorithm/hex.hpp>
 #include <boost/throw_exception.hpp>
+#include <array>
 
 namespace bcos::storage2::rocksdb
 {
@@ -18,6 +20,13 @@ struct StateValueResolver
     static void encode(const storage::Entry& entry, auto&& sink)
     {
         entry.encode(std::forward<decltype(sink)>(sink));
+    }
+    static void encodeParts(const storage::Entry& entry, auto&& sink)
+    {
+        entry.encode([&sink](bytesConstRef data) {
+            ::rocksdb::Slice part(reinterpret_cast<const char*>(data.data()), data.size());
+            sink(::rocksdb::SliceParts(&part, 1));
+        });
     }
     static storage::Entry decode(std::string_view view)
     {
@@ -41,6 +50,20 @@ struct StateKeyResolver
     {
         auto stateKey = executor_v1::StateKey(stateKeyView);
         sink(bytesConstRef(reinterpret_cast<const bcos::byte*>(stateKey.data()), stateKey.size()));
+    }
+    static void encodeParts(const executor_v1::StateKey& stateKey, auto&& sink)
+    {
+        ::rocksdb::Slice part(stateKey.data(), stateKey.size());
+        sink(::rocksdb::SliceParts(&part, 1));
+    }
+    static void encodeParts(const executor_v1::StateKeyView& stateKeyView, auto&& sink)
+    {
+        const char separator = ':';
+        std::array parts = {
+            ::rocksdb::Slice(stateKeyView.m_table.data(), stateKeyView.m_table.size()),
+            ::rocksdb::Slice(&separator, 1),
+            ::rocksdb::Slice(stateKeyView.m_key.data(), stateKeyView.m_key.size())};
+        sink(::rocksdb::SliceParts(parts.data(), static_cast<int>(parts.size())));
     }
     static executor_v1::StateKey decode(std::string_view view)
     {
