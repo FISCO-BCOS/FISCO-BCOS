@@ -1737,6 +1737,21 @@ void NodeConfig::loadEthereumConfig(boost::property_tree::ptree const& _pt)
                 std::to_string(maxTxsPerSender)));
     }
     m_ethereumMempoolMaxTxsPerSender = static_cast<size_t>(maxTxsPerSender);
+    auto const loadAccountLimit = [this, &_pt](std::string const& key,
+                                      std::string const& defaultValue, size_t& target) {
+        auto const value = checkAndGetValue(_pt, "ethereum." + key, defaultValue);
+        if (value < 0 || value > 10'000'000)
+        {
+            BOOST_THROW_EXCEPTION(
+                InvalidConfig() << errinfo_comment(
+                    key + " must be in [0, 10000000], got " + std::to_string(value)));
+        }
+        target = static_cast<size_t>(value);
+    };
+    loadAccountLimit(
+        "mempool_max_pending_txs_per_sender", "16", m_ethereumMempoolMaxPendingTxsPerSender);
+    loadAccountLimit(
+        "mempool_max_queued_txs_per_sender", "64", m_ethereumMempoolMaxQueuedTxsPerSender);
     auto const loadByteLimit = [this, &_pt](std::string const& key, std::string const& defaultValue,
                                    size_t& target) {
         auto const value = checkAndGetValue(_pt, "ethereum." + key, defaultValue);
@@ -1761,6 +1776,8 @@ void NodeConfig::loadEthereumConfig(boost::property_tree::ptree const& _pt)
         << LOG_KV("mempoolCapacity", m_ethereumMempoolCapacity)
         << LOG_KV("mempoolTxLifetimeMinutes", m_ethereumMempoolTxLifetimeMinutes)
         << LOG_KV("mempoolMaxTxsPerSender", m_ethereumMempoolMaxTxsPerSender)
+        << LOG_KV("mempoolMaxPendingTxsPerSender", m_ethereumMempoolMaxPendingTxsPerSender)
+        << LOG_KV("mempoolMaxQueuedTxsPerSender", m_ethereumMempoolMaxQueuedTxsPerSender)
         << LOG_KV("mempoolMaxTransactionBytes", m_ethereumMempoolMaxTransactionBytes)
         << LOG_KV("mempoolMaxTotalTransactionBytes", m_ethereumMempoolMaxTotalTransactionBytes)
         << LOG_KV("mempoolMaxTotalBlobBytes", m_ethereumMempoolMaxTotalBlobBytes)
@@ -4176,6 +4193,14 @@ std::int64_t bcos::tool::NodeConfig::ethereumMempoolTxLifetimeMinutes() const
 size_t bcos::tool::NodeConfig::ethereumMempoolMaxTxsPerSender() const
 {
     return m_ethereumMempoolMaxTxsPerSender;
+}
+size_t bcos::tool::NodeConfig::ethereumMempoolMaxPendingTxsPerSender() const
+{
+    return m_ethereumMempoolMaxPendingTxsPerSender;
+}
+size_t bcos::tool::NodeConfig::ethereumMempoolMaxQueuedTxsPerSender() const
+{
+    return m_ethereumMempoolMaxQueuedTxsPerSender;
 }
 size_t bcos::tool::NodeConfig::ethereumMempoolMaxTransactionBytes() const
 {

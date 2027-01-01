@@ -41,8 +41,9 @@ struct GossipTestFixture
     GossipTestFixture()
       : hashImpl(std::make_shared<crypto::Keccak256>()),
         memPool(txpool::MemPoolConfig{.chainKind = txpool::ChainKind::L1}),
-        service(
-            memPool, [this](protocol::Transaction& tx) -> task::Task<protocol::TransactionStatus> {
+        service(memPool,
+            [this](protocol::Transaction& tx,
+                txpool::AdmissionBudget&) -> task::Task<protocol::TransactionStatus> {
                 // The production wrapper is TxValidator::verify(Required); the stub keeps
                 // the part the pool depends on (sender recovery + taint clear) and admits.
                 crypto::Secp256k1Crypto secp;
@@ -210,8 +211,9 @@ BOOST_AUTO_TEST_CASE(blobWrapperUsesThePoolsDynamicBlobLimit)
 {
     txpool::MemPoolImpl pool{
         txpool::MemPoolConfig{.chainKind = txpool::ChainKind::L1, .maxBlobsPerTransaction = 7}};
-    TxGossipService dynamicService(
-        pool, [this](protocol::Transaction& tx) -> task::Task<protocol::TransactionStatus> {
+    TxGossipService dynamicService(pool,
+        [this](protocol::Transaction& tx,
+            txpool::AdmissionBudget&) -> task::Task<protocol::TransactionStatus> {
             crypto::Secp256k1Crypto secp;
             tx.verify(*hashImpl, secp);
             co_return protocol::TransactionStatus::None;

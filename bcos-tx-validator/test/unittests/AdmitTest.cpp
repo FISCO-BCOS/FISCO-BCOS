@@ -208,6 +208,35 @@ BOOST_AUTO_TEST_CASE(insufficientBalanceIsRejected)
     BOOST_CHECK(harness.run(*tx) == TransactionStatus::InsufficientFunds);
 }
 
+BOOST_AUTO_TEST_CASE(validation_exposes_the_atomic_admission_budget)
+{
+    AdmitHarness harness;
+    harness.pendingCost = 0;
+    txpool::AdmissionBudget budget;
+    auto tx = admitTx();
+    BOOST_REQUIRE(harness.run(*tx, AdmissionContext::PoolAdmission, SignaturePolicy::Required,
+                      &budget) == TransactionStatus::None);
+    BOOST_CHECK(budget.enabled);
+    BOOST_CHECK_EQUAL(budget.balance, harness.account.balance);
+    BOOST_CHECK_EQUAL(budget.senderNonce.value(), harness.account.nonce.value());
+    BOOST_CHECK(budget.basis == protocol::CostBasis::ValueOnly);
+    BOOST_CHECK_EQUAL(budget.additionalCost, 0);
+    BOOST_CHECK(!budget.fromNonce);
+    BOOST_REQUIRE(budget.headHash);
+    BOOST_CHECK(*budget.headHash == harness.ledgerConfigState->get()->hash());
+}
+
+BOOST_AUTO_TEST_CASE(eestReplayDoesNotEnableTheAdmissionBudget)
+{
+    AdmitHarness harness;
+    harness.account.balance = 0;
+    txpool::AdmissionBudget budget;
+    auto tx = admitTx();
+    BOOST_REQUIRE(harness.run(*tx, AdmissionContext::EESTReplay, SignaturePolicy::Required,
+                      &budget) == TransactionStatus::None);
+    BOOST_CHECK(!budget.enabled);
+}
+
 // The pending balance budget: the sender's pooled transactions are paid before this one, so the
 // balance must cover their cost plus this transaction's. A balance that funds exactly two
 // fixture transactions admits a third only while at most one is pooled.

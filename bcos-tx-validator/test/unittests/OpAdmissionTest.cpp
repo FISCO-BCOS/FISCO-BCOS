@@ -93,6 +93,21 @@ BOOST_AUTO_TEST_CASE(pooledCostStacksOnTheRollupCost)
     BOOST_CHECK(harness.run(*tx) == TransactionStatus::InsufficientFunds);
 }
 
+BOOST_AUTO_TEST_CASE(opAdmissionBudgetIncludesRollupCostAndHeadNonce)
+{
+    OpHarness harness;
+    harness.rollupCost = 123456789;
+    txpool::AdmissionBudget budget;
+    auto tx = admitTx();
+    BOOST_REQUIRE(harness.run(*tx, AdmissionContext::PoolAdmission, SignaturePolicy::Required,
+                      &budget) == TransactionStatus::None);
+    BOOST_CHECK(budget.enabled);
+    BOOST_CHECK(budget.basis == protocol::CostBasis::MaxCost);
+    BOOST_CHECK_EQUAL(budget.additionalCost, *harness.rollupCost);
+    BOOST_REQUIRE(budget.fromNonce);
+    BOOST_CHECK_EQUAL(*budget.fromNonce, harness.account.nonce.value());
+}
+
 BOOST_AUTO_TEST_CASE(retainedTransactionsAreChargedOnlyWhenPendingAgainstTheHead)
 {
     OpHarness harness;

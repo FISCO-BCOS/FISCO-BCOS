@@ -25,6 +25,7 @@
 #include "bcos-framework/ledger/LedgerConfigState.h"
 #include "bcos-framework/ledger/LedgerInterface.h"
 #include "bcos-framework/protocol/Transaction.h"
+#include "bcos-framework/txpool/AdmissionBudget.h"
 #include "bcos-protocol/TransactionStatus.h"
 #include "bcos-task/Task.h"
 #include "bcos-tx-validator/CheckSet.h"
@@ -165,8 +166,11 @@ public:
     /// Returns the first failing check's status, or None. Throws (does not return a status) when
     /// the data needed to decide is unavailable: a storage outage must not be reported to the
     /// user as "your balance is too low", which is what swallowing the error would produce.
-    task::Task<protocol::TransactionStatus> verify(
-        protocol::Transaction& tx, AdmissionContext context, SignaturePolicy policy);
+    /// When budget is non-null and the state checks run, it receives the snapshot needed by the
+    /// pool to repeat the balance reservation atomically with insertion.
+    task::Task<protocol::TransactionStatus> verify(protocol::Transaction& tx,
+        AdmissionContext context, SignaturePolicy policy,
+        txpool::AdmissionBudget* budget = nullptr);
 
     virtual ~TxValidator() = default;
 

@@ -385,6 +385,36 @@ public:
         m_headProvider = std::move(provider);
     }
 
+    std::optional<bcos::crypto::HashType> canonicalHeadHash()
+    {
+        CanonicalHeadProvider provider;
+        {
+            std::lock_guard<std::mutex> lock(m_windowMutex);
+            provider = m_headProvider;
+        }
+        if (provider)
+        {
+            auto head = provider();
+            while (head)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(m_windowMutex);
+                    if (blockViewLocked(*head))
+                    {
+                        return head;
+                    }
+                }
+                auto next = provider();
+                if (next == head)
+                {
+                    break;
+                }
+                head = std::move(next);
+            }
+        }
+        return finalizedHash();
+    }
+
     struct HeadView
     {
         protocol::BlockNumber number;

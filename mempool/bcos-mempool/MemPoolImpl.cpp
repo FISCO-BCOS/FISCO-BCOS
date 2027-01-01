@@ -68,7 +68,7 @@ bcos::txpool::TransactionData::TransactionData(protocol::Transaction::Ptr transa
 /// @param transaction non-null, checked by both entries -- they answer a null differently.
 bcos::protocol::TransactionStatus bcos::txpool::MemPoolImpl::insertLocked(
     protocol::Transaction::Ptr transaction, OnTakenNonce onTakenNonce,
-    std::optional<engine::BlobTxSidecar> sidecar)
+    std::optional<engine::BlobTxSidecar> sidecar, AdmissionBudget const* budget)
 {
     using bcos::protocol::TransactionStatus;
 
@@ -103,6 +103,11 @@ bcos::protocol::TransactionStatus bcos::txpool::MemPoolImpl::insertLocked(
         }
     }
 
+    if (budget && budget->enabled && budget->headHash && m_config.headHash &&
+        *budget->headHash != m_config.headHash())
+    {
+        return TransactionStatus::StaleAdmission;
+    }
     evictExpiredLocked();
 
     auto& nonceIndex = m_transactions.get<0>();
@@ -146,6 +151,25 @@ bcos::protocol::TransactionStatus bcos::txpool::MemPoolImpl::insertLocked(
         {
             return TransactionStatus::TxPoolIsFull;
         }
+        if (budget && budget->enabled)
+        {
+            if (budget->senderNonce)
+            {
+                if (senderQuotaExceededLocked(transactionData, *budget->senderNonce))
+                {
+                    return TransactionStatus::SenderTxLimitExceeded;
+                }
+            }
+            auto const required =
+                protocol::costAt(*transactionData.m_transaction, budget->basis) +
+                budget->additionalCost +
+                pendingCostLocked(transactionData.sender(), transactionData.m_transaction->nonce(),
+                    budget->basis, budget->fromNonce);
+            if (budget->balance < required)
+            {
+                return TransactionStatus::InsufficientFunds;
+            }
+        }
         auto const bodySize = transactionData.bodySize();
         auto const position = nonceIndex.lower_bound(
             std::make_tuple(transactionData.sender(), transactionData.nonce()));
@@ -178,8 +202,9 @@ bcos::protocol::TransactionStatus bcos::txpool::MemPoolImpl::insertLocked(
             // transaction behind it would stop expiring for as long as the slot kept being
             // re-bid -- reachable from eth_sendRawTransaction now that tryAdd() replaces.
             eraseTransactionLocked(nonceIndex, position);
-            nonceIndex.emplace(std::move(transactionData));
+            auto inserted = nonceIndex.emplace(std::move(transactionData));
             m_transactionBytes += bodySize;
+            registerTransactionCostsLocked(*inserted.first);
             registerBlobSidecarLocked(hash, sidecar);
             if (onTakenNonce == OnTakenNonce::Refuse && !m_pendingAdmissions.empty())
             {
@@ -194,8 +219,9 @@ bcos::protocol::TransactionStatus bcos::txpool::MemPoolImpl::insertLocked(
         {
             return TransactionStatus::SenderTxLimitExceeded;
         }
-        nonceIndex.emplace_hint(position, std::move(transactionData));
+        auto inserted = nonceIndex.emplace_hint(position, std::move(transactionData));
         m_transactionBytes += bodySize;
+        registerTransactionCostsLocked(*inserted);
         registerBlobSidecarLocked(hash, sidecar);
         evictOverCapacityLocked();
         if (!hashIndex.contains(hash))
@@ -219,7 +245,65 @@ bcos::protocol::TransactionStatus bcos::txpool::MemPoolImpl::insertLocked(
     return TransactionStatus::None;
 }
 
-bcos::u512 bcos::txpool::MemPoolImpl::pendingCost(std::string_view sender,
+bool bcos::txpool::MemPoolImpl::senderQuotaExceededLocked(
+    TransactionData const& candidate, u256 const& chainNonce)
+{
+    if (m_config.maxPendingTxsPerSender == 0 && m_config.maxQueuedTxsPerSender == 0)
+    {
+        return false;
+    }
+    std::vector<int64_t> beforeNonces;
+    auto& nonceIndex = m_transactions.get<0>();
+    for (auto it = nonceIndex.lower_bound(std::make_tuple(candidate.sender(), 0));
+        it != nonceIndex.end() && it->sender() == candidate.sender(); ++it)
+    {
+        beforeNonces.push_back(it->nonce());
+    }
+    auto afterNonces = beforeNonces;
+    if (!std::ranges::binary_search(beforeNonces, candidate.nonce()))
+    {
+        afterNonces.insert(
+            std::ranges::lower_bound(afterNonces, candidate.nonce()), candidate.nonce());
+    }
+    auto const shape = [&chainNonce](std::vector<int64_t> const& nonces) {
+        std::pair<std::size_t, std::size_t> counts{};
+        auto next = chainNonce;
+        bool gapped = false;
+        for (auto const rawNonce : nonces)
+        {
+            if (rawNonce < 0)
+            {
+                gapped = true;
+                ++counts.second;
+                continue;
+            }
+            u256 const nonce = static_cast<uint64_t>(rawNonce);
+            if (nonce < next)
+            {
+                continue;
+            }
+            if (!gapped && nonce == next)
+            {
+                ++counts.first;
+                ++next;
+            }
+            else
+            {
+                gapped = true;
+                ++counts.second;
+            }
+        }
+        return counts;
+    };
+    auto const before = shape(beforeNonces);
+    auto const after = shape(afterNonces);
+    return (m_config.maxPendingTxsPerSender != 0 && after.first > m_config.maxPendingTxsPerSender &&
+               after.first > before.first) ||
+           (m_config.maxQueuedTxsPerSender != 0 && after.second > m_config.maxQueuedTxsPerSender &&
+               after.second > before.second);
+}
+
+bcos::u512 bcos::txpool::MemPoolImpl::pendingCostLocked(std::string_view sender,
     std::string_view excludeNonce, protocol::CostBasis basis, std::optional<u256> const& fromNonce)
 {
     if (fromNonce && *fromNonce > std::numeric_limits<int64_t>::max())
@@ -232,11 +316,27 @@ bcos::u512 bcos::txpool::MemPoolImpl::pendingCost(std::string_view sender,
     // An unparsable exclusion excludes nothing: the caller's transaction is then refused by
     // the same nonce parse at insert, so over-counting here changes no admission verdict.
     auto const excluded = parseNonce(excludeNonce);
+    if (!fromNonce)
+    {
+        auto const costs = m_senderCosts.find(std::string(sender));
+        if (costs == m_senderCosts.end())
+        {
+            return 0;
+        }
+        auto total =
+            basis == protocol::CostBasis::MaxCost ? costs->second.maxCost : costs->second.value;
+        if (excluded)
+        {
+            auto const& nonceIndex = m_transactions.get<0>();
+            auto const old = nonceIndex.find(std::make_tuple(sender, *excluded));
+            if (old != nonceIndex.end())
+            {
+                total -= protocol::costAt(*old->m_transaction, basis);
+            }
+        }
+        return total;
+    }
     u512 total = 0;
-    std::unique_lock lock(m_mutex);
-    // Expired transactions reserve nothing. The budget is read before insertion's own cleanup,
-    // and a non-building node has no seal to run it.
-    evictExpiredLocked();
     auto const& senderIndex = m_transactions.get<2>();
     auto [it, end] = senderIndex.equal_range(sender);
     for (; it != end; ++it)
@@ -251,15 +351,24 @@ bcos::u512 bcos::txpool::MemPoolImpl::pendingCost(std::string_view sender,
     return total;
 }
 
+bcos::u512 bcos::txpool::MemPoolImpl::pendingCost(std::string_view sender,
+    std::string_view excludeNonce, protocol::CostBasis basis, std::optional<u256> const& fromNonce)
+{
+    std::unique_lock lock(m_mutex);
+    evictExpiredLocked();
+    return pendingCostLocked(sender, excludeNonce, basis, fromNonce);
+}
+
 bcos::protocol::TransactionStatus bcos::txpool::MemPoolImpl::tryAdd(
-    protocol::Transaction::Ptr transaction, std::optional<engine::BlobTxSidecar> sidecar)
+    protocol::Transaction::Ptr transaction, std::optional<engine::BlobTxSidecar> sidecar,
+    AdmissionBudget const* budget)
 {
     if (!transaction) [[unlikely]]
     {
         bcos::throwTrace(NullTransaction{});
     }
     std::unique_lock lock(m_mutex);
-    return insertLocked(std::move(transaction), OnTakenNonce::Refuse, std::move(sidecar));
+    return insertLocked(std::move(transaction), OnTakenNonce::Refuse, std::move(sidecar), budget);
 }
 
 uint64_t bcos::txpool::MemPoolImpl::pendingAdmissionCursor()
@@ -330,5 +439,5 @@ void bcos::txpool::MemPoolImpl::add(protocol::Transaction::Ptr transaction)
     }
     // The status is what tryAdd() exists to report; this entry drops it, which is the whole of
     // the difference between them once the taken-nonce policy is a parameter.
-    (void)insertLocked(std::move(transaction), OnTakenNonce::Replace, std::nullopt);
+    (void)insertLocked(std::move(transaction), OnTakenNonce::Replace, std::nullopt, nullptr);
 }

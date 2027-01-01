@@ -83,6 +83,7 @@ constexpr auto c_table = std::to_array<Entry>({
     {TS::FeeCapLessThanBaseFee, Web3DefaultError, "max fee per gas less than block base fee"},
     {TS::SenderTxLimitExceeded, Web3DefaultError, "account limit exceeded"},
     {TS::ReplacementUnderpriced, Web3DefaultError, "replacement transaction underpriced"},
+    {TS::StaleAdmission, Web3DefaultError, "chain head changed during admission, please retry"},
 });
 static_assert(std::ranges::adjacent_find(c_table, std::ranges::greater_equal{}, &Entry::status) ==
                   c_table.end(),

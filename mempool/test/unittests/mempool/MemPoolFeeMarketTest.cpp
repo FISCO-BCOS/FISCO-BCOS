@@ -14,6 +14,7 @@
 #include <bcos-task/Wait.h>
 #include <bcos-utilities/Common.h>
 #include <boost/test/unit_test.hpp>
+#include <future>
 #include <iterator>
 #include <unordered_map>
 
@@ -764,6 +765,94 @@ BOOST_AUTO_TEST_CASE(per_sender_cap_refuses_the_next_nonce_but_not_a_replacement
                 protocol::TransactionStatus::SenderTxLimitExceeded);
 }
 
+BOOST_AUTO_TEST_CASE(admission_budget_is_reserved_atomically)
+{
+    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1}};
+    std::string sender("AAAAAAAAAAAAAAAAAAAA", 20);
+    auto first = makeFeeTx(sender, 0, 100, 200);
+    auto second = makeFeeTx(sender, 1, 100, 200);
+    AdmissionBudget budget;
+    budget.enabled = true;
+    budget.balance = protocol::costAt(*first, protocol::CostBasis::MaxCost);
+    budget.basis = protocol::CostBasis::MaxCost;
+    budget.senderNonce = 0;
+    BOOST_REQUIRE(pool.tryAdd(first, std::nullopt, &budget) == TransactionStatus::None);
+    BOOST_CHECK(pool.tryAdd(second, std::nullopt, &budget) == TransactionStatus::InsufficientFunds);
+
+    auto replacement = makeFeeTx(sender, 0, 110, 220);
+    budget.balance = protocol::costAt(*replacement, protocol::CostBasis::MaxCost);
+    BOOST_CHECK(pool.tryAdd(replacement, std::nullopt, &budget) == TransactionStatus::None);
+}
+
+BOOST_AUTO_TEST_CASE(concurrent_admissions_cannot_overdraw_one_balance_snapshot)
+{
+    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1}};
+    std::string sender("AAAAAAAAAAAAAAAAAAAA", 20);
+    std::vector<protocol::Transaction::Ptr> transactions;
+    for (int64_t nonce = 0; nonce < 8; ++nonce)
+    {
+        transactions.push_back(makeFeeTx(sender, nonce, 100, 200));
+    }
+    AdmissionBudget budget;
+    budget.enabled = true;
+    budget.balance = protocol::costAt(*transactions.front(), protocol::CostBasis::MaxCost);
+    budget.basis = protocol::CostBasis::MaxCost;
+    budget.senderNonce = 0;
+    std::vector<std::future<TransactionStatus>> results;
+    for (auto const& tx : transactions)
+    {
+        results.push_back(std::async(std::launch::async,
+            [&pool, &budget, tx] { return pool.tryAdd(tx, std::nullopt, &budget); }));
+    }
+    std::size_t admitted = 0;
+    for (auto& result : results)
+    {
+        admitted += result.get() == TransactionStatus::None;
+    }
+    BOOST_CHECK_EQUAL(admitted, 1U);
+    BOOST_CHECK_EQUAL(pool.size(), 1U);
+}
+
+BOOST_AUTO_TEST_CASE(pending_and_queued_sender_quotas_are_distinct)
+{
+    MemPoolImpl pool{MemPoolConfig{
+        .chainKind = ChainKind::L1, .maxPendingTxsPerSender = 3, .maxQueuedTxsPerSender = 1}};
+    std::string sender("BBBBBBBBBBBBBBBBBBBB", 20);
+    AdmissionBudget budget;
+    budget.enabled = true;
+    budget.balance = u512{1} << 60;
+    budget.senderNonce = 0;
+    auto const admit = [&](int64_t nonce) {
+        return pool.tryAdd(makeFeeTx(sender, nonce, 100, 200), std::nullopt, &budget);
+    };
+    BOOST_REQUIRE(admit(0) == TransactionStatus::None);
+    BOOST_REQUIRE(admit(2) == TransactionStatus::None);
+    BOOST_REQUIRE(admit(1) == TransactionStatus::None);
+    BOOST_REQUIRE(admit(2) == TransactionStatus::AlreadyInTxPool);
+    BOOST_CHECK(admit(3) == TransactionStatus::SenderTxLimitExceeded);
+    BOOST_REQUIRE(admit(4) == TransactionStatus::None);
+    BOOST_CHECK(admit(5) == TransactionStatus::SenderTxLimitExceeded);
+}
+
+BOOST_AUTO_TEST_CASE(stale_chain_head_is_rejected_before_mutation)
+{
+    crypto::HashType head;
+    head[0] = 1;
+    MemPoolImpl pool{
+        MemPoolConfig{.chainKind = ChainKind::L1, .headHash = [&head] { return head; }}};
+    auto tx = makeFeeTx("CCCCCCCCCCCCCCCCCCCC", 0, 100, 200);
+    AdmissionBudget budget;
+    budget.enabled = true;
+    budget.balance = u512{1} << 60;
+    budget.senderNonce = 0;
+    budget.headHash = head;
+    head[0] = 2;
+    BOOST_CHECK(pool.tryAdd(tx, std::nullopt, &budget) == TransactionStatus::StaleAdmission);
+    BOOST_CHECK_EQUAL(pool.size(), 0U);
+    budget.headHash = head;
+    BOOST_CHECK(pool.tryAdd(tx, std::nullopt, &budget) == TransactionStatus::None);
+}
+
 // Executed transactions leave the per-sender count and the pending budget with remove(state):
 // a sender at the cap, whose first two transactions the chain has executed (account nonce 2),
 // pools the next one again and owes nothing for the executed pair. Every commit lane calls
@@ -893,8 +982,8 @@ BOOST_AUTO_TEST_CASE(pending_cost_includes_blob_gas_at_the_blob_fee_cap)
         u512{100000} * 7 + u512{2} * u512{protocol::BLOB_GAS_PER_BLOB} * 5);
 }
 
-// The budget is read before insertion's expiry cleanup runs, and a non-building node has no seal
-// to clean up either: an expired transaction must not keep reserving the sender's balance.
+// Expired transactions are removed before both the validator's early budget check and the
+// pool's atomic reservation, so they cannot keep reserving the sender's balance.
 BOOST_AUTO_TEST_CASE(pending_cost_ignores_expired_transactions)
 {
     MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1, .txLifetimeMs = 60 * 1000}};

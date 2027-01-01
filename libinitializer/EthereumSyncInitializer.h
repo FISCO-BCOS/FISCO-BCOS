@@ -146,11 +146,11 @@ public:
         if (m_memPool && m_gossipValidator && m_nodeConfig->ethereumTxGossipEnabled())
         {
             TxGossipService::ValidateFn validate =
-                [validator = m_gossipValidator](
-                    protocol::Transaction& tx) -> task::Task<protocol::TransactionStatus> {
+                [validator = m_gossipValidator](protocol::Transaction& tx,
+                    txpool::AdmissionBudget& budget) -> task::Task<protocol::TransactionStatus> {
                 co_return co_await validator->verify(tx,
                     txvalidator::AdmissionContext::PoolAdmission,
-                    txvalidator::SignaturePolicy::Required);
+                    txvalidator::SignaturePolicy::Required, &budget);
             };
             m_txGossip = std::make_shared<TxGossipService>(*m_memPool, std::move(validate));
         }

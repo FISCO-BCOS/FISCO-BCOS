@@ -13,8 +13,11 @@
 #include <bcos-utilities/Common.h>
 #include <boost/test/unit_test.hpp>
 #include <algorithm>
+#include <chrono>
+#include <future>
 #include <iterator>
 #include <ranges>
+#include <thread>
 #include <unordered_map>
 
 using namespace bcos;
@@ -103,6 +106,19 @@ struct MapStateStorage
     }
 
     task::Task<bool> existsOne(StateKey key) { co_return co_await existsOne(StateKeyView{key}); }
+};
+
+struct BlockingNonceState : MapStateStorage
+{
+    std::promise<void> entered;
+    std::promise<void> release;
+
+    task::Task<std::optional<Value>> readOne(StateKeyView key)
+    {
+        entered.set_value();
+        release.get_future().wait();
+        co_return co_await MapStateStorage::readOne(key);
+    }
 };
 
 static_assert(mempool::MemPool<MemPoolImpl, MapStateStorage>);
@@ -205,6 +221,28 @@ BOOST_AUTO_TEST_CASE(seal_single_sender_contiguous)
     // seal() is read-only: it must not create or advance the account nonce in `state`.
     auto nonce = readNonce(state, sender);
     BOOST_CHECK(!nonce.has_value());
+}
+
+BOOST_AUTO_TEST_CASE(seal_does_not_hold_the_pool_lock_during_state_reads)
+{
+    MemPoolImpl pool;
+    std::string sender("aaaaaaaaaaaaaaaaaaaa", 20);
+    pool.add(std::vector{makeTx(sender, 0)});
+    BlockingNonceState state;
+    std::vector<protocol::Transaction::Ptr> sealed;
+    auto sealing = std::async(
+        std::launch::async, [&] { pool.seal(kTxGas, state, std::back_inserter(sealed)); });
+    state.entered.get_future().wait();
+
+    std::string other("bbbbbbbbbbbbbbbbbbbb", 20);
+    auto admission = std::async(std::launch::async, [&] { return pool.tryAdd(makeTx(other, 0)); });
+    auto const admittedWhileBlocked =
+        admission.wait_for(std::chrono::milliseconds{100}) == std::future_status::ready;
+    state.release.set_value();
+    sealing.wait();
+    BOOST_CHECK(admittedWhileBlocked);
+    BOOST_CHECK(admission.get() == TransactionStatus::None);
+    BOOST_REQUIRE_EQUAL(sealed.size(), 1U);
 }
 
 BOOST_AUTO_TEST_CASE(seal_limit_within_single_sender)

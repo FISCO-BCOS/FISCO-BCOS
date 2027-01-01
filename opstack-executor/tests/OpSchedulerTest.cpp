@@ -1094,6 +1094,9 @@ BOOST_AUTO_TEST_CASE(CommitPersistsSevenLedgerTables)
     BOOST_CHECK_EQUAL(committed.number, header->number());
     BOOST_CHECK_EQUAL(committed.finalizedNumber, committed.number);
     BOOST_CHECK_EQUAL(committed.hash.hex(), expectedBlockHash.hex());
+    auto const canonicalHash = f.scheduler->canonicalHeadHash();
+    BOOST_REQUIRE(canonicalHash);
+    BOOST_CHECK_EQUAL(canonicalHash->hex(), expectedBlockHash.hex());
     auto const viewHash = bcos::task::syncWait(
         bcos::ledger::getBlockHash(committed.view, committed.number, bcos::ledger::fromStorage));
     BOOST_REQUIRE(viewHash);
