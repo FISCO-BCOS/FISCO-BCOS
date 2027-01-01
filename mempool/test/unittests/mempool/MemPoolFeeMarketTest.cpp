@@ -16,6 +16,7 @@
 #include <boost/test/unit_test.hpp>
 #include <future>
 #include <iterator>
+#include <thread>
 #include <unordered_map>
 
 using namespace bcos;
@@ -598,18 +599,19 @@ BOOST_AUTO_TEST_CASE(replacement_moves_to_the_back_of_the_expiry_sequence)
     // A re-bid slot must not shield older transactions from lifetime eviction: the
     // sequenced index is walked as a prefix of import times, so a replacement has to land
     // at its back instead of keeping the replaced transaction's early slot.
-    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1, .txLifetimeMs = 60 * 1000}};
+    int64_t now = static_cast<int64_t>(utcTime());
+    MemPoolImpl pool{MemPoolConfig{
+        .chainKind = ChainKind::L1, .txLifetimeMs = 60 * 1000, .clock = [&now] { return now; }}};
     std::string senderA("SSSSSSSSSSSSSSSSSSSS", 20);
     std::string senderB("TTTTTTTTTTTTTTTTTTTT", 20);
     auto a0 = makeFeeTx(senderA, 0, 100, 200);
     auto b0 = makeFeeTx(senderB, 0, 100, 200);
     BOOST_CHECK(pool.tryAdd(a0) == TransactionStatus::None);
     BOOST_CHECK(pool.tryAdd(b0) == TransactionStatus::None);
-    // Re-bid A0 while both are fresh; it sat in front of B0 in arrival order.
+    now += 9 * 60 * 1000;
     auto a0Bumped = makeFeeTx(senderA, 0, 110, 220);
     BOOST_CHECK(pool.tryAdd(a0Bumped) == TransactionStatus::None);
-    // Time passes for B0 only (the import time lives on the transaction object).
-    b0->setImportTime(static_cast<int64_t>(utcTime()) - 10 * 60 * 1000);
+    now += 60 * 1000;
 
     FeeMarketStateStorage state{};
     std::vector<protocol::Transaction::Ptr> out;
@@ -709,13 +711,17 @@ BOOST_AUTO_TEST_CASE(capacity_eviction_does_not_publish_a_pending_admission)
 
 BOOST_AUTO_TEST_CASE(lifetime_evicts_expired_transactions_on_seal)
 {
-    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1, .txLifetimeMs = 60 * 1000}};
+    int64_t now = static_cast<int64_t>(utcTime());
+    MemPoolImpl pool{MemPoolConfig{
+        .chainKind = ChainKind::L1, .txLifetimeMs = 60 * 1000, .clock = [&now] { return now; }}};
     std::string senderA("OOOOOOOOOOOOOOOOOOOO", 20);
     std::string senderB("PPPPPPPPPPPPPPPPPPPP", 20);
     auto stale = makeFeeTx(senderA, 0, 100, 100);
-    stale->setImportTime(static_cast<int64_t>(utcTime()) - 10 * 60 * 1000);
     auto fresh = makeFeeTx(senderB, 0, 1, 100);
-    pool.add(std::vector{stale, fresh});
+    pool.add(std::vector{stale});
+    now += 9 * 60 * 1000;
+    pool.add(std::vector{fresh});
+    now += 60 * 1000;
 
     FeeMarketStateStorage state{};
     std::vector<protocol::Transaction::Ptr> out;
@@ -725,6 +731,27 @@ BOOST_AUTO_TEST_CASE(lifetime_evicts_expired_transactions_on_seal)
     BOOST_CHECK_EQUAL(out[0]->hash(), fresh->hash());
     auto fetched = pool.get(std::vector{stale->hash()});
     BOOST_CHECK(!fetched[0]);
+}
+
+BOOST_AUTO_TEST_CASE(background_cleanup_expires_without_new_admissions)
+{
+    int64_t now = static_cast<int64_t>(utcTime());
+    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1,
+        .txLifetimeMs = 50,
+        .clock = [&now] { return now; },
+        .cleanupIntervalMs = 2,
+        .statsIntervalMs = 0}};
+    BOOST_REQUIRE(
+        pool.tryAdd(makeFeeTx("QQQQQQQQQQQQQQQQQQQQ", 0, 100, 100)) == TransactionStatus::None);
+    now += 100;
+    pool.startCleanup();
+    for (int i = 0; i < 200 && pool.size() != 0; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    pool.stopCleanup();
+    BOOST_CHECK_EQUAL(pool.size(), 0U);
+    BOOST_CHECK_EQUAL(pool.stats().expiredTransactions, 1U);
 }
 
 // Gas budget on the fee-market seal: with room for two transfers, the two best sender heads
@@ -986,13 +1013,16 @@ BOOST_AUTO_TEST_CASE(pending_cost_includes_blob_gas_at_the_blob_fee_cap)
 // pool's atomic reservation, so they cannot keep reserving the sender's balance.
 BOOST_AUTO_TEST_CASE(pending_cost_ignores_expired_transactions)
 {
-    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1, .txLifetimeMs = 60 * 1000}};
+    int64_t now = static_cast<int64_t>(utcTime());
+    MemPoolImpl pool{MemPoolConfig{
+        .chainKind = ChainKind::L1, .txLifetimeMs = 60 * 1000, .clock = [&now] { return now; }}};
     std::string sender("EEEEEEEEEEEEEEEEEEEE", 20);
     auto stale = makeFeeTx(sender, 5, 1, 200);
     auto fresh = makeFeeTx(sender, 0, 1, 100);
-    pool.add(std::vector{stale, fresh});
-    // Both were live at insertion; the older one's lifetime runs out while it waits on the gap.
-    stale->setImportTime(static_cast<int64_t>(utcTime()) - 10 * 60 * 1000);
+    pool.add(std::vector{stale});
+    now += 9 * 60 * 1000;
+    pool.add(std::vector{fresh});
+    now += 60 * 1000;
 
     BOOST_CHECK_EQUAL(
         pool.pendingCost(sender, {}, protocol::CostBasis::MaxCost), u512{kFeeTxGas} * 100);
@@ -1078,16 +1108,19 @@ BOOST_AUTO_TEST_CASE(sidecar_dropped_with_its_transaction)
 
 BOOST_AUTO_TEST_CASE(sidecar_dropped_on_expiry)
 {
-    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1, .txLifetimeMs = 60 * 1000}};
+    int64_t now = static_cast<int64_t>(utcTime());
+    MemPoolImpl pool{MemPoolConfig{
+        .chainKind = ChainKind::L1, .txLifetimeMs = 60 * 1000, .clock = [&now] { return now; }}};
     std::string sender("sdSdSdSdSdSdSdSdSdSd", 20);
     auto stale = makeBlobTx(sender, 0, 1);
     auto const staleHash = stale->hash();
-    stale->setImportTime(static_cast<int64_t>(utcTime()) - 10 * 60 * 1000);
     BOOST_CHECK(pool.tryAdd(std::move(stale), makeSidecar(1)) == TransactionStatus::None);
 
-    // A second admission runs the expiry eviction and takes the sidecar down with the tx.
+    now += 9 * 60 * 1000;
     std::string senderB("seSeSeSeSeSeSeSeSeSe", 20);
     BOOST_CHECK(pool.tryAdd(makeFeeTx(senderB, 0, 1, 100)) == TransactionStatus::None);
+    now += 60 * 1000;
+    BOOST_CHECK(pool.tryAdd(makeFeeTx(senderB, 1, 1, 100)) == TransactionStatus::None);
     BOOST_CHECK(!pool.blobSidecar(staleHash).has_value());
 }
 
@@ -1166,12 +1199,15 @@ BOOST_AUTO_TEST_CASE(op_mempool_enforces_capacity_sender_limit_and_lifetime)
     BOOST_CHECK(fetched[2]);
     BOOST_CHECK(fetched[3]);
 
-    MemPoolImpl expiryPool{MemPoolConfig{.chainKind = ChainKind::Op, .txLifetimeMs = 60'000}};
+    int64_t now = static_cast<int64_t>(utcTime());
+    MemPoolImpl expiryPool{MemPoolConfig{
+        .chainKind = ChainKind::Op, .txLifetimeMs = 60'000, .clock = [&now] { return now; }}};
     auto stale = makeFeeTx(senderC, 0, 100, 100);
-    stale->setImportTime(static_cast<int64_t>(utcTime()) - 10 * 60 * 1000);
     auto fresh = makeFeeTx(senderB, 0, 1, 100);
     BOOST_CHECK(expiryPool.tryAdd(stale) == TransactionStatus::None);
+    now += 9 * 60 * 1000;
     BOOST_CHECK(expiryPool.tryAdd(fresh) == TransactionStatus::None);
+    now += 60 * 1000;
     FeeMarketStateStorage state{};
     std::vector<protocol::Transaction::Ptr> sealed;
     expiryPool.seal(100 * kFeeTxGas, state, std::back_inserter(sealed));

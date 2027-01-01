@@ -110,8 +110,11 @@ public:
     static constexpr size_t c_rawCacheMaxEntries = 1024;
     static constexpr size_t c_rawCacheMaxBytes = 128ull << 20;
 
-    TxGossipService(bcos::txpool::MemPoolImpl& memPool, ValidateFn validate)
-      : m_memPool(memPool), m_validate(std::move(validate))
+    TxGossipService(bcos::txpool::MemPoolImpl& memPool, ValidateFn validate,
+        std::chrono::milliseconds fetchRetryInterval = std::chrono::milliseconds{5000})
+      : m_memPool(memPool),
+        m_validate(std::move(validate)),
+        m_fetchRetryInterval(fetchRetryInterval)
     {}
 
     ~TxGossipService() { stop(); }
@@ -185,25 +188,7 @@ public:
     void announceLocalTransaction(
         crypto::HashType const& txHash, uint8_t type, uint64_t size, bcos::bytes envelope)
     {
-        cacheRaw(txHash, std::move(envelope));
-        devp2p::eth::NewPooledTransactionHashesMessage announce{
-            .types = {static_cast<bcos::byte>(type)}, .sizes = {size}, .hashes = {txHash}};
-        auto payload = devp2p::eth::encodeNewPooledTransactionHashes(announce);
-        std::shared_lock lock(m_peersMutex);
-        for (auto const& peer : m_peers)
-        {
-            try
-            {
-                peer->send(
-                    devp2p::eth::frameId(devp2p::eth::msg::NewPooledTransactionHashes), payload);
-            }
-            catch (std::exception const& e)
-            {
-                INITIALIZER_LOG(WARNING)
-                    << LOG_DESC("TxGossip: announce to peer failed")
-                    << LOG_KV("peer", peer->describe) << LOG_KV("error", e.what());
-            }
-        }
+        announceTransaction(txHash, type, size, std::move(envelope), nullptr);
     }
 
     /// The pump's per-frame entry (also the test seam): decode and dispatch one inbound
@@ -342,20 +327,51 @@ public:
     }
 
 private:
-    /// True when the hash was already in the seen LRU (inserts it otherwise). The LRU
-    /// bounds re-requests: a hash is asked for once per capacity window no matter how
-    /// many peers re-announce it.
+    void announceTransaction(crypto::HashType const& txHash, uint8_t type, uint64_t size,
+        bcos::bytes envelope, PeerState const* excludedPeer)
+    {
+        cacheRaw(txHash, std::move(envelope));
+        devp2p::eth::NewPooledTransactionHashesMessage announce{
+            .types = {static_cast<bcos::byte>(type)}, .sizes = {size}, .hashes = {txHash}};
+        auto payload = devp2p::eth::encodeNewPooledTransactionHashes(announce);
+        std::shared_lock lock(m_peersMutex);
+        for (auto const& peer : m_peers)
+        {
+            if (peer.get() == excludedPeer)
+            {
+                continue;
+            }
+            try
+            {
+                peer->send(
+                    devp2p::eth::frameId(devp2p::eth::msg::NewPooledTransactionHashes), payload);
+            }
+            catch (std::exception const& e)
+            {
+                INITIALIZER_LOG(WARNING)
+                    << LOG_DESC("TxGossip: announce to peer failed")
+                    << LOG_KV("peer", peer->describe) << LOG_KV("error", e.what());
+            }
+        }
+    }
+
     bool markSeen(crypto::HashType const& hash)
     {
+        auto const now = std::chrono::steady_clock::now();
         std::unique_lock lock(m_seenMutex);
-        if (!m_seenSet.insert(hash).second)
+        if (auto it = m_seenTimes.find(hash);
+            it != m_seenTimes.end() && now - it->second < m_fetchRetryInterval)
         {
             return true;
         }
-        m_seenOrder.push_back(hash);
+        if (!m_seenTimes.contains(hash))
+        {
+            m_seenOrder.push_back(hash);
+        }
+        m_seenTimes[hash] = now;
         if (m_seenOrder.size() > c_seenHashCapacity)
         {
-            m_seenSet.erase(m_seenOrder.front());
+            m_seenTimes.erase(m_seenOrder.front());
             m_seenOrder.pop_front();
         }
         return false;
@@ -578,7 +594,8 @@ private:
             }
             break;
         }
-        cacheRaw(txHash, bcos::bytes(raw.data(), raw.data() + raw.size()));
+        announceTransaction(txHash, static_cast<uint8_t>(web3Tx.type), raw.size(),
+            bcos::bytes(raw.data(), raw.data() + raw.size()), &peer);
         INITIALIZER_LOG(DEBUG) << LOG_DESC("TxGossip: transaction admitted from gossip")
                                << LOG_KV("txHash", txHash.abridged())
                                << LOG_KV("peer", peer.describe);
@@ -688,8 +705,9 @@ private:
     std::vector<std::shared_ptr<PeerState>> m_peers;
 
     std::mutex m_seenMutex;
-    std::unordered_set<crypto::HashType> m_seenSet;
+    std::unordered_map<crypto::HashType, std::chrono::steady_clock::time_point> m_seenTimes;
     std::deque<crypto::HashType> m_seenOrder;
+    std::chrono::milliseconds m_fetchRetryInterval;
 
     std::mutex m_rawCacheMutex;
     std::unordered_map<crypto::HashType, bcos::bytes> m_rawCache;
