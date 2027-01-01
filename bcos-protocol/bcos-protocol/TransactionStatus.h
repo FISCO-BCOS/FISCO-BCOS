@@ -102,6 +102,8 @@ enum class TransactionStatus : int32_t
     /// does not bump every required fee cap, or changes between blob and non-blob form
     /// (geth's ErrReplaceUnderpriced, "replacement transaction underpriced").
     ReplacementUnderpriced = 10027,
+    /// The chain head changed between state validation and the pool's atomic insertion check.
+    StaleAdmission = 10028,
 };
 
 inline std::ostream& operator<<(std::ostream& _out, bcos::protocol::TransactionStatus const& _er)
@@ -254,6 +256,9 @@ inline std::ostream& operator<<(std::ostream& _out, bcos::protocol::TransactionS
         break;
     case TransactionStatus::ReplacementUnderpriced:
         _out << "ReplacementUnderpriced";
+        break;
+    case TransactionStatus::StaleAdmission:
+        _out << "StaleAdmission";
         break;
     case TransactionStatus::AlreadyInTxPoolAndAccept:
         _out << "AlreadyInTxPoolAndAccept";

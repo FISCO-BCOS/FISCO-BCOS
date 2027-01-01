@@ -67,8 +67,8 @@ public:
     /// The one admission judgement, injected so tests can stub it. Production wraps
     /// TxValidator::verify(tx, PoolAdmission, SignaturePolicy::Required) — which also
     /// recovers the sender and clears the taint MemPoolImpl::tryAdd refuses.
-    using ValidateFn =
-        std::function<task::Task<protocol::TransactionStatus>(protocol::Transaction&)>;
+    using ValidateFn = std::function<task::Task<protocol::TransactionStatus>(
+        protocol::Transaction&, txpool::AdmissionBudget&)>;
     /// One outbound frame. Production binds the session under its send mutex; tests a
     /// capture lambda. May THROW on I/O failure — callers treat that as a dead peer.
     using SendFn = std::function<void(uint16_t frameId, bcos::bytes payload)>;
@@ -538,36 +538,45 @@ private:
         auto tx = std::make_shared<bcostars::protocol::TransactionImpl>(
             [moved = web3Tx.takeToTarsTransaction()]() mutable { return &moved; });
         tx->mutableInner().extraTransactionHash.assign(txHash.begin(), txHash.end());
-        protocol::TransactionStatus status;
-        try
+        for (int attempt = 0;; ++attempt)
         {
-            status = task::syncWait(m_validate(*tx));
-        }
-        catch (std::exception const& e)
-        {
-            // verify() throws when the data it needs cannot be read — a node fault, not a
-            // verdict on the transaction (same split as eth_sendRawTransaction).
-            INITIALIZER_LOG(WARNING)
-                << LOG_DESC("TxGossip: admission could not be decided")
-                << LOG_KV("txHash", txHash.abridged()) << LOG_KV("error", e.what());
-            return false;
-        }
-        if (status != protocol::TransactionStatus::None)
-        {
-            return countDrop(peer, "admission refused: " + std::string(protocol::toString(status)));
-        }
-        try
-        {
-            if (auto const taken = m_memPool.tryAdd(std::move(tx), std::move(sidecar));
-                taken != protocol::TransactionStatus::None &&
-                taken != protocol::TransactionStatus::AlreadyInTxPool)
+            txpool::AdmissionBudget budget;
+            protocol::TransactionStatus status;
+            try
             {
-                return countDrop(peer, "pool refused: " + std::string(protocol::toString(taken)));
+                status = task::syncWait(m_validate(*tx, budget));
             }
-        }
-        catch (std::exception const& e)
-        {
-            return countDrop(peer, std::string("pool admission fault: ") + e.what());
+            catch (std::exception const& e)
+            {
+                INITIALIZER_LOG(WARNING)
+                    << LOG_DESC("TxGossip: admission could not be decided")
+                    << LOG_KV("txHash", txHash.abridged()) << LOG_KV("error", e.what());
+                return false;
+            }
+            if (status != protocol::TransactionStatus::None)
+            {
+                return countDrop(
+                    peer, "admission refused: " + std::string(protocol::toString(status)));
+            }
+            try
+            {
+                auto const taken = m_memPool.tryAdd(tx, sidecar, &budget);
+                if (taken == protocol::TransactionStatus::StaleAdmission && attempt == 0)
+                {
+                    continue;
+                }
+                if (taken != protocol::TransactionStatus::None &&
+                    taken != protocol::TransactionStatus::AlreadyInTxPool)
+                {
+                    return countDrop(
+                        peer, "pool refused: " + std::string(protocol::toString(taken)));
+                }
+            }
+            catch (std::exception const& e)
+            {
+                return countDrop(peer, std::string("pool admission fault: ") + e.what());
+            }
+            break;
         }
         cacheRaw(txHash, bcos::bytes(raw.data(), raw.data() + raw.size()));
         INITIALIZER_LOG(DEBUG) << LOG_DESC("TxGossip: transaction admitted from gossip")

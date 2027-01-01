@@ -372,10 +372,31 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
     memPoolConfig.capacity = m_nodeConfig->ethereumMempoolCapacity();
     memPoolConfig.txLifetimeMs = m_nodeConfig->ethereumMempoolTxLifetimeMinutes() * 60 * 1000;
     memPoolConfig.maxTxsPerSender = m_nodeConfig->ethereumMempoolMaxTxsPerSender();
+    memPoolConfig.maxPendingTxsPerSender = m_nodeConfig->ethereumMempoolMaxPendingTxsPerSender();
+    memPoolConfig.maxQueuedTxsPerSender = m_nodeConfig->ethereumMempoolMaxQueuedTxsPerSender();
     memPoolConfig.maxTransactionBytes = m_nodeConfig->ethereumMempoolMaxTransactionBytes();
     memPoolConfig.maxTotalTransactionBytes =
         m_nodeConfig->ethereumMempoolMaxTotalTransactionBytes();
     memPoolConfig.maxTotalBlobBytes = m_nodeConfig->ethereumMempoolMaxTotalBlobBytes();
+    if (!bcos::ledger::isOpLaneVersion(m_executorVersion))
+    {
+        memPoolConfig.headHash = [state = m_ledgerConfigState] { return state->get()->hash(); };
+    }
+    else
+    {
+        using OpDelegate = bcos::executor_v1::opstack::OpScheduler<GlobalStateStorage>;
+        memPoolConfig.headHash =
+            [scheduler = std::weak_ptr{std::static_pointer_cast<OpDelegate>(m_opScheduler)}] {
+                if (auto delegate = scheduler.lock())
+                {
+                    if (auto hash = delegate->canonicalHeadHash())
+                    {
+                        return *hash;
+                    }
+                }
+                return crypto::HashType{};
+            };
+    }
     if (m_executorVersion == bcos::ledger::ETHEREUM_EXECUTOR_VERSION)
     {
         memPoolConfig.chainKind = bcos::txpool::ChainKind::L1;

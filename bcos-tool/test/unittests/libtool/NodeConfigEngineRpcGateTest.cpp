@@ -107,6 +107,28 @@ BOOST_AUTO_TEST_CASE(ethereumMempoolMaxTxsPerSender)
     }
 }
 
+BOOST_AUTO_TEST_CASE(ethereumMempoolPendingAndQueuedLimits)
+{
+    LoaderProbe defaults;
+    defaults.loadEthereumConfig(fromIni("[ethereum]\n"));
+    BOOST_CHECK_EQUAL(defaults.ethereumMempoolMaxPendingTxsPerSender(), 16);
+    BOOST_CHECK_EQUAL(defaults.ethereumMempoolMaxQueuedTxsPerSender(), 64);
+
+    LoaderProbe custom;
+    custom.loadEthereumConfig(
+        fromIni("[ethereum]\nmempool_max_pending_txs_per_sender=2\n"
+                "mempool_max_queued_txs_per_sender=3\n"));
+    BOOST_CHECK_EQUAL(custom.ethereumMempoolMaxPendingTxsPerSender(), 2);
+    BOOST_CHECK_EQUAL(custom.ethereumMempoolMaxQueuedTxsPerSender(), 3);
+
+    LoaderProbe invalid;
+    BOOST_CHECK_EXCEPTION(
+        invalid.loadEthereumConfig(fromIni("[ethereum]\nmempool_max_queued_txs_per_sender=-1\n")),
+        InvalidConfig, [](InvalidConfig const& e) {
+            return errinfoContains(e, "mempool_max_queued_txs_per_sender must be in [0, 10000000]");
+        });
+}
+
 BOOST_AUTO_TEST_CASE(ethereumMempoolByteLimits)
 {
     LoaderProbe defaults;

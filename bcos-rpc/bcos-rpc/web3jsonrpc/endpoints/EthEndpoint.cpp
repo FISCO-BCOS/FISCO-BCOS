@@ -1432,37 +1432,47 @@ task::Task<void> EthEndpoint::sendRawTransaction(const Json::Value& request, Jso
         // Required, always: this transaction was built directly above, so m_tainted is still
         // true and no signature has been verified. tryAdd refuses a tainted transaction, and
         // the Signature check is what clears it.
-        auto status = protocol::TransactionStatus::None;
-        try
+        for (int attempt = 0;; ++attempt)
         {
-            status = co_await validator->verify(
-                *tx, m_nodeService->admissionContext(), txvalidator::SignaturePolicy::Required);
-        }
-        catch (...)
-        {
-            // verify() throws, by contract, when the data it needs cannot be read
-            // (TxValidator.h). A storage fault is the node's fault, not a verdict on the
-            // transaction, and its diagnostic is for the log: the client gets the same answer
-            // the txpool branch gives, where verifyAndSubmitTransaction catches this and
-            // refuses with Unknown.
-            WEB3_LOG(ERROR) << LOG_DESC("sendRawTransaction: admission could not be decided")
-                            << LOG_KV("txHash", encodeTxHash.hexPrefixed())
-                            << LOG_KV("reason", boost::current_exception_diagnostic_information());
-            BOOST_THROW_EXCEPTION(admissionError(protocol::TransactionStatus::Unknown));
-        }
-        if (status != protocol::TransactionStatus::None)
-        {
-            BOOST_THROW_EXCEPTION(admissionError(status));
-        }
-        // tryAdd, not add: add() returns void and ends four different ways without saying so,
-        // and this method answers with a transaction hash as soon as it returns. It is also
-        // what reserves the (sender, nonce) pair -- checking first and adding second would let
-        // two concurrent submissions through the gap between the two calls. The blob sidecar
-        // (when this is a wrapper blob transaction) registers atomically with the admission.
-        if (auto const taken = memPool->tryAdd(std::move(tx), std::move(blobSidecar));
-            taken != protocol::TransactionStatus::None)
-        {
-            BOOST_THROW_EXCEPTION(admissionError(taken));
+            txpool::AdmissionBudget budget;
+            auto status = protocol::TransactionStatus::None;
+            try
+            {
+                status = co_await validator->verify(*tx, m_nodeService->admissionContext(),
+                    txvalidator::SignaturePolicy::Required, &budget);
+            }
+            catch (...)
+            {
+                // verify() throws, by contract, when the data it needs cannot be read
+                // (TxValidator.h). A storage fault is the node's fault, not a verdict on the
+                // transaction, and its diagnostic is for the log: the client gets the same answer
+                // the txpool branch gives, where verifyAndSubmitTransaction catches this and
+                // refuses with Unknown.
+                WEB3_LOG(ERROR) << LOG_DESC("sendRawTransaction: admission could not be decided")
+                                << LOG_KV("txHash", encodeTxHash.hexPrefixed())
+                                << LOG_KV(
+                                       "reason", boost::current_exception_diagnostic_information());
+                BOOST_THROW_EXCEPTION(admissionError(protocol::TransactionStatus::Unknown));
+            }
+            if (status != protocol::TransactionStatus::None)
+            {
+                BOOST_THROW_EXCEPTION(admissionError(status));
+            }
+            // tryAdd, not add: add() returns void and ends four different ways without saying so,
+            // and this method answers with a transaction hash as soon as it returns. It is also
+            // what reserves the (sender, nonce) pair -- checking first and adding second would let
+            // two concurrent submissions through the gap between the two calls. The blob sidecar
+            // (when this is a wrapper blob transaction) registers atomically with the admission.
+            auto const taken = memPool->tryAdd(tx, blobSidecar, &budget);
+            if (taken == protocol::TransactionStatus::StaleAdmission && attempt == 0)
+            {
+                continue;
+            }
+            if (taken != protocol::TransactionStatus::None)
+            {
+                BOOST_THROW_EXCEPTION(admissionError(taken));
+            }
+            break;
         }
         // EL-mode transaction gossip ([ethereum] tx_gossip): announce the freshly admitted
         // transaction to the devp2p peers. Best-effort by design — the announcement must

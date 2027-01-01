@@ -957,8 +957,8 @@ task::Task<std::optional<AccountState>> TxValidator::readAccountState(std::strin
     co_return state;
 }
 
-task::Task<TransactionStatus> TxValidator::verify(
-    Transaction& tx, AdmissionContext context, SignaturePolicy policy)
+task::Task<TransactionStatus> TxValidator::verify(Transaction& tx, AdmissionContext context,
+    SignaturePolicy policy, txpool::AdmissionBudget* budget)
 {
     // A transaction already marked invalid failed normalization or signature recovery upstream
     // (TransactionSync's catch block is the only non-test setInvalid(true) caller), so its
@@ -1045,6 +1045,16 @@ task::Task<TransactionStatus> TxValidator::verify(
                 pendingCost =
                     (*pendingCostFn)(tx.sender(), tx.nonce(), costBasisOf(chain), fromNonce);
             }
+        }
+        if (budget && state.sender && (checks & (Check::Balance | Check::L1Cost)) != Check::None)
+        {
+            budget->enabled = true;
+            budget->balance = state.sender->balance;
+            budget->basis = costBasisOf(chain);
+            budget->additionalCost = state.rollupCost.value_or(0);
+            budget->senderNonce = state.sender->nonce.value_or(0);
+            budget->fromNonce = chain.opLane && chainState ? state.sender->nonce : std::nullopt;
+            budget->headHash = chain.config->hash();
         }
         const StateInputs inputs{.tx = tx,
             .kind = kind,

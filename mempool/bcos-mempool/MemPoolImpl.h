@@ -6,6 +6,7 @@
 #include "bcos-framework/ledger/EVMAccount.h"
 #include "bcos-framework/storage2/Storage.h"
 #include "bcos-framework/transaction-executor/StateKey.h"
+#include "bcos-framework/txpool/AdmissionBudget.h"
 #include "bcos-protocol/TransactionStatus.h"
 #include "bcos-task/Wait.h"
 #include "bcos-utilities/Common.h"
@@ -118,6 +119,9 @@ struct MemPoolConfig
     /// which has no per-account cap on executable transactions (AccountSlots 16 is a
     /// guaranteed minimum under global pressure; AccountQueue 64 bounds gapped ones only).
     std::size_t maxTxsPerSender = 0;
+    /// Executable and gapped transaction limits applied when admission supplies the chain nonce.
+    std::size_t maxPendingTxsPerSender = 0;
+    std::size_t maxQueuedTxsPerSender = 0;
     /// Byte limits for transaction payloads and blob sidecars; 0 = unlimited.
     std::size_t maxTransactionBytes = 0;
     std::size_t maxTotalTransactionBytes = 0;
@@ -130,6 +134,8 @@ struct MemPoolConfig
     /// while the node runs takes effect without a restart, and a chain still syncing
     /// behind wall-clock time is gated by the fork its head is actually on.
     std::function<uint64_t()> headTimestampSeconds{};
+    /// Canonical head used to reject validation results captured before a chain update.
+    std::function<crypto::HashType()> headHash{};
     protocol::BlobForkTimes blobForks{};
 };
 
@@ -275,7 +281,13 @@ private:
                 boost::multi_index::const_mem_fun<TransactionData, bcos::crypto::HashType,
                     &TransactionData::hash>>>>>;
 
+    struct SenderCosts
+    {
+        u512 maxCost = 0;
+        u512 value = 0;
+    };
     Transactions m_transactions;
+    std::unordered_map<std::string, SenderCosts> m_senderCosts;
     std::size_t m_transactionBytes = 0;
     std::size_t m_blobBytes = 0;
     /// EIP-4844 blob sidecars of pooled blob transactions, keyed by transaction hash (L1
@@ -338,7 +350,11 @@ private:
     /// transaction's sidecar dropped on a taken-nonce replacement), so the pool never
     /// observes a blob transaction without its sidecar.
     protocol::TransactionStatus insertLocked(protocol::Transaction::Ptr transaction,
-        OnTakenNonce onTakenNonce, std::optional<engine::BlobTxSidecar> sidecar);
+        OnTakenNonce onTakenNonce, std::optional<engine::BlobTxSidecar> sidecar,
+        AdmissionBudget const* budget);
+    bool senderQuotaExceededLocked(TransactionData const& candidate, u256 const& chainNonce);
+    u512 pendingCostLocked(std::string_view sender, std::string_view excludeNonce,
+        protocol::CostBasis basis, std::optional<u256> const& fromNonce);
 
     void eraseBlobSidecarLocked(crypto::HashType const& hash)
     {
@@ -359,12 +375,27 @@ private:
         }
     }
 
+    void registerTransactionCostsLocked(TransactionData const& data)
+    {
+        auto& costs = m_senderCosts[std::string(data.sender())];
+        costs.maxCost += protocol::maxCost(*data.m_transaction);
+        costs.value += data.m_transaction->value();
+    }
+
     template <class Index>
     auto eraseTransactionLocked(Index& index, typename Index::iterator it)
         -> decltype(index.erase(it))
     {
         eraseBlobSidecarLocked(it->hash());
         m_transactionBytes -= it->bodySize();
+        std::string const sender{it->sender()};
+        auto& costs = m_senderCosts.at(sender);
+        costs.maxCost -= protocol::maxCost(*it->m_transaction);
+        costs.value -= it->m_transaction->value();
+        if (m_transactions.get<2>().count(sender) == 1)
+        {
+            m_senderCosts.erase(sender);
+        }
         return index.erase(it);
     }
 
@@ -405,6 +436,34 @@ private:
             --tail;
             eraseTransactionLocked(nonceIndex, tail);
         }
+    }
+
+    std::vector<std::string> sendersSnapshot()
+    {
+        std::vector<std::string> senders;
+        std::unique_lock lock(m_mutex);
+        evictExpiredLocked();
+        auto const& senderIndex = m_transactions.get<2>();
+        for (auto const& data : senderIndex)
+        {
+            if (senders.empty() || senders.back() != data.sender())
+            {
+                senders.emplace_back(data.sender());
+            }
+        }
+        return senders;
+    }
+
+    static std::unordered_map<std::string, int64_t> readAccountNonces(
+        auto& state, std::vector<std::string> const& senders)
+    {
+        std::unordered_map<std::string, int64_t> nonces;
+        nonces.reserve(senders.size());
+        for (auto const& sender : senders)
+        {
+            nonces.emplace(sender, accountNonce(state, sender));
+        }
+        return nonces;
     }
 
     void add(protocol::Transaction::Ptr transaction);
@@ -509,8 +568,8 @@ public:
     /// through that gap both pass -- the TOCTOU FIB-51 removed from the other pool.
     ///
     /// @return None when the transaction is now in the pool; AlreadyInTxPool, NonceCheckFail,
-    /// ReplacementUnderpriced, SenderTxLimitExceeded, TxPoolIsFull or Malformed when it is not.
-    /// THROWS on a
+    /// ReplacementUnderpriced, SenderTxLimitExceeded, TxPoolIsFull, InsufficientFunds,
+    /// StaleAdmission or Malformed when it is not. THROWS on a
     /// null or tainted transaction, and on a blob transaction where the kind admits none: none
     /// of those is a verdict about an otherwise well-formed transaction -- they mean the caller
     /// skipped admission, so they must not be reportable as one of its statuses. On L1 a blob
@@ -518,9 +577,11 @@ public:
     ///
     /// A blob transaction's EIP-4844 sidecar (network-wrapper payload) is registered
     /// atomically with the admission: passing it separately would open a window in which a
-    /// seal could pick the transaction without its sidecar.
+    /// seal could pick the transaction without its sidecar. An enabled AdmissionBudget also
+    /// rechecks the sender's balance, quotas, and canonical head in the same critical section.
     protocol::TransactionStatus tryAdd(protocol::Transaction::Ptr transaction,
-        std::optional<engine::BlobTxSidecar> sidecar = std::nullopt);
+        std::optional<engine::BlobTxSidecar> sidecar = std::nullopt,
+        AdmissionBudget const* budget = nullptr);
 
     static constexpr size_t PENDING_ADMISSION_HISTORY_CAPACITY = 4096;
 
@@ -537,13 +598,10 @@ public:
     /// for. The pending balance budget: admission charges a new transaction
     /// against this on top of its own cost (geth's ValidateTransactionWithState +
     /// list.totalcost), so a sender cannot pool more than its balance funds.
-    /// Two differences from geth, both on the conservative side: every eligible pooled nonce counts
-    /// (geth sums the executable list only, so a transaction that fills a nonce gap here is
-    /// budgeted against the gapped ones already pooled), and the figure is read before
-    /// tryAdd() takes the lock, so two concurrent submissions from one sender can both pass
-    /// against the same figure and together exceed the budget (the surplus fails at
-    /// execution, as every pooled transaction did before the budget existed); folding the
-    /// check into insertLocked() is a follow-up.
+    /// Every eligible pooled nonce counts, including gapped transactions unlocked by a
+    /// gap-filling transaction. This method provides the validator's early rejection; tryAdd
+    /// repeats the reservation under the pool lock when its AdmissionBudget is supplied, so
+    /// concurrent submissions cannot overdraw the same balance snapshot.
     /// @p basis is the chain's cost basis (protocol::CostBasis): the full maxCost where gas is
     /// charged, the value alone on a free-gas chain -- the same basis admission charges the new
     /// transaction on. No default: the validator decides the basis once, callers forward it.
@@ -601,37 +659,18 @@ public:
         storage2::ReadWriteStorage<executor_v1::StateKeyView, executor_v1::StateValue> auto& state,
         std::output_iterator<protocol::Transaction::Ptr> auto out)
     {
+        auto const senders = sendersSnapshot();
+        auto const nonces = readAccountNonces(state, senders);
         int64_t gasLeft = gasLimit;
         std::unique_lock lock(m_mutex);
-        evictExpiredLocked();
         auto& senderNonceIndex = m_transactions.get<0>();
-        auto& senderIndex = m_transactions.get<2>();
-        // senderIndex is hashed_non_unique: a sender appears once per transaction, so the same
-        // sender is visited multiple times while iterating. Track the senders whose gapless
-        // prefix has already been sealed to avoid re-sealing the same transactions on the
-        // subsequent entries of that sender. (The legacy implementation achieved this by
-        // writing the advanced nonce back into `state`; keeping seal() read-only with respect
-        // to `state` requires the dedup to live here instead.)
-        std::unordered_set<std::string_view> sealedSenders;
-        for (const auto& data : senderIndex)
+        for (auto const& sender : senders)
         {
             if (gasLeft <= 0)
             {
                 break;
             }
-            auto sender = data.sender();
-            if (!sealedSenders.emplace(sender).second)
-            {
-                continue;
-            }
-            int64_t currentNonce = accountNonce(state, sender);
-            // seal() is read-only with respect to `state`: it only reads the sender's current
-            // nonce to pick the executable (gapless) prefix in nonce order, and never writes the
-            // advanced nonce back. The authoritative nonce advance happens during execution
-            // itself, so writing it here would cause the executor (evmone) to reject every
-            // just-sealed transaction with NONCE_TOO_LOW. This matches how geth's legacypool
-            // (in-memory noncer) and reth's best_transactions() select block transactions
-            // without touching state.
+            auto currentNonce = nonces.at(sender);
             for (auto nonceIt = senderNonceIndex.lower_bound(std::make_tuple(sender, currentNonce));
                 nonceIt != senderNonceIndex.end() && nonceIt->sender() == sender &&
                 nonceIt->nonce() == currentNonce;
@@ -641,7 +680,7 @@ public:
                     std::max<int64_t>(nonceIt->m_transaction->gasLimit(), c_minSealGas);
                 if (gas > gasLeft)
                 {
-                    break;  // this sender's run ends here; other senders may still fit
+                    break;
                 }
                 gasLeft -= gas;
                 ++currentNonce;
@@ -667,11 +706,11 @@ public:
         storage2::ReadWriteStorage<executor_v1::StateKeyView, executor_v1::StateValue> auto& state,
         std::output_iterator<protocol::Transaction::Ptr> auto out, u256 const& baseFee)
     {
+        auto const senders = sendersSnapshot();
+        auto const nonces = readAccountNonces(state, senders);
         int64_t gasLeft = gasLimit;
         std::unique_lock lock(m_mutex);
-        evictExpiredLocked();
         auto& senderNonceIndex = m_transactions.get<0>();
-        auto& senderIndex = m_transactions.get<2>();
 
         using SenderNonceIt = decltype(senderNonceIndex.begin());
         struct Cursor
@@ -697,18 +736,9 @@ public:
             return feeCapKey(transaction) >= baseFee;
         };
 
-        // senderIndex is hashed_non_unique: a sender appears once per transaction, so
-        // track the senders whose cursor is already on the heap (same dedup seal()
-        // documents for its prefix pass).
-        std::unordered_set<std::string_view> queuedSenders;
-        for (const auto& data : senderIndex)
+        for (auto const& sender : senders)
         {
-            auto sender = data.sender();
-            if (!queuedSenders.emplace(sender).second)
-            {
-                continue;
-            }
-            int64_t currentNonce = accountNonce(state, sender);
+            auto const currentNonce = nonces.at(sender);
             auto it = senderNonceIndex.lower_bound(std::make_tuple(sender, currentNonce));
             if (it != senderNonceIndex.end() && it->sender() == sender &&
                 it->nonce() == currentNonce && affordable(*it->m_transaction))
@@ -750,15 +780,13 @@ public:
 
     void remove(storage2::ReadableStorage<executor_v1::StateKeyView> auto& state)
     {
+        auto const senders = sendersSnapshot();
+        auto const nonces = readAccountNonces(state, senders);
         std::unique_lock lock(m_mutex);
-        auto& senderIndex = m_transactions.get<2>();
         auto& senderNonceIndex = m_transactions.get<0>();
-
-        for (auto it = senderIndex.begin(); it != senderIndex.end();)
+        for (auto const& sender : senders)
         {
-            auto sender = it->sender();
-            auto nextIt = senderIndex.equal_range(sender).second;
-            if (auto const nonce = accountNonce(state, sender); nonce > 0)
+            if (auto const nonce = nonces.at(sender); nonce > 0)
             {
                 auto start = senderNonceIndex.lower_bound(std::make_tuple(sender, 0));
                 auto end = senderNonceIndex.upper_bound(std::make_tuple(sender, nonce - 1));
@@ -767,8 +795,6 @@ public:
                     eraseIt = eraseTransactionLocked(senderNonceIndex, eraseIt);
                 }
             }
-
-            it = nextIt;
         }
     }
 

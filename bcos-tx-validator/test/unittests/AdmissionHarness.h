@@ -377,12 +377,13 @@ struct AdmitHarness
 
     TransactionStatus run(Transaction& tx,
         AdmissionContext context = AdmissionContext::PoolAdmission,
-        SignaturePolicy policy = SignaturePolicy::Required)
+        SignaturePolicy policy = SignaturePolicy::Required,
+        txpool::AdmissionBudget* budget = nullptr)
     {
         publishAccount();
         publishChainConfig();
         auto validator = make();
-        return task::syncWait(validator->verify(tx, context, policy));
+        return task::syncWait(validator->verify(tx, context, policy, budget));
     }
 };
 

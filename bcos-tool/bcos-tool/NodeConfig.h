@@ -379,6 +379,8 @@ public:
     // engine mempool holds at once; 0 = unlimited. Default 64 (geth has no such cap on
     // executable transactions; its AccountQueue bounds gapped ones at 64).
     size_t ethereumMempoolMaxTxsPerSender() const;
+    size_t ethereumMempoolMaxPendingTxsPerSender() const;
+    size_t ethereumMempoolMaxQueuedTxsPerSender() const;
     // Per-transaction, aggregate transaction-body, and aggregate blob-sidecar byte limits.
     size_t ethereumMempoolMaxTransactionBytes() const;
     size_t ethereumMempoolMaxTotalTransactionBytes() const;
@@ -729,6 +731,8 @@ private:
     size_t m_ethereumMempoolCapacity = 5120;
     std::int64_t m_ethereumMempoolTxLifetimeMinutes = 30;
     size_t m_ethereumMempoolMaxTxsPerSender = 64;
+    size_t m_ethereumMempoolMaxPendingTxsPerSender = 16;
+    size_t m_ethereumMempoolMaxQueuedTxsPerSender = 64;
     size_t m_ethereumMempoolMaxTransactionBytes = 128 * 1024;
     size_t m_ethereumMempoolMaxTotalTransactionBytes = 128 * 1024 * 1024;
     size_t m_ethereumMempoolMaxTotalBlobBytes = 1ULL << 30;
