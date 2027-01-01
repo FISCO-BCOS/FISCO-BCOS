@@ -248,8 +248,9 @@ BOOST_AUTO_TEST_CASE(ordinaryTransactionKeepsLegacyAllowanceBeforeCancun)
 {
     txpool::MemPoolImpl pool{
         txpool::MemPoolConfig{.chainKind = txpool::ChainKind::L1, .maxBlobsPerTransaction = 0}};
-    TxGossipService preCancunService(
-        pool, [this](protocol::Transaction& tx) -> task::Task<protocol::TransactionStatus> {
+    TxGossipService preCancunService(pool,
+        [this](protocol::Transaction& tx,
+            txpool::AdmissionBudget&) -> task::Task<protocol::TransactionStatus> {
             crypto::Secp256k1Crypto secp;
             tx.verify(*hashImpl, secp);
             co_return protocol::TransactionStatus::None;
