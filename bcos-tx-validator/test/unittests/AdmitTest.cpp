@@ -105,13 +105,39 @@ BOOST_AUTO_TEST_CASE(contractSenderIsRejected)
     BOOST_CHECK(harness.run(*tx) == TransactionStatus::SenderNoEOA);
 }
 
+BOOST_AUTO_TEST_CASE(contractSenderIsRejectedFromCommittedState)
+{
+    AdmitHarness harness;
+    harness.account.code = {0x60, 0x60, 0x60};
+    harness.pendingCost = 0;
+    auto tx = admitTx();
+    BOOST_CHECK(harness.run(*tx) == TransactionStatus::SenderNoEOA);
+}
+
 // ... but EIP-7702 delegated code still belongs to an EOA.
 BOOST_AUTO_TEST_CASE(delegatedSenderIsAccepted)
 {
     AdmitHarness harness;
-    harness.account.code = {0xef, 0x01, 0x00, 0xaa, 0xbb};
+    harness.account.code.assign(23, 0xaa);
+    harness.account.code[0] = 0xef;
+    harness.account.code[1] = 0x01;
+    harness.account.code[2] = 0x00;
     auto tx = admitTx();
     BOOST_CHECK(harness.run(*tx) == TransactionStatus::None);
+}
+
+BOOST_AUTO_TEST_CASE(invalidDelegationLengthsAreRejected)
+{
+    for (auto const size : {3, 22, 24})
+    {
+        AdmitHarness harness;
+        harness.account.code.assign(size, 0xaa);
+        harness.account.code[0] = 0xef;
+        harness.account.code[1] = 0x01;
+        harness.account.code[2] = 0x00;
+        auto tx = admitTx();
+        BOOST_CHECK(harness.run(*tx) == TransactionStatus::SenderNoEOA);
+    }
 }
 
 // EIP-2681.
@@ -729,6 +755,19 @@ BOOST_AUTO_TEST_CASE(blobTransactionAboveThePerTransactionBlobCapIsRejected)
         .maxFeePerBlobGas = 1,
         .blobVersionedHashes = h256s(7, h256("0x01" + std::string(62, '0')))});
     BOOST_CHECK(harness.run(*tx) == TransactionStatus::Malformed);
+}
+
+BOOST_AUTO_TEST_CASE(blobLimitFollowsTheActiveScheduleProvider)
+{
+    AdmitHarness harness;
+    std::size_t limit = 6;
+    harness.blobPolicy = {.allow = true, .maxBlobsPerTransactionFn = [&limit] { return limit; }};
+    auto tx = admitTx({.type = rpc::TransactionType::EIP4844,
+        .maxFeePerBlobGas = 1,
+        .blobVersionedHashes = h256s(7, h256("0x01" + std::string(62, '0')))});
+    BOOST_CHECK(harness.run(*tx) == TransactionStatus::Malformed);
+    limit = 7;
+    BOOST_CHECK(harness.run(*tx) == TransactionStatus::None);
 }
 
 // TypeByRevision on the Web3Blob kind: EIP-4844 is Cancun, and the harness chain is Prague by

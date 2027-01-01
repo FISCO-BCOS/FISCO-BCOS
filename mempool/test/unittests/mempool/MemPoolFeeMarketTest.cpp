@@ -149,19 +149,20 @@ static protocol::Transaction::Ptr makeFeeTx(
 /// The EIP-4844 signing preimage 0x03 || rlp([chainId, nonce, tip, feeCap, gas, to, value,
 /// data, accessList, maxFeePerBlobGas, blobVersionedHashes]) — a well-formed envelope so
 /// calculateHash()'s reassemble (decode + splice + keccak, no ecrecover) accepts it.
-static bcos::bytes makeBlobSigningPayload(std::size_t blobCount)
+static bcos::bytes makeBlobSigningPayload(std::size_t blobCount, uint64_t tipCap = 0,
+    uint64_t feeCap = 1000000000, uint64_t blobFeeCap = 1000000000, uint64_t nonce = 0)
 {
     bcos::bytes body;
-    bcos::codec::rlp::encode(body, static_cast<uint64_t>(1));           // chainId
-    bcos::codec::rlp::encode(body, static_cast<uint64_t>(0));           // nonce
-    bcos::codec::rlp::encode(body, static_cast<uint64_t>(0));           // maxPriorityFeePerGas
-    bcos::codec::rlp::encode(body, static_cast<uint64_t>(1000000000));  // maxFeePerGas
-    bcos::codec::rlp::encode(body, static_cast<uint64_t>(100000));      // gasLimit
+    bcos::codec::rlp::encode(body, static_cast<uint64_t>(1));  // chainId
+    bcos::codec::rlp::encode(body, nonce);
+    bcos::codec::rlp::encode(body, tipCap);
+    bcos::codec::rlp::encode(body, feeCap);
+    bcos::codec::rlp::encode(body, static_cast<uint64_t>(100000));  // gasLimit
     bcos::codec::rlp::encode(body, bcos::Address("1111111111111111111111111111111111111111"));
-    bcos::codec::rlp::encode(body, static_cast<uint64_t>(0));           // value
-    bcos::codec::rlp::encode(body, bcos::bytes{});                      // data
-    body.push_back(bcos::codec::rlp::LIST_HEAD_BASE);                   // empty accessList
-    bcos::codec::rlp::encode(body, static_cast<uint64_t>(1000000000));  // maxFeePerBlobGas
+    bcos::codec::rlp::encode(body, static_cast<uint64_t>(0));  // value
+    bcos::codec::rlp::encode(body, bcos::bytes{});             // data
+    body.push_back(bcos::codec::rlp::LIST_HEAD_BASE);          // empty accessList
+    bcos::codec::rlp::encode(body, blobFeeCap);
     bcos::bytes hashesBody;
     for (std::size_t i = 0; i < blobCount; ++i)
     {
@@ -180,13 +181,17 @@ static bcos::bytes makeBlobSigningPayload(std::size_t blobCount)
 }
 
 /// A type-3 (blob) Web3 transaction with @p blobCount versioned hashes.
-static protocol::Transaction::Ptr makeBlobTx(
-    std::string_view senderBytes, int64_t nonce, std::size_t blobCount)
+static protocol::Transaction::Ptr makeBlobTx(std::string_view senderBytes, int64_t nonce,
+    std::size_t blobCount, uint64_t tipCap = 0, uint64_t feeCap = 1000000000,
+    uint64_t blobFeeCap = 1000000000)
 {
     auto tx = std::make_shared<FeeMarketTransactionImpl>();
     tx->mutableInner().type = static_cast<int>(bcos::protocol::TransactionType::Web3Transaction);
     tx->mutableInner().data.to.assign(senderBytes.begin(), senderBytes.end());
-    auto const payload = makeBlobSigningPayload(blobCount);
+    tx->mutableInner().data.maxPriorityFeePerGas = toHexU256(u256(tipCap));
+    tx->mutableInner().data.maxFeePerGas = toHexU256(u256(feeCap));
+    tx->mutableInner().data.maxFeePerBlobGas = toHexU256(u256(blobFeeCap));
+    auto const payload = makeBlobSigningPayload(blobCount, tipCap, feeCap, blobFeeCap, nonce);
     tx->mutableInner().extraTransactionBytes.assign(payload.begin(), payload.end());
     // A 65-byte r||s||yParity signature; validity is irrelevant here (no ecrecover on this
     // path), but reassembleWeb3RawTransaction requires the wire length.
@@ -404,6 +409,85 @@ BOOST_AUTO_TEST_CASE(l1_replacement_checks_both_caps)
     BOOST_CHECK(!fetched[1]);
 }
 
+BOOST_AUTO_TEST_CASE(blob_replacement_requires_execution_and_blob_fee_bumps)
+{
+    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1}};
+    std::string sender("IIIIIIIIIIIIIIIIIIII", 20);
+    auto stored = makeBlobTx(sender, 0, 1, 100, 200, 100);
+    BOOST_REQUIRE(pool.tryAdd(stored) == TransactionStatus::None);
+
+    auto weakBlobBump = makeBlobTx(sender, 0, 1, 110, 220, 109);
+    BOOST_CHECK(pool.tryAdd(weakBlobBump) == TransactionStatus::ReplacementUnderpriced);
+    auto fullBump = makeBlobTx(sender, 0, 1, 110, 220, 110);
+    BOOST_CHECK(pool.tryAdd(fullBump) == TransactionStatus::None);
+    auto fetched = pool.get(std::vector{stored->hash(), weakBlobBump->hash(), fullBump->hash()});
+    BOOST_CHECK(!fetched[0]);
+    BOOST_CHECK(!fetched[1]);
+    BOOST_CHECK(fetched[2]);
+}
+
+BOOST_AUTO_TEST_CASE(blob_and_plain_transactions_cannot_replace_each_other)
+{
+    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1}};
+    std::string sender("JJJJJJJJJJJJJJJJJJJJ", 20);
+    auto blob = makeBlobTx(sender, 0, 1, 100, 200, 100);
+    BOOST_REQUIRE(pool.tryAdd(blob) == TransactionStatus::None);
+    auto plain = makeFeeTx(sender, 0, 110, 220);
+    BOOST_CHECK(pool.tryAdd(plain) == TransactionStatus::ReplacementUnderpriced);
+    BOOST_CHECK(pool.get(std::vector{blob->hash()}).front());
+}
+
+BOOST_AUTO_TEST_CASE(zero_cap_blob_uses_blob_shape_not_optional_presence)
+{
+    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1}};
+    std::string sender("KKKKKKKKKKKKKKKKKKKK", 20);
+    auto zeroBlob = makeBlobTx(sender, 0, 1, 100, 200, 0);
+    std::static_pointer_cast<FeeMarketTransactionImpl>(zeroBlob)
+        ->mutableInner()
+        .data.maxFeePerBlobGas.clear();
+    BOOST_REQUIRE(pool.tryAdd(zeroBlob) == TransactionStatus::None);
+
+    auto plain = makeFeeTx(sender, 0, 110, 220);
+    BOOST_CHECK(pool.tryAdd(plain) == TransactionStatus::ReplacementUnderpriced);
+    BOOST_CHECK(pool.get(std::vector{zeroBlob->hash()})[0]);
+
+    auto bumpedZeroBlob = makeBlobTx(sender, 0, 1, 110, 220, 0);
+    std::static_pointer_cast<FeeMarketTransactionImpl>(bumpedZeroBlob)
+        ->mutableInner()
+        .data.maxFeePerBlobGas.clear();
+    BOOST_CHECK(pool.tryAdd(bumpedZeroBlob) == TransactionStatus::None);
+    BOOST_CHECK(!pool.get(std::vector{zeroBlob->hash()})[0]);
+    BOOST_CHECK(pool.get(std::vector{bumpedZeroBlob->hash()})[0]);
+}
+
+BOOST_AUTO_TEST_CASE(positive_cap_blob_cannot_be_replaced_by_zero_cap_blob)
+{
+    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1}};
+    std::string sender("LLLLLLLLLLLLLLLLLLLL", 20);
+    auto stored = makeBlobTx(sender, 0, 1, 100, 200, 100);
+    BOOST_REQUIRE(pool.tryAdd(stored) == TransactionStatus::None);
+    auto zeroBump = makeBlobTx(sender, 0, 1, 110, 220, 0);
+    std::static_pointer_cast<FeeMarketTransactionImpl>(zeroBump)
+        ->mutableInner()
+        .data.maxFeePerBlobGas.clear();
+    BOOST_CHECK(pool.tryAdd(zeroBump) == TransactionStatus::ReplacementUnderpriced);
+    BOOST_CHECK(pool.get(std::vector{stored->hash()})[0]);
+}
+
+BOOST_AUTO_TEST_CASE(replacement_publishes_a_pending_admission)
+{
+    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1}};
+    auto const cursor = pool.pendingAdmissionCursor();
+    std::string sender("KKKKKKKKKKKKKKKKKKKK", 20);
+    BOOST_REQUIRE(pool.tryAdd(makeFeeTx(sender, 0, 100, 200)) == TransactionStatus::None);
+    auto replacement = makeFeeTx(sender, 0, 110, 220);
+    BOOST_REQUIRE(pool.tryAdd(replacement) == TransactionStatus::None);
+    auto const admissions = pool.pendingAdmissions(cursor);
+    BOOST_REQUIRE(admissions.has_value());
+    BOOST_REQUIRE_EQUAL(admissions->size(), 2U);
+    BOOST_CHECK(admissions->back() == replacement->hash());
+}
+
 BOOST_AUTO_TEST_CASE(fisco_add_replacement_still_unconditional)
 {
     MemPoolImpl pool;  // Fisco default: no fee market, add() replaces unconditionally
@@ -559,8 +643,7 @@ BOOST_AUTO_TEST_CASE(capacity_eviction_does_not_publish_a_pending_admission)
     auto const held = makeFeeTx("LLLLLLLLLLLLLLLLLLLL", 0, 2, 100);
     auto const cheaper = makeFeeTx("MMMMMMMMMMMMMMMMMMMM", 0, 1, 100);
     BOOST_REQUIRE(pool.tryAdd(held) == protocol::TransactionStatus::None);
-    // Keep the existing success status even when the candidate is the one evicted.
-    BOOST_REQUIRE(pool.tryAdd(cheaper) == protocol::TransactionStatus::None);
+    BOOST_REQUIRE(pool.tryAdd(cheaper) == protocol::TransactionStatus::TxPoolIsFull);
 
     auto const fetched = pool.get(std::vector{held->hash(), cheaper->hash()});
     BOOST_CHECK(fetched[0]);

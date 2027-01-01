@@ -135,6 +135,13 @@ public:
         co_return std::nullopt;
     }
 
+    /// Resolve the account's bytecode through its code hash, with the legacy account-row fallback.
+    virtual task::Task<std::optional<storage::Entry>> getCodeAt(
+        std::string_view, protocol::BlockNumber)
+    {
+        co_return std::nullopt;
+    }
+
     virtual task::Task<std::optional<ledger::StorageState>> getStorageState(
         std::string_view _address, protocol::BlockNumber _blockNumber)
     {

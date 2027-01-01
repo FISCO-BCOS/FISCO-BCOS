@@ -99,8 +99,8 @@ enum class TransactionStatus : int32_t
     /// (sender, nonce) slot was asked for; replacing a held nonce is not counted).
     SenderTxLimitExceeded = 10026,
     /// Replace-by-fee refused: the (sender, nonce) slot is held and the incoming transaction
-    /// does not bump both the stored tip and fee cap by the EIP-1559 10% (geth's
-    /// ErrReplaceUnderpriced, "replacement transaction underpriced").
+    /// does not bump every required fee cap, or changes between blob and non-blob form
+    /// (geth's ErrReplaceUnderpriced, "replacement transaction underpriced").
     ReplacementUnderpriced = 10027,
 };
 

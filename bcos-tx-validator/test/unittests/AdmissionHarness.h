@@ -172,13 +172,35 @@ struct CountingScheduler : FakeScheduler
     CountingScheduler() : FakeScheduler(nullptr, nullptr) {}
     int reads = 0;
     u256 balance;
-    task::Task<std::optional<bcos::storage::Entry>> getPendingStorageAt(
-        std::string_view, std::string_view, bcos::protocol::BlockNumber) override
+    bytes code;
+    void getCode(std::string_view, std::function<void(Error::Ptr, bcos::bytes)> callback) override
     {
         ++reads;
-        bcos::storage::Entry entry;
-        entry.set(balance.convert_to<std::string>());
-        co_return entry;
+        callback(nullptr, code);
+    }
+    task::Task<std::optional<bcos::storage::Entry>> getPendingStorageAt(
+        std::string_view, std::string_view key, bcos::protocol::BlockNumber) override
+    {
+        ++reads;
+        if (key == ledger::ACCOUNT_TABLE_FIELDS::CODE_HASH && !code.empty())
+        {
+            bcos::storage::Entry entry;
+            entry.set(std::string(32, '\1'));
+            co_return entry;
+        }
+        if (key == ledger::ACCOUNT_TABLE_FIELDS::CODE && !code.empty())
+        {
+            bcos::storage::Entry entry;
+            entry.set(std::string(code.begin(), code.end()));
+            co_return entry;
+        }
+        if (key == ledger::ACCOUNT_TABLE_FIELDS::BALANCE)
+        {
+            bcos::storage::Entry entry;
+            entry.set(balance.convert_to<std::string>());
+            co_return entry;
+        }
+        co_return std::nullopt;
     }
 };
 
@@ -193,26 +215,6 @@ struct StubLedgerNonceChecker : LedgerNonceChecker
     {}
     TransactionStatus checkNonce(const Transaction&) override { return m_verdict; }
     TransactionStatus m_verdict;
-};
-
-/// Supplies the one field readAccountState leaves empty on every real path. Nothing populates
-/// contract code at admission today (see readAccountState), so without this seam the EIP-3607
-/// rule would be untestable and would silently rot until code becomes readable.
-struct CodeInjectingValidator : TxValidator
-{
-    using TxValidator::TxValidator;
-    bytes code;
-
-protected:
-    task::Task<std::optional<AccountState>> readAccountState(std::string_view sender) override
-    {
-        auto state = co_await TxValidator::readAccountState(sender);
-        if (state)
-        {
-            state->code = code;
-        }
-        co_return state;
-    }
 };
 
 /// Everything the validator needs, with knobs for the cases below.
@@ -288,6 +290,7 @@ struct AdmitHarness
     void publishAccount()
     {
         scheduler->balance = pendingBalance.value_or(account.balance);
+        scheduler->code = account.code;
         if (!accountExists)
         {
             return;
@@ -300,6 +303,19 @@ struct AdmitHarness
         state.nonce = account.nonce ? account.nonce->convert_to<std::string>() : "0";
         state.balance = account.balance.convert_to<std::string>();
         ledger->setStorageState(senderHex(), std::move(state));
+        if (!account.code.empty())
+        {
+            bcos::storage::Entry codeHashEntry;
+            codeHashEntry.set(std::string(32, '\1'));
+            ledger->setStorageAt(senderHex(), std::string(ledger::ACCOUNT_TABLE_FIELDS::CODE_HASH),
+                std::move(codeHashEntry));
+            bcos::storage::Entry codeEntry;
+            codeEntry.set(std::string(account.code.begin(), account.code.end()));
+            ledger->setStateStorageEntry(
+                std::string(ledger::SYS_CODE_BINARY), std::string(32, '\1'), codeEntry);
+            ledger->setStorageAt(
+                senderHex(), std::string(ledger::ACCOUNT_TABLE_FIELDS::CODE), std::move(codeEntry));
+        }
     }
 
     /// Publish the case's chain configuration the way a committing node does: a copy, handed to
@@ -313,15 +329,14 @@ struct AdmitHarness
         ledgerConfigState->set(std::make_shared<ledger::LedgerConfig const>(*ledgerConfig));
     }
 
-    std::unique_ptr<CodeInjectingValidator> make()
+    std::unique_ptr<TxValidator> make()
     {
         auto cryptoSuite =
             std::make_shared<crypto::CryptoSuite>(std::make_shared<crypto::Keccak256>(),
                 std::make_shared<crypto::Secp256k1Crypto>(), nullptr);
-        auto validator = std::make_unique<CodeInjectingValidator>(cryptoSuite, ledger,
-            ledgerConfigState, txPoolNonceChecker, web3NonceChecker, isSystemTx, "group0", "chain0",
-            blobPolicy, revisionSchedule);
-        validator->code = account.code;
+        auto validator = std::make_unique<TxValidator>(cryptoSuite, ledger, ledgerConfigState,
+            txPoolNonceChecker, web3NonceChecker, isSystemTx, "group0", "chain0", blobPolicy,
+            revisionSchedule);
         validator->setScheduler(scheduler);
         if (rollupCost)
         {

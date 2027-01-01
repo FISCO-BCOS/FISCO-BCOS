@@ -621,6 +621,22 @@ public:
         co_return fakeStorageEntryMaps[tableName][std::string(_key)];
     }
 
+    task::Task<std::optional<storage::Entry>> getCodeAt(
+        std::string_view _address, protocol::BlockNumber _blockNumber) override
+    {
+        if (auto const codeHash = co_await getStorageAt(
+                _address, ledger::ACCOUNT_TABLE_FIELDS::CODE_HASH, _blockNumber);
+            codeHash && !codeHash->get().empty())
+        {
+            if (auto codeEntry = fakeStorageEntryMaps[std::string(ledger::SYS_CODE_BINARY)]
+                                                     [std::string(codeHash->get())])
+            {
+                co_return codeEntry;
+            }
+        }
+        co_return co_await getStorageAt(_address, ledger::ACCOUNT_TABLE_FIELDS::CODE, _blockNumber);
+    }
+
     storage::StorageInterface::Ptr getStateStorage() override
     {
         if (!m_fakeStorage)

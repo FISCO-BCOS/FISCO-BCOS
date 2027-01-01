@@ -21,6 +21,7 @@
 #include "bcos-framework/engine/RawTransactionDispatch.h"
 #include "bcos-framework/ledger/Features.h"
 #include "bcos-framework/ledger/LedgerTypeDef.h"
+#include "bcos-framework/protocol/Delegation.h"
 #include "bcos-framework/protocol/GlobalConfig.h"
 #include "bcos-framework/protocol/Protocol.h"
 #include "bcos-framework/protocol/TxGasModel.h"
@@ -28,6 +29,7 @@
 #include "bcos-ledger/LedgerMethods.h"
 #include "bcos-rlp-protocol/Web3Transaction.h"
 #include "bcos-rlp-protocol/Web3TxEnvelope.h"
+#include "bcos-task/OneShot.h"
 #include "bcos-tx-validator/Normalize.h"
 #include "bcos-utilities/DataConvertUtility.h"
 #include "bcos-utilities/LogStream.h"
@@ -47,16 +49,6 @@ namespace bcos::txvalidator
 {
 namespace
 {
-/// EIP-7702 delegation designator. Code with this prefix still belongs to an EOA, so EIP-3607
-/// must let it send transactions.
-constexpr std::array<byte, 3> kDelegationPrefix{0xef, 0x01, 0x00};
-
-bool isDelegatedCode(bytes const& code) noexcept
-{
-    return code.size() >= kDelegationPrefix.size() &&
-           std::equal(kDelegationPrefix.begin(), kDelegationPrefix.end(), code.begin());
-}
-
 /// Route on the SIGNED envelope, never on web3TypedTxKind: the mirror is unauthenticated, and a
 /// peer that mis-declares a 1559 envelope as legacy would otherwise dodge TipNotAboveCap and
 /// TypeByRevision.
@@ -528,7 +520,7 @@ TransactionStatus checkSenderIsEOA(StateInputs const& in)
 {
     // EIP-3607. Delegated code (0xef0100...) still belongs to an EOA.
     auto const& sender = in.sender.value();
-    if (!sender.code.empty() && !isDelegatedCode(sender.code))
+    if (!sender.code.empty() && !protocol::isDelegationDesignator(sender.code))
     {
         return TransactionStatus::SenderNoEOA;
     }
@@ -922,8 +914,6 @@ task::Task<std::optional<AccountState>> TxValidator::readAccountState(std::strin
         // never performed it -- it logged and left the balance at 0, so every transaction came
         // back InsufficientFunds whenever the scheduler was missing.
         //
-        // `code` stays empty on this path as on the pending one, so EIP-3607 passes here too;
-        // balance and nonce are still enforced.
         //
         // The balance row alone: getStorageState answers nullopt without a nonce row, which a
         // deposit-funded account does not have yet.
@@ -934,6 +924,11 @@ task::Task<std::optional<AccountState>> TxValidator::readAccountState(std::strin
             {
                 state.balance = parseBalance(balance);
             }
+        }
+        if (auto const code = co_await m_ledger->getCodeAt(senderHex, 0))
+        {
+            auto const view = code->get();
+            state.code.assign(view.begin(), view.end());
         }
         co_return state;
     }
@@ -948,23 +943,17 @@ task::Task<std::optional<AccountState>> TxValidator::readAccountState(std::strin
             state.balance = parseBalance(value);
         }
     }
-    // Contract code is not read, so `code` stays empty and EIP-3607 (Check::SenderIsEOA) does
-    // not fire at admission on any path. Execution still enforces it, so this is a missed early
-    // rejection, not a hole: a contract-sender transaction occupies the pool until the executor
-    // rejects it. The check is kept because the rule is correct and starts working the moment
-    // this function fills the field.
-    //
-    // What it would take, since a previous version of this comment got it wrong: the code IS
-    // reachable from here. ACCOUNT_TABLE_FIELDS::CODE_HASH and ::CODE go through the same
-    // getPendingStorageAt coroutine used for BALANCE above -- SchedulerInterface::getCode is not
-    // the only route, and no callback is involved.
-    //
-    // It is left undone because codeHash ALONE is not sufficient and would be wrong. An EIP-7702
-    // delegated account has non-empty code and is still an EOA, so rejecting on
-    // "codeHash != EMPTY_CODE_HASH" would refuse transactions the executor accepts -- admission
-    // stricter than execution, the one failure this module exists to avoid. Doing it correctly
-    // needs the code BYTES to test the 0xef0100 delegation prefix, i.e. a second read on the
-    // rare non-empty-codeHash path. That is a behaviour change and belongs in its own commit.
+    auto codeResult = std::make_shared<task::OneShot<Error::Ptr, bytes>>();
+    scheduler->getCode(senderHex, [codeResult](Error::Ptr error, bytes code) {
+        codeResult->complete(std::move(error), std::move(code));
+    });
+    auto [codeError, code] = co_await *codeResult;
+    if (codeError)
+    {
+        BOOST_THROW_EXCEPTION(std::runtime_error(
+            "admission: failed to read sender code: " + codeError->errorMessage()));
+    }
+    state.code = std::move(code);
     co_return state;
 }
 

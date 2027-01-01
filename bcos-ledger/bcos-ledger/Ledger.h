@@ -119,6 +119,8 @@ public:
 
     task::Task<std::optional<storage::Entry>> getStorageAt(std::string_view _address,
         std::string_view _key, protocol::BlockNumber _blockNumber) override;
+    task::Task<std::optional<storage::Entry>> getCodeAt(
+        std::string_view _address, protocol::BlockNumber _blockNumber) override;
 
     bool buildGenesisBlock(GenesisConfig const& genesis, ledger::LedgerConfig const& ledgerConfig);
 

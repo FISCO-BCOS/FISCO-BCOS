@@ -15,6 +15,7 @@
 
 #include <bcos-codec/rlp/RLPDecode.h>
 #include <bcos-codec/rlp/Result.h>
+#include <bcos-framework/protocol/Delegation.h>
 #include <bcos-framework/protocol/TransactionReceipt.h>
 #include <bcos-framework/protocol/TransactionReceiptFactory.h>
 #include <bcos-framework/protocol/TxGasModel.h>
@@ -292,7 +293,7 @@ task::Task<protocol::TransactionReceipt::Ptr> opRunDeposit(eth::EthereumState<St
             .code = nullptr,
             .code_size = 0,
         };
-        if (dep.to.has_value())
+        if (dep.to.has_value() && protocol::isDelegationDesignator(state.get_code(*dep.to)))
         {
             if (const auto delegate = evmone::get_delegate_address(host, *dep.to))
             {

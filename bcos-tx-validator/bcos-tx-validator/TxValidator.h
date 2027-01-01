@@ -46,10 +46,9 @@ namespace bcos::txvalidator
 /// Issue #5318 -- a malformed `to` accepted at admission reaches a block and stops the chain.
 bool isValidToField(std::string_view toField);
 
-/// What the account-state checks need. No codeHash: EIP-3607 is decided on the code BYTES
-/// (evmone::is_code_delegated recognises the 0xef0100 delegation prefix), and `code.empty()` is
-/// equivalent to `codeHash == EMPTY_CODE_HASH`. AIR has no ready codeHash read anyway --
-/// Ledger::getStorageState returns only nonce and balance -- so one fewer field is one fewer read.
+/// What the account-state checks need. EIP-3607 is decided on the code BYTES because an
+/// EIP-7702 delegation (0xef0100 prefix) still belongs to an EOA. The hash is only used to
+/// avoid reading code for accounts that have no codeHash row.
 struct AccountState
 {
     u256 balance;
@@ -178,10 +177,8 @@ protected:
     /// from the COMMITTED plane through Web3NonceChecker (the PBFT cache or the injected
     /// committed-state reader on Engine/mempool lanes).
     ///
-    /// `code` is left EMPTY on every path, so the EIP-3607 sender-is-an-EOA check cannot
-    /// currently fire; the implementation states what filling it correctly would require.
-    /// virtual so a test can supply code and pin the rule itself, which stays correct and starts
-    /// mattering the moment this fills the field.
+    /// Code bytes distinguish an EOA from a contract while accepting EIP-7702 delegations.
+    /// virtual so tests can supply account state without a storage backend.
     ///
     /// @p sender is a view into the transaction verify() was handed, and is read after this
     /// coroutine's awaits: that is sound because the caller keeps the transaction alive for the
