@@ -173,6 +173,11 @@ struct CountingScheduler : FakeScheduler
     int reads = 0;
     u256 balance;
     bytes code;
+    void getCode(std::string_view, std::function<void(Error::Ptr, bcos::bytes)> callback) override
+    {
+        ++reads;
+        callback(nullptr, code);
+    }
     task::Task<std::optional<bcos::storage::Entry>> getPendingStorageAt(
         std::string_view, std::string_view key, bcos::protocol::BlockNumber) override
     {
@@ -306,6 +311,8 @@ struct AdmitHarness
                 std::move(codeHashEntry));
             bcos::storage::Entry codeEntry;
             codeEntry.set(std::string(account.code.begin(), account.code.end()));
+            ledger->setStateStorageEntry(
+                std::string(ledger::SYS_CODE_BINARY), std::string(32, '\1'), codeEntry);
             ledger->setStorageAt(
                 senderHex(), std::string(ledger::ACCOUNT_TABLE_FIELDS::CODE), std::move(codeEntry));
         }

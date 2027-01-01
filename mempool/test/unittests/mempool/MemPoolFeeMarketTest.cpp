@@ -437,6 +437,43 @@ BOOST_AUTO_TEST_CASE(blob_and_plain_transactions_cannot_replace_each_other)
     BOOST_CHECK(pool.get(std::vector{blob->hash()}).front());
 }
 
+BOOST_AUTO_TEST_CASE(zero_cap_blob_uses_blob_shape_not_optional_presence)
+{
+    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1}};
+    std::string sender("KKKKKKKKKKKKKKKKKKKK", 20);
+    auto zeroBlob = makeBlobTx(sender, 0, 1, 100, 200, 0);
+    std::static_pointer_cast<FeeMarketTransactionImpl>(zeroBlob)
+        ->mutableInner()
+        .data.maxFeePerBlobGas.clear();
+    BOOST_REQUIRE(pool.tryAdd(zeroBlob) == TransactionStatus::None);
+
+    auto plain = makeFeeTx(sender, 0, 110, 220);
+    BOOST_CHECK(pool.tryAdd(plain) == TransactionStatus::ReplacementUnderpriced);
+    BOOST_CHECK(pool.get(std::vector{zeroBlob->hash()})[0]);
+
+    auto bumpedZeroBlob = makeBlobTx(sender, 0, 1, 110, 220, 0);
+    std::static_pointer_cast<FeeMarketTransactionImpl>(bumpedZeroBlob)
+        ->mutableInner()
+        .data.maxFeePerBlobGas.clear();
+    BOOST_CHECK(pool.tryAdd(bumpedZeroBlob) == TransactionStatus::None);
+    BOOST_CHECK(!pool.get(std::vector{zeroBlob->hash()})[0]);
+    BOOST_CHECK(pool.get(std::vector{bumpedZeroBlob->hash()})[0]);
+}
+
+BOOST_AUTO_TEST_CASE(positive_cap_blob_cannot_be_replaced_by_zero_cap_blob)
+{
+    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1}};
+    std::string sender("LLLLLLLLLLLLLLLLLLLL", 20);
+    auto stored = makeBlobTx(sender, 0, 1, 100, 200, 100);
+    BOOST_REQUIRE(pool.tryAdd(stored) == TransactionStatus::None);
+    auto zeroBump = makeBlobTx(sender, 0, 1, 110, 220, 0);
+    std::static_pointer_cast<FeeMarketTransactionImpl>(zeroBump)
+        ->mutableInner()
+        .data.maxFeePerBlobGas.clear();
+    BOOST_CHECK(pool.tryAdd(zeroBump) == TransactionStatus::ReplacementUnderpriced);
+    BOOST_CHECK(pool.get(std::vector{stored->hash()})[0]);
+}
+
 BOOST_AUTO_TEST_CASE(replacement_publishes_a_pending_admission)
 {
     MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1}};

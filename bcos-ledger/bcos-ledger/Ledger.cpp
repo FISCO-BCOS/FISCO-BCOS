@@ -175,6 +175,22 @@ task::Task<std::optional<storage::Entry>> Ledger::getStorageAt(
         *stateStorage, executor_v1::StateKeyView{contractTableName, _key});
 }
 
+task::Task<std::optional<storage::Entry>> Ledger::getCodeAt(
+    std::string_view _address, protocol::BlockNumber _blockNumber)
+{
+    if (co_await fetchExecutorVersionAt(_blockNumber) >= ledger::ETHEREUM_EXECUTOR_VERSION)
+    {
+        auto const table = account::ethLaneAccountTableName(
+            bcos::Address{_address, bcos::Address::FromHex, bcos::Address::AlignRight});
+        account::EVMAccount account(*m_stateStorage, account::FromTableName{}, table);
+        co_return co_await account.code();
+    }
+    auto stateStorage = getStateStorage();
+    account::EVMAccount account(
+        *stateStorage, account::FromTableName{}, account::accountTableName(_address));
+    co_return co_await account.code();
+}
+
 task::Task<std::string> Ledger::prewriteBlock(bcos::storage::StorageInterface::Ptr storage,
     bcos::protocol::ConstTransactionsPtr _blockTxs, bcos::protocol::Block::ConstPtr block,
     bool writeTxsAndReceipts, std::optional<bcos::crypto::HashType> blockHashOverride,

@@ -45,6 +45,7 @@
 #include <bcos-tars-protocol/protocol/TransactionImpl.h>
 #include <bcos-tars-protocol/protocol/Web3RawTransaction.h>
 #include <bcos-task/Wait.h>
+#include <algorithm>
 #include <atomic>
 #include <deque>
 #include <functional>
@@ -98,6 +99,8 @@ public:
     /// the same 256 (eth::kMaxGetPooledTransactions).
     static constexpr size_t c_maxHashesPerRequest = devp2p::eth::kMaxGetPooledTransactions;
     static constexpr size_t c_maxTransactionEnvelopeBytes = 64 * 1024;
+    static constexpr size_t c_legacyMaxEnvelopeBytes =
+        6 * crypto::kzg::BlobSize + c_maxTransactionEnvelopeBytes;
     static constexpr size_t c_maxBlobWrapperOverhead =
         crypto::kzg::CommitmentSize + (CELLS_PER_EXT_BLOB + 1) * crypto::kzg::ProofSize;
     /// Dedup LRU of offered/requested hashes.
@@ -120,9 +123,9 @@ public:
 
     size_t maxEnvelopeBytes() const
     {
-        return c_maxTransactionEnvelopeBytes +
-               m_memPool.maxBlobsPerTransaction() *
-                   (crypto::kzg::BlobSize + c_maxBlobWrapperOverhead);
+        return std::max(c_legacyMaxEnvelopeBytes,
+            c_maxTransactionEnvelopeBytes + m_memPool.maxBlobsPerTransaction() *
+                                                (crypto::kzg::BlobSize + c_maxBlobWrapperOverhead));
     }
 
     static devp2p::rlpx::EccKeyPair deriveGossipKey(devp2p::rlpx::EccKeyPair const& localKey)

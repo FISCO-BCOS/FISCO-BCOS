@@ -23,6 +23,7 @@
 #include "EthereumState.h"
 #include "bcos-framework/ledger/LedgerConfig.h"
 #include "bcos-framework/protocol/BlobSchedule.h"
+#include "bcos-framework/protocol/Delegation.h"
 #include "bcos-framework/protocol/LogEntry.h"
 #include "bcos-framework/protocol/TransactionReceipt.h"
 #include "bcos-framework/protocol/TransactionReceiptFactory.h"
@@ -208,7 +209,7 @@ int64_t processAuthorizationList(
 
         // 6. Verify the code of authority is either empty or already delegated.
         if (authority.code_hash != EthAccount::EMPTY_CODE_HASH &&
-            !evmone::is_code_delegated(state.get_code(*signer)))
+            !protocol::isDelegationDesignator(state.get_code(*signer)))
             continue;
 
         // 7. Verify the nonce of authority is equal to nonce.
@@ -315,7 +316,7 @@ std::variant<EthTxProperties, std::error_code> validateTransaction(EthereumState
     const auto senderNonce = senderPtr != nullptr ? senderPtr->nonce : 0;
 
     if (senderPtr != nullptr && senderPtr->code_hash != EthAccount::EMPTY_CODE_HASH &&
-        !evmone::is_code_delegated(state.get_code(ethSender(tx))))
+        !protocol::isDelegationDesignator(state.get_code(ethSender(tx))))
         return make_error_code(ErrorCode::SENDER_NOT_EOA);  // Origin must not be a contract
                                                             // (EIP-3607).
 
@@ -427,7 +428,7 @@ task::Task<protocol::TransactionReceipt::Ptr> runTransaction(EthereumState<Stora
         host.access_account(block.coinbase);
 
     auto message = eth_transition_detail::build_message(tx, txProps.execution_gas_limit);
-    if (to.has_value())
+    if (to.has_value() && protocol::isDelegationDesignator(state.get_code(*to)))
     {
         if (const auto delegate = evmone::get_delegate_address(host, *to))
         {

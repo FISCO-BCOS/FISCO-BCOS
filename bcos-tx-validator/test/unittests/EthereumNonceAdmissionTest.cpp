@@ -83,6 +83,31 @@ public:
             m_validator->verify(*tx, AdmissionContext::PoolAdmission, SignaturePolicy::Required));
     }
 
+    void useCommittedState()
+    {
+        setCommittedNonce(7);
+        writeRow(m_accountTable, bcos::ledger::ACCOUNT_TABLE_FIELDS::BALANCE,
+            storage::Entry{"1000000000000000000000"});
+        m_validator->setPendingCostFn([](std::string_view, std::string_view, protocol::CostBasis,
+                                          std::optional<u256> const&) { return u512{0}; });
+    }
+
+    void seedHashAddressedContractCode()
+    {
+        useCommittedState();
+        writeRow(m_accountTable, bcos::ledger::ACCOUNT_TABLE_FIELDS::CODE_HASH,
+            storage::Entry{std::string(32, '\1')});
+        writeRow(bcos::ledger::SYS_CODE_BINARY, std::string(32, '\1'),
+            storage::Entry{std::string("60006000")});
+    }
+
+    void seedLegacyContractCode()
+    {
+        useCommittedState();
+        writeRow(m_accountTable, bcos::ledger::ACCOUNT_TABLE_FIELDS::CODE,
+            storage::Entry{std::string("60006000")});
+    }
+
 private:
     void writeRow(std::string_view table, std::string_view key, storage::Entry entry)
     {
@@ -134,6 +159,18 @@ BOOST_AUTO_TEST_CASE(admissionUsesRevertedNonceAfterRollback)
 BOOST_AUTO_TEST_CASE(admissionLeavesNonceWindowUndecidedWithoutCommittedNonce)
 {
     BOOST_CHECK(admit(DEFAULT_WEB3_NONCE_CHECK_LIMIT + 1) == TransactionStatus::None);
+}
+
+BOOST_AUTO_TEST_CASE(contractSenderIsRejectedFromHashAddressedCode)
+{
+    seedHashAddressedContractCode();
+    BOOST_CHECK(admit(7) == TransactionStatus::SenderNoEOA);
+}
+
+BOOST_AUTO_TEST_CASE(contractSenderIsRejectedFromLegacyCodeRow)
+{
+    seedLegacyContractCode();
+    BOOST_CHECK(admit(7) == TransactionStatus::SenderNoEOA);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

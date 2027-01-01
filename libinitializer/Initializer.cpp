@@ -1130,8 +1130,11 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
         bcos::txvalidator::BlobPolicy blobPolicy;
         if (m_executorVersion == bcos::ledger::ETHEREUM_EXECUTOR_VERSION)
         {
-            blobPolicy = bcos::txvalidator::BlobPolicy{
-                .allow = true, .maxBlobsPerTransaction = memPoolConfig.maxBlobsPerTransaction};
+            blobPolicy = bcos::txvalidator::BlobPolicy{.allow = true,
+                .maxBlobsPerTransaction = memPoolConfig.maxBlobsPerTransaction,
+                .maxBlobsPerTransactionFn = [pool = m_memPoolInitializer] {
+                    return pool->memPool().maxBlobsPerTransaction();
+                }};
         }
         m_memPoolValidator = std::make_shared<bcos::txvalidator::TxValidator>(
             m_protocolInitializer->cryptoSuite(), m_ledger, m_ledgerConfigState,

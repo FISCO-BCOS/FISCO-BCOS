@@ -242,6 +242,31 @@ BOOST_AUTO_TEST_CASE(blobWrapperUsesThePoolsDynamicBlobLimit)
     BOOST_CHECK(pool.get(std::vector<crypto::HashType>{txHash}).front());
 }
 
+BOOST_AUTO_TEST_CASE(ordinaryTransactionKeepsLegacyAllowanceBeforeCancun)
+{
+    txpool::MemPoolImpl pool{
+        txpool::MemPoolConfig{.chainKind = txpool::ChainKind::L1, .maxBlobsPerTransaction = 0}};
+    TxGossipService preCancunService(
+        pool, [this](protocol::Transaction& tx) -> task::Task<protocol::TransactionStatus> {
+            crypto::Secp256k1Crypto secp;
+            tx.verify(*hashImpl, secp);
+            co_return protocol::TransactionStatus::None;
+        });
+    crypto::Secp256k1Crypto secp;
+    auto key = secp.generateKeyPair();
+    auto web3Tx = gossipMakeTransfer(0, Address("2525252525252525252525252525252525252525"));
+    web3Tx.data.assign(70 * 1024, 0x01);
+    auto raw = gossipSign(web3Tx, *key);
+    auto const txHash = web3Tx.txHash();
+    BOOST_REQUIRE_GT(raw.size(), 64 * 1024);
+    BOOST_REQUIRE_LE(raw.size(), preCancunService.maxEnvelopeBytes());
+
+    GossipTestPeer peer;
+    gossipDeliver(preCancunService, *peer.state, eth::frameId(eth::msg::Transactions),
+        eth::encodeTransactions(eth::TransactionsMessage{.transactions = {raw}}));
+    BOOST_CHECK(pool.get(std::vector<crypto::HashType>{txHash}).front());
+}
+
 BOOST_AUTO_TEST_CASE(newPooledTransactionHashesTriggersSingleRequest)
 {
     GossipTestPeer peer;

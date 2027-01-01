@@ -158,15 +158,21 @@ inline u256 effectivePriorityTip(protocol::Transaction const& transaction, u256 
 /// non-blob transactions cannot replace each other. Computed exactly in u512.
 inline bool bumpsFee(protocol::Transaction const& stored, protocol::Transaction const& incoming)
 {
-    auto const storedBlobFee = stored.maxFeePerBlobGas();
-    auto const incomingBlobFee = incoming.maxFeePerBlobGas();
-    if (storedBlobFee.has_value() != incomingBlobFee.has_value())
+    auto const storedBlob = !stored.blobVersionedHashes().empty();
+    auto const incomingBlob = !incoming.blobVersionedHashes().empty();
+    if (storedBlob != incomingBlob)
     {
         return false;
     }
-    return u512(feeTipKey(incoming)) * 10 >= u512(feeTipKey(stored)) * 11 &&
-           u512(feeCapKey(incoming)) * 10 >= u512(feeCapKey(stored)) * 11 &&
-           (!storedBlobFee || u512(*incomingBlobFee) * 10 >= u512(*storedBlobFee) * 11);
+    auto const executionFeesBump = u512(feeTipKey(incoming)) * 10 >= u512(feeTipKey(stored)) * 11 &&
+                                   u512(feeCapKey(incoming)) * 10 >= u512(feeCapKey(stored)) * 11;
+    if (!storedBlob)
+    {
+        return executionFeesBump;
+    }
+    auto const incomingBlobFee = incoming.maxFeePerBlobGas().value_or(0);
+    auto const storedBlobFee = stored.maxFeePerBlobGas().value_or(0);
+    return executionFeesBump && u512(incomingBlobFee) * 10 >= u512(storedBlobFee) * 11;
 }
 
 /// One entry of MemPoolImpl::snapshotPendingQueued.

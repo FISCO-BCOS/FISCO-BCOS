@@ -154,5 +154,42 @@ BOOST_AUTO_TEST_CASE(admissionReadsSelectedWindowHeadAndRewinds)
         });
 }
 
+BOOST_AUTO_TEST_CASE(admissionReadsSystemAccountCodeByLeafHash)
+{
+    auto fixture = std::make_shared<op_engine_reorg::ReorgFixture>();
+    auto view = fixture->multiLayerStorage.forkCommitted();
+    view.newMutable();
+    task::syncWait(
+        storage2::writeOne(view, executor_v1::StateKey{ledger::SYS_CONFIG, "executor_version"},
+            storage::Entry{storage::serialize::encode(
+                ledger::SystemConfigEntry{std::to_string(ledger::OPSTACK_EXECUTOR_VERSION), 0})}));
+    task::syncWait(fixture->multiLayerStorage.mergeView(std::move(view)));
+    fixture->seedGenesis();
+
+    evmc::address systemAddress{};
+    systemAddress.bytes[18] = 0x10;
+    bcos::bytes const contractCode{0x60, 0x60};
+    auto stateView = fixture->multiLayerStorage.fork();
+    stateView.newMutable();
+    ledger::account::EVMAccount systemAccount(stateView, ledger::account::FromTableName{},
+        ledger::account::ethLaneAccountTableName(systemAddress));
+    task::syncWait(systemAccount.create());
+    task::syncWait(systemAccount.setNonce("1"));
+    task::syncWait(
+        systemAccount.setCode(contractCode, {}, fixture->hashImpl->hash(bcos::ref(contractCode))));
+    task::syncWait(fixture->multiLayerStorage.mergeView(std::move(stateView)));
+    fixture->seedGenesis();
+
+    auto const chain = op_engine_reorg::setupB1B2a(*fixture);
+    (void)chain;
+    auto readAdmissionState = initializer::makeOpAdmissionChainState(
+        std::weak_ptr{fixture->opDelegate}, fixture, fixture->blockFactory, fixture->forkSchedule);
+    auto tx = admitTx();
+    tx->forceSender(bytes(systemAddress.bytes, systemAddress.bytes + sizeof(systemAddress.bytes)));
+    auto const state = task::syncWait(readAdmissionState(*tx, txvalidator::Check::SenderIsEOA));
+    BOOST_REQUIRE(state.sender);
+    BOOST_CHECK(state.sender->code == contractCode);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 }  // namespace bcos::test

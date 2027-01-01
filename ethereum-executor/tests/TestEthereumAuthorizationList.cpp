@@ -114,6 +114,23 @@ BOOST_AUTO_TEST_CASE(AuthorizationForAnotherChainIsSkipped)
     }
 }
 
+BOOST_AUTO_TEST_CASE(DelegationDesignatorRequiresExactLength)
+{
+    bcos::bytes designation(23, 0xaa);
+    designation[0] = 0xef;
+    designation[1] = 0x01;
+    designation[2] = 0x00;
+    BOOST_CHECK(protocol::isDelegationDesignator(designation));
+    for (auto const size : {3, 22, 24})
+    {
+        designation.assign(size, 0xaa);
+        designation[0] = 0xef;
+        designation[1] = 0x01;
+        designation[2] = 0x00;
+        BOOST_CHECK(!protocol::isDelegationDesignator(designation));
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 namespace

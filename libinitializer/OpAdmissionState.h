@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include <bcos-framework/ledger/EVMAccount.h>
+#include <bcos-concepts/ByteBuffer.h>
 #include <bcos-framework/ledger/Ledger.h>
 #include <bcos-ledger/LedgerMethods.h>
 #include <bcos-ledger/mpt/MPTReadView.h>
@@ -114,11 +114,16 @@ txvalidator::AdmissionChainStateFn makeOpAdmissionChainState(std::weak_ptr<Sched
             {
                 sender.balance = account->balance;
                 sender.nonce = account->nonce;
-                ledger::account::EVMAccount flatAccount(
-                    view, address, ledger::account::nodeAddressTableMode());
-                if (auto code = co_await flatAccount.code())
+                if (account->codeHash != ledger::mpt::emptyCodeHash())
                 {
-                    auto const codeBytes = code->get();
+                    auto codeEntry = co_await storage2::readOne(
+                        view, executor_v1::StateKeyView{ledger::SYS_CODE_BINARY,
+                                  bcos::concepts::bytebuffer::toView(account->codeHash)});
+                    if (!codeEntry)
+                    {
+                        throw std::runtime_error("OP admission: account code hash has no code row");
+                    }
+                    auto const codeBytes = codeEntry->get();
                     sender.code.assign(codeBytes.begin(), codeBytes.end());
                 }
             }

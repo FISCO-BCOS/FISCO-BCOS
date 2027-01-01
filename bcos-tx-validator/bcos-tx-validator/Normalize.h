@@ -22,6 +22,7 @@
 
 #include "bcos-framework/protocol/Transaction.h"
 #include "bcos-protocol/TransactionStatus.h"
+#include <functional>
 
 namespace bcos::txvalidator
 {
@@ -32,6 +33,7 @@ struct BlobPolicy
 {
     bool allow = false;
     std::size_t maxBlobsPerTransaction = 6;
+    std::function<std::size_t()> maxBlobsPerTransactionFn{};
 };
 
 /// Rebuild a Web3 transaction's unauthenticated tars mirror from its signed envelope, and

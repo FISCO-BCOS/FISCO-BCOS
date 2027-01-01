@@ -171,7 +171,10 @@ TransactionStatus normalize(Transaction& tx, BlobPolicy blobPolicy)
             // evmone's EMPTY_BLOB_HASHES_LIST, surfaced at admission.
             return TransactionStatus::BlobTxMissingHashes;
         }
-        if (decoded.blobVersionedHashes.size() > blobPolicy.maxBlobsPerTransaction)
+        auto const maxBlobs = blobPolicy.maxBlobsPerTransactionFn ?
+                                  blobPolicy.maxBlobsPerTransactionFn() :
+                                  blobPolicy.maxBlobsPerTransaction;
+        if (decoded.blobVersionedHashes.size() > maxBlobs)
         {
             return TransactionStatus::Malformed;
         }

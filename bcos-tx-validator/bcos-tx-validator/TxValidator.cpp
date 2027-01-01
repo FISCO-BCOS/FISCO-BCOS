@@ -21,6 +21,7 @@
 #include "bcos-framework/engine/RawTransactionDispatch.h"
 #include "bcos-framework/ledger/Features.h"
 #include "bcos-framework/ledger/LedgerTypeDef.h"
+#include "bcos-framework/protocol/Delegation.h"
 #include "bcos-framework/protocol/GlobalConfig.h"
 #include "bcos-framework/protocol/Protocol.h"
 #include "bcos-framework/protocol/TxGasModel.h"
@@ -28,6 +29,7 @@
 #include "bcos-ledger/LedgerMethods.h"
 #include "bcos-rlp-protocol/Web3Transaction.h"
 #include "bcos-rlp-protocol/Web3TxEnvelope.h"
+#include "bcos-task/OneShot.h"
 #include "bcos-tx-validator/Normalize.h"
 #include "bcos-utilities/DataConvertUtility.h"
 #include "bcos-utilities/LogStream.h"
@@ -47,16 +49,6 @@ namespace bcos::txvalidator
 {
 namespace
 {
-/// EIP-7702 delegation designator. Code with this prefix still belongs to an EOA, so EIP-3607
-/// must let it send transactions.
-constexpr std::array<byte, 3> kDelegationPrefix{0xef, 0x01, 0x00};
-
-bool isDelegatedCode(bytes const& code) noexcept
-{
-    return code.size() >= kDelegationPrefix.size() &&
-           std::equal(kDelegationPrefix.begin(), kDelegationPrefix.end(), code.begin());
-}
-
 /// Route on the SIGNED envelope, never on web3TypedTxKind: the mirror is unauthenticated, and a
 /// peer that mis-declares a 1559 envelope as legacy would otherwise dodge TipNotAboveCap and
 /// TypeByRevision.
@@ -528,7 +520,7 @@ TransactionStatus checkSenderIsEOA(StateInputs const& in)
 {
     // EIP-3607. Delegated code (0xef0100...) still belongs to an EOA.
     auto const& sender = in.sender.value();
-    if (!sender.code.empty() && !isDelegatedCode(sender.code))
+    if (!sender.code.empty() && !protocol::isDelegationDesignator(sender.code))
     {
         return TransactionStatus::SenderNoEOA;
     }
@@ -933,16 +925,10 @@ task::Task<std::optional<AccountState>> TxValidator::readAccountState(std::strin
                 state.balance = parseBalance(balance);
             }
         }
-        if (auto const codeHash = co_await m_ledger->getStorageAt(
-                senderHex, ledger::ACCOUNT_TABLE_FIELDS::CODE_HASH, 0);
-            codeHash && !codeHash->get().empty())
+        if (auto const code = co_await m_ledger->getCodeAt(senderHex, 0))
         {
-            if (auto const code = co_await m_ledger->getStorageAt(
-                    senderHex, ledger::ACCOUNT_TABLE_FIELDS::CODE, 0))
-            {
-                auto const view = code->get();
-                state.code.assign(view.begin(), view.end());
-            }
+            auto const view = code->get();
+            state.code.assign(view.begin(), view.end());
         }
         co_return state;
     }
@@ -957,17 +943,17 @@ task::Task<std::optional<AccountState>> TxValidator::readAccountState(std::strin
             state.balance = parseBalance(value);
         }
     }
-    if (auto const codeHash = co_await scheduler->getPendingStorageAt(
-            senderHex, ledger::ACCOUNT_TABLE_FIELDS::CODE_HASH, blockNumber);
-        codeHash && !codeHash->get().empty())
+    auto codeResult = std::make_shared<task::OneShot<Error::Ptr, bytes>>();
+    scheduler->getCode(senderHex, [codeResult](Error::Ptr error, bytes code) {
+        codeResult->complete(std::move(error), std::move(code));
+    });
+    auto [codeError, code] = co_await *codeResult;
+    if (codeError)
     {
-        if (auto const code = co_await scheduler->getPendingStorageAt(
-                senderHex, ledger::ACCOUNT_TABLE_FIELDS::CODE, blockNumber))
-        {
-            auto const view = code->get();
-            state.code.assign(view.begin(), view.end());
-        }
+        BOOST_THROW_EXCEPTION(std::runtime_error(
+            "admission: failed to read sender code: " + codeError->errorMessage()));
     }
+    state.code = std::move(code);
     co_return state;
 }
 
