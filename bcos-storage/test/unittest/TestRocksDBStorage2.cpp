@@ -22,6 +22,59 @@ using namespace bcos::storage2::rocksdb;
 using namespace bcos::executor_v1;
 using namespace std::string_view_literals;
 
+namespace
+{
+struct StringResolver
+{
+    static bytesConstRef bytes(std::string_view value)
+    {
+        return {reinterpret_cast<const bcos::byte*>(value.data()), value.size()};
+    }
+
+    static void encode(const std::string& value, auto&& sink) { sink(bytes(value)); }
+    static std::string decode(std::string_view value) { return std::string(value); }
+};
+
+struct MultiPartResolver : StringResolver
+{
+    static void encodeParts(const std::string& value, auto&& sink)
+    {
+        auto midpoint = value.size() / 2;
+        std::array parts = {::rocksdb::Slice(value.data(), midpoint),
+            ::rocksdb::Slice(value.data() + midpoint, value.size() - midpoint)};
+        sink(::rocksdb::SliceParts(parts.data(), static_cast<int>(parts.size())));
+    }
+};
+
+struct FunctionPointerResolver
+{
+    static void encode(const std::string&, void (*)(bytesConstRef)) {}
+    static std::string decode(std::string_view value) { return std::string(value); }
+};
+
+struct MultiEncodeResolver : StringResolver
+{
+    static void encode(const std::string& value, auto&& sink)
+    {
+        sink(bytes(value));
+        sink(bytes(value));
+    }
+};
+
+struct NoEncodeResolver : StringResolver
+{
+    static void encode(const std::string&, auto&&) {}
+};
+
+static_assert(ContiguousEncoder<StringResolver, std::string>);
+static_assert(PartEncoder<MultiPartResolver, std::string>);
+static_assert(Resolver<StringResolver, std::string>);
+static_assert(Resolver<MultiPartResolver, std::string>);
+static_assert(Resolver<MultiEncodeResolver, std::string>);
+static_assert(Resolver<NoEncodeResolver, std::string>);
+static_assert(!Resolver<FunctionPointerResolver, std::string>);
+}  // namespace
+
 using TestCheckpointStorage =
     CheckpointRocksDBStorage<StateKey, StateValue, StateKeyResolver, StateValueResolver>;
 
@@ -73,6 +126,93 @@ BOOST_AUTO_TEST_CASE(kvResolver)
 
     StateKey key("test_table!!!"sv, "key100"sv);
     BOOST_CHECK(key == decodedKey);
+
+    StateKeyView keyView(key);
+    std::string encoded;
+    StateKeyResolver::encodeParts(keyView, [&](::rocksdb::SliceParts parts) {
+        BOOST_CHECK_EQUAL(parts.num_parts, 3);
+        for (int index = 0; index < parts.num_parts; ++index)
+        {
+            const auto& part = parts.parts[index];
+            encoded.append(part.data(), part.size());
+        }
+    });
+    BOOST_CHECK_EQUAL(encoded, mergedKey);
+}
+
+BOOST_AUTO_TEST_CASE(customStringResolver)
+{
+    using Storage = RocksDBStorage2<std::string, std::string, StringResolver, StringResolver>;
+    using PartStorage =
+        RocksDBStorage2<std::string, std::string, MultiPartResolver, MultiPartResolver>;
+    Storage storage(*originRocksDB, StringResolver{}, StringResolver{});
+    PartStorage partStorage(*originRocksDB, MultiPartResolver{}, MultiPartResolver{});
+    std::vector<std::pair<std::string, std::string>> rows = {
+        {"a", "first"}, {"empty", ""}, {"long-key", "second"}};
+    task::syncWait(storage2::writeSome(partStorage, rows));
+
+    auto values = task::syncWait(storage2::readSome(
+        partStorage, std::array<std::string, 4>{"a", "empty", "long-key", "missing"}));
+    BOOST_REQUIRE(values[0] && values[1] && values[2]);
+    BOOST_CHECK_EQUAL(*values[0], "first");
+    BOOST_CHECK_EQUAL(*values[1], "");
+    BOOST_CHECK_EQUAL(*values[2], "second");
+    BOOST_CHECK(!values[3]);
+
+    auto legacyValue = task::syncWait(storage2::readOne(storage, std::string("a")));
+    BOOST_REQUIRE(legacyValue);
+    BOOST_CHECK_EQUAL(*legacyValue, "first");
+
+    task::syncWait(storage2::writeOne(storage, std::string("legacy"), std::string("single")));
+    task::syncWait(storage2::writeOne(partStorage, std::string("part"), std::string("parts")));
+    auto legacyWrite = task::syncWait(storage2::readOne(partStorage, std::string("legacy")));
+    auto partWrite = task::syncWait(storage2::readOne(storage, std::string("part")));
+    BOOST_REQUIRE(legacyWrite && partWrite);
+    BOOST_CHECK_EQUAL(*legacyWrite, "single");
+    BOOST_CHECK_EQUAL(*partWrite, "parts");
+
+    auto iterator =
+        task::syncWait(storage2::range(partStorage, storage2::RANGE_SEEK, std::string("empty")));
+    auto first = task::syncWait(iterator.next());
+    BOOST_REQUIRE(first);
+    BOOST_CHECK_EQUAL(std::get<0>(*first), "empty");
+    BOOST_CHECK_EQUAL(std::get<std::string>(std::get<1>(*first)), "");
+
+    auto singlePartIterator =
+        task::syncWait(storage2::range(storage, storage2::RANGE_SEEK, std::string("legacy")));
+    auto singlePartRow = task::syncWait(singlePartIterator.next());
+    BOOST_REQUIRE(singlePartRow);
+    BOOST_CHECK_EQUAL(std::get<0>(*singlePartRow), "legacy");
+    BOOST_CHECK_EQUAL(std::get<std::string>(std::get<1>(*singlePartRow)), "single");
+
+    task::syncWait(storage2::removeOne(partStorage, std::string("a")));
+    BOOST_CHECK(!task::syncWait(storage2::readOne(storage, std::string("a"))));
+}
+
+BOOST_AUTO_TEST_CASE(resolverEncodingContract)
+{
+    RocksDBStorage2<StateKey, StateValue, StateKeyResolver, StateValueResolver> stateStorage(
+        *originRocksDB, StateKeyResolver{}, StateValueResolver{});
+    StateKey key{"state"sv, "empty"sv};
+    BOOST_CHECK_NO_THROW(task::syncWait(storage2::writeOne(stateStorage, key, StateValue{})));
+    BOOST_CHECK(!task::syncWait(storage2::readOne(stateStorage, key)));
+
+    RocksDBStorage2<std::string, std::string, NoEncodeResolver, StringResolver> noKeyStorage(
+        *originRocksDB, NoEncodeResolver{}, StringResolver{});
+    BOOST_CHECK_THROW(
+        task::syncWait(storage2::readOne(noKeyStorage, std::string("key"))), ResolverException);
+
+    RocksDBStorage2<std::string, std::string, MultiEncodeResolver, StringResolver> multiKeyStorage(
+        *originRocksDB, MultiEncodeResolver{}, StringResolver{});
+    BOOST_CHECK_THROW(
+        task::syncWait(storage2::readOne(multiKeyStorage, std::string("key"))), ResolverException);
+
+    RocksDBStorage2<std::string, std::string, StringResolver, MultiEncodeResolver>
+        multiValueStorage(*originRocksDB, StringResolver{}, MultiEncodeResolver{});
+    std::array rows{std::pair{std::string("key"), std::string("value")}};
+    BOOST_CHECK_THROW(
+        task::syncWait(storage2::writeSome(multiValueStorage, rows)), ResolverException);
+    BOOST_CHECK(!task::syncWait(storage2::readOne(multiValueStorage, std::string("key"))));
 }
 
 BOOST_AUTO_TEST_CASE(readWriteRemoveSeek)

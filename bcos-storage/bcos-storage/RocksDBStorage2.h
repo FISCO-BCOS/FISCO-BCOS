@@ -11,20 +11,44 @@
 #include <rocksdb/snapshot.h>
 #include <boost/throw_exception.hpp>
 #include <memory>
+#include <optional>
 #include <range/v3/view/chunk.hpp>
 #include <ranges>
+#include <type_traits>
 #include <variant>
 
 namespace bcos::storage2::rocksdb
 {
 
+namespace detail
+{
+struct EncodeProbe
+{
+    void operator()(bytesConstRef) const noexcept {}
+    void operator()(::rocksdb::SliceParts) const noexcept {}
+};
+}  // namespace detail
+
 template <class ResolverType, class Item>
-concept Resolver = requires(ResolverType&& resolver) {
-    { resolver.encode(std::declval<Item>(), std::declval<void (*)(bytesConstRef)>()) };
+concept PartEncoder = requires(ResolverType& resolver, const Item& item) {
+    { resolver.encodeParts(item, detail::EncodeProbe{}) } -> std::same_as<void>;
+};
+
+template <class ResolverType, class Item>
+concept ContiguousEncoder = requires(ResolverType& resolver, const Item& item) {
+    { resolver.encode(item, detail::EncodeProbe{}) } -> std::same_as<void>;
+};
+
+template <class ResolverType, class Item>
+concept Encoder = PartEncoder<ResolverType, Item> || ContiguousEncoder<ResolverType, Item>;
+
+template <class ResolverType, class Item>
+concept Resolver = Encoder<ResolverType, Item> && requires(ResolverType& resolver) {
     { resolver.decode(std::string_view{}) } -> std::convertible_to<Item>;
 };
 
 DERIVE_BCOS_EXCEPTION(RocksDBException);
+DERIVE_BCOS_EXCEPTION(ResolverException);
 
 template <class KeyType, class ValueType, Resolver<KeyType> KeyResolver,
     Resolver<ValueType> ValueResolver>
@@ -58,6 +82,86 @@ private:
                 }
             },
             m_rocksDB);
+    }
+
+    // The continuation runs before encodeParts()/encode() returns, keeping all borrowed parts
+    // alive. Nested key/value continuations extend that lifetime through WriteBatch::Put/Delete.
+    // Keys must produce an encoding; values without an encoding are skipped.
+    template <typename ResolverType, typename Item, typename Sink>
+        requires Encoder<ResolverType, std::remove_cvref_t<Item>>
+    static bool encodeOptional(ResolverType& resolver, Item&& item, Sink&& sink)
+    {
+        bool encoded = false;
+        auto continuation = [&](::rocksdb::SliceParts parts) {
+            if (encoded) [[unlikely]]
+            {
+                BOOST_THROW_EXCEPTION(
+                    ResolverException{} << errinfo_comment(
+                        "Resolver invoked the encoding continuation more than once"));
+            }
+            if (parts.num_parts < 0 || (parts.num_parts > 0 && parts.parts == nullptr)) [[unlikely]]
+            {
+                BOOST_THROW_EXCEPTION(ResolverException{}
+                                      << errinfo_comment("Resolver produced invalid slice parts"));
+            }
+            encoded = true;
+            sink(parts);
+        };
+
+        using ItemType = std::remove_cvref_t<Item>;
+        if constexpr (PartEncoder<ResolverType, ItemType>)
+        {
+            resolver.encodeParts(std::forward<Item>(item), std::move(continuation));
+        }
+        else
+        {
+            resolver.encode(std::forward<Item>(item), [&](bytesConstRef data) {
+                ::rocksdb::Slice part(reinterpret_cast<const char*>(data.data()), data.size());
+                continuation(::rocksdb::SliceParts(&part, 1));
+            });
+        }
+        return encoded;
+    }
+
+    template <typename ResolverType, typename Item, typename Sink>
+        requires Encoder<ResolverType, std::remove_cvref_t<Item>>
+    static void encodeRequired(ResolverType& resolver, Item&& item, Sink&& sink)
+    {
+        if (!encodeOptional(resolver, std::forward<Item>(item), std::forward<Sink>(sink)))
+            [[unlikely]]
+        {
+            BOOST_THROW_EXCEPTION(
+                ResolverException{} << errinfo_comment("Key resolver produced no encoding"));
+        }
+    }
+
+    template <typename ResolverType, typename Item, typename Continuation>
+        requires Encoder<ResolverType, std::remove_cvref_t<Item>>
+    static auto withKeySlice(ResolverType& resolver, Item&& item, Continuation&& continuation)
+        -> std::invoke_result_t<Continuation, const ::rocksdb::Slice&>
+    {
+        using Result = std::invoke_result_t<Continuation, const ::rocksdb::Slice&>;
+        static_assert(!std::is_void_v<Result>, "Key continuation must return a result");
+        std::optional<Result> result;
+        auto consume = [&](const ::rocksdb::Slice& slice) { result.emplace(continuation(slice)); };
+
+        encodeRequired(resolver, std::forward<Item>(item), [&](::rocksdb::SliceParts parts) {
+            if (parts.num_parts == 0)
+            {
+                consume(::rocksdb::Slice{});
+            }
+            else if (parts.num_parts == 1)
+            {
+                consume(parts.parts[0]);
+            }
+            else
+            {
+                std::string buffer;
+                ::rocksdb::Slice contiguous(parts, &buffer);
+                consume(contiguous);
+            }
+        });
+        return std::move(result.value());
     }
 
     Snapshot pinSnapshot()
@@ -111,18 +215,7 @@ public:
         return storage;
     }
 
-    // Single-key read and range-seek paths use a short-lived string for RocksDB Slice
-    // compatibility. Batch reads encode into one contiguous arena in readSomeRaw instead.
-    template <typename Resolver, typename Item>
-    static auto encodeToBuffer(Resolver& resolver, Item&& item) -> std::string
-    {
-        std::string buffer;
-        resolver.encode(std::forward<Item>(item), [&buffer](bytesConstRef data) {
-            buffer.assign(reinterpret_cast<const char*>(data.data()), data.size());
-        });
-        return buffer;
-    }
-
+    // Batch reads encode into one contiguous arena so every Slice stays alive through MultiGet.
     auto readSomeRaw(std::ranges::input_range auto&& keys, auto&&... /*args*/)
         -> task::Immediate<std::vector<StorageValueType<ValueType>>>
     {
@@ -135,12 +228,17 @@ public:
         for (auto&& key : keys)
         {
             auto offset = encodedKeys.size();
-            m_keyResolver.encode(std::forward<decltype(key)>(key), [&](bytesConstRef data) {
-                if (data.size() != 0)
-                {
-                    encodedKeys.append(reinterpret_cast<const char*>(data.data()), data.size());
-                }
-            });
+            encodeRequired(
+                m_keyResolver, std::forward<decltype(key)>(key), [&](::rocksdb::SliceParts parts) {
+                    for (int index = 0; index < parts.num_parts; ++index)
+                    {
+                        const auto& part = parts.parts[index];
+                        if (part.size() != 0)
+                        {
+                            encodedKeys.append(part.data(), part.size());
+                        }
+                    }
+                });
             encodedKeyOffsets.emplace_back(offset, encodedKeys.size() - offset);
         }
 
@@ -179,23 +277,22 @@ public:
     {
         (void)sizeof...(args);
 
-        auto encodedKey = encodeToBuffer(m_keyResolver, std::move(key));
-        ::rocksdb::PinnableSlice result;
-        auto status = rocksDBRef().Get(readOptions(), rocksDBRef().DefaultColumnFamily(),
-            ::rocksdb::Slice(std::ranges::data(encodedKey), std::ranges::size(encodedKey)),
-            &result);
-
-        if (!status.ok())
-        {
-            if (status.IsNotFound())
-            {
-                return StorageValueType<ValueType>{};
-            }
-            BOOST_THROW_EXCEPTION(
-                RocksDBException{} << bcos::Error::ErrorMessage(status.ToString()));
-        }
-
-        return StorageValueType<ValueType>{m_valueResolver.decode(result.ToStringView())};
+        return withKeySlice(m_keyResolver, std::move(key),
+            [&](const ::rocksdb::Slice& encodedKey) -> StorageValueType<ValueType> {
+                ::rocksdb::PinnableSlice result;
+                auto status = rocksDBRef().Get(
+                    readOptions(), rocksDBRef().DefaultColumnFamily(), encodedKey, &result);
+                if (!status.ok())
+                {
+                    if (status.IsNotFound())
+                    {
+                        return {};
+                    }
+                    BOOST_THROW_EXCEPTION(
+                        RocksDBException{} << bcos::Error::ErrorMessage(status.ToString()));
+                }
+                return {m_valueResolver.decode(result.ToStringView())};
+            });
     }
 
     auto readSome(std::ranges::input_range auto&& keys, auto&&... args)
@@ -229,12 +326,9 @@ public:
         ::rocksdb::WriteBatch writeBatch;
         for (auto&& [key, value] : keyValues)
         {
-            m_keyResolver.encode(key, [&](bytesConstRef keyData) {
-                m_valueResolver.encode(value, [&](bytesConstRef valueData) {
-                    writeBatch.Put(::rocksdb::Slice(reinterpret_cast<const char*>(keyData.data()),
-                                       keyData.size()),
-                        ::rocksdb::Slice(
-                            reinterpret_cast<const char*>(valueData.data()), valueData.size()));
+            encodeRequired(m_keyResolver, key, [&](::rocksdb::SliceParts keyParts) {
+                encodeOptional(m_valueResolver, value, [&](::rocksdb::SliceParts valueParts) {
+                    writeBatch.Put(keyParts, valueParts);
                 });
             });
         }
@@ -255,21 +349,24 @@ public:
         }
         else
         {
-            ::rocksdb::WriteOptions options;
-            m_keyResolver.encode(key, [&](bytesConstRef keyData) {
-                m_valueResolver.encode(value, [&](bytesConstRef valueData) {
-                    if (auto status = rocksDBRef().Put(options,
-                            ::rocksdb::Slice(
-                                reinterpret_cast<const char*>(keyData.data()), keyData.size()),
-                            ::rocksdb::Slice(
-                                reinterpret_cast<const char*>(valueData.data()), valueData.size()));
-                        !status.ok())
-                    {
-                        BOOST_THROW_EXCEPTION(
-                            RocksDBException{} << errinfo_comment(status.ToString()));
-                    }
-                });
+            ::rocksdb::WriteBatch writeBatch;
+            bool valueEncoded = false;
+            encodeRequired(m_keyResolver, key, [&](::rocksdb::SliceParts keyParts) {
+                valueEncoded =
+                    encodeOptional(m_valueResolver, value, [&](::rocksdb::SliceParts valueParts) {
+                        writeBatch.Put(keyParts, valueParts);
+                    });
             });
+            if (!valueEncoded)
+            {
+                return {};
+            }
+
+            ::rocksdb::WriteOptions options;
+            if (auto status = rocksDBRef().Write(options, &writeBatch); !status.ok())
+            {
+                BOOST_THROW_EXCEPTION(RocksDBException{} << errinfo_comment(status.ToString()));
+            }
             return {};
         }
     }
@@ -285,10 +382,8 @@ public:
 
         for (auto const& key : keys)
         {
-            m_keyResolver.encode(key, [&writeBatch](bytesConstRef data) {
-                writeBatch.Delete(
-                    ::rocksdb::Slice(reinterpret_cast<const char*>(data.data()), data.size()));
-            });
+            encodeRequired(m_keyResolver, key,
+                [&writeBatch](::rocksdb::SliceParts keyParts) { writeBatch.Delete(keyParts); });
         }
 
         ::rocksdb::WriteOptions options;
@@ -310,21 +405,16 @@ public:
         while (auto keyValue = co_await range.next())
         {
             auto&& [key, variantValue] = *keyValue;
-            m_keyResolver.encode(key, [&](bytesConstRef keyData) {
+            encodeRequired(m_keyResolver, key, [&](::rocksdb::SliceParts keyParts) {
                 if (auto* value = std::get_if<ValueType>(std::addressof(variantValue)))
                 {
-                    m_valueResolver.encode(*value, [&](bytesConstRef valueData) {
-                        writeBatch.Put(
-                            ::rocksdb::Slice(
-                                reinterpret_cast<const char*>(keyData.data()), keyData.size()),
-                            ::rocksdb::Slice(
-                                reinterpret_cast<const char*>(valueData.data()), valueData.size()));
+                    encodeOptional(m_valueResolver, *value, [&](::rocksdb::SliceParts valueParts) {
+                        writeBatch.Put(keyParts, valueParts);
                     });
                 }
                 else
                 {
-                    writeBatch.Delete(::rocksdb::Slice(
-                        reinterpret_cast<const char*>(keyData.data()), keyData.size()));
+                    writeBatch.Delete(keyParts);
                 }
             });
         }
@@ -410,10 +500,11 @@ public:
     task::Immediate<Iterator> range() { return rangeImpl(*this); }
 
     task::Immediate<Iterator> range(storage2::RANGE_SEEK_TYPE /*unused*/, auto&& startKey)
+        requires Encoder<KeyResolver, std::remove_cvref_t<decltype(startKey)>>
     {
-        auto encodedKey = encodeToBuffer(m_keyResolver, startKey);
-        ::rocksdb::Slice slice(std::ranges::data(encodedKey), std::ranges::size(encodedKey));
-        return rangeImpl(*this, std::addressof(slice));
+        return withKeySlice(m_keyResolver, startKey, [&](const ::rocksdb::Slice& encodedKey) {
+            return rangeImpl(*this, std::addressof(encodedKey));
+        });
     }
 };
 
