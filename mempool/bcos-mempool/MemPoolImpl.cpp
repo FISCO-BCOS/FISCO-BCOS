@@ -12,7 +12,7 @@
 
 int64_t bcos::txpool::TransactionData::importTime() const
 {
-    return m_transaction->importTime();
+    return m_importTime;
 }
 bcos::crypto::HashType bcos::txpool::TransactionData::hash() const
 {
@@ -49,7 +49,8 @@ std::optional<int64_t> bcos::txpool::parseNonce(std::string_view view)
     return nonce;
 }
 
-bcos::txpool::TransactionData::TransactionData(protocol::Transaction::Ptr transaction)
+bcos::txpool::TransactionData::TransactionData(
+    protocol::Transaction::Ptr transaction, int64_t importTime)
   : m_transaction(std::move(transaction)),
     m_nonce([&]() {
         auto view = m_transaction->nonce();
@@ -60,7 +61,8 @@ bcos::txpool::TransactionData::TransactionData(protocol::Transaction::Ptr transa
         }
         return *nonce;
     }()),
-    m_bodySize(m_transaction->size())
+    m_bodySize(m_transaction->size()),
+    m_importTime(importTime)
 {}
 /// The shared body of add() and tryAdd(). The caller holds m_mutex; the lookup and the insert
 /// are one step under it, which is what makes tryAdd's reservation atomic.
@@ -132,16 +134,17 @@ bcos::protocol::TransactionStatus bcos::txpool::MemPoolImpl::insertLocked(
         return TransactionStatus::AlreadyInTxPool;
     }
 
-    // Stamp the admission time so the lifetime eviction has something to compare; a
-    // caller-set importTime (the other pool stamps at admission too) is kept.
-    if (transaction->importTime() <= 0)
+    auto importTime = currentTime();
+    auto const& sequenceIndex = m_transactions.get<3>();
+    if (!sequenceIndex.empty())
     {
-        transaction->setImportTime(static_cast<int64_t>(utcTime()));
+        importTime = std::max(importTime, sequenceIndex.back().importTime());
     }
+    transaction->setImportTime(importTime);
 
     try
     {
-        TransactionData transactionData{std::move(transaction)};
+        TransactionData transactionData{std::move(transaction), importTime};
         if ((m_config.maxTransactionBytes != 0 &&
                 transactionData.bodySize() > m_config.maxTransactionBytes) ||
             (m_config.maxTotalTransactionBytes != 0 &&
@@ -429,6 +432,60 @@ bcos::txpool::MemPoolImpl::blobsByVersionedHashes(
         }
     }
     return out;
+}
+
+bcos::txpool::MemPoolImpl::~MemPoolImpl()
+{
+    stopCleanup();
+}
+
+void bcos::txpool::MemPoolImpl::startCleanup()
+{
+    std::lock_guard lock(m_cleanupMutex);
+    if (m_config.txLifetimeMs <= 0 || m_cleanupThread.joinable())
+    {
+        return;
+    }
+    m_cleanupStopped = false;
+    m_cleanupThread = std::thread([this] {
+        auto lastStats = std::chrono::steady_clock::now();
+        std::unique_lock lock(m_cleanupMutex);
+        while (!m_cleanupCv.wait_for(lock,
+            std::chrono::milliseconds{std::max<int64_t>(1, m_config.cleanupIntervalMs)},
+            [this] { return m_cleanupStopped; }))
+        {
+            {
+                std::unique_lock poolLock(m_mutex);
+                evictExpiredLocked();
+            }
+            auto stats = this->stats();
+            auto const now = std::chrono::steady_clock::now();
+            if (m_config.statsIntervalMs > 0 &&
+                now - lastStats >= std::chrono::milliseconds{m_config.statsIntervalMs})
+            {
+                MEMPOOL_LOG(INFO) << LOG_DESC("MemPoolImpl: stats")
+                                  << LOG_KV("transactions", stats.transactions)
+                                  << LOG_KV("transactionBytes", stats.transactionBytes)
+                                  << LOG_KV("blobBytes", stats.blobBytes)
+                                  << LOG_KV("expired", stats.expiredTransactions)
+                                  << LOG_KV("capacityEvicted", stats.capacityEvictedTransactions);
+                lastStats = now;
+            }
+        }
+    });
+}
+
+void bcos::txpool::MemPoolImpl::stopCleanup()
+{
+    {
+        std::lock_guard lock(m_cleanupMutex);
+        m_cleanupStopped = true;
+    }
+    m_cleanupCv.notify_all();
+    if (m_cleanupThread.joinable())
+    {
+        m_cleanupThread.join();
+    }
 }
 
 void bcos::txpool::MemPoolImpl::add(protocol::Transaction::Ptr transaction)

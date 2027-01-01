@@ -38,10 +38,12 @@ struct GossipTestPeer
 
 struct GossipTestFixture
 {
-    GossipTestFixture()
+    explicit GossipTestFixture(
+        std::chrono::milliseconds retryInterval = std::chrono::milliseconds{5000})
       : hashImpl(std::make_shared<crypto::Keccak256>()),
         memPool(txpool::MemPoolConfig{.chainKind = txpool::ChainKind::L1}),
-        service(memPool,
+        service(
+            memPool,
             [this](protocol::Transaction& tx,
                 txpool::AdmissionBudget&) -> task::Task<protocol::TransactionStatus> {
                 // The production wrapper is TxValidator::verify(Required); the stub keeps
@@ -49,7 +51,8 @@ struct GossipTestFixture
                 crypto::Secp256k1Crypto secp;
                 tx.verify(*hashImpl, secp);
                 co_return protocol::TransactionStatus::None;
-            })
+            },
+            retryInterval)
     {}
 
     std::shared_ptr<crypto::Keccak256> hashImpl;
@@ -152,6 +155,27 @@ BOOST_AUTO_TEST_CASE(transactionsIngressAdmittedToPool)
     gossipDeliver(service, *peer.state, eth::frameId(eth::msg::Transactions),
         eth::encodeTransactions(eth::TransactionsMessage{.transactions = {raw}}));
     BOOST_CHECK(memPool.get(std::vector<crypto::HashType>{txHash}).front());
+}
+
+BOOST_AUTO_TEST_CASE(gossipAdmissionIsForwardedToOtherPeersOnly)
+{
+    crypto::Secp256k1Crypto secp;
+    auto key = secp.generateKeyPair();
+    auto web3Tx = gossipMakeTransfer(0, Address("1212121212121212121212121212121212121212"));
+    auto raw = gossipSign(web3Tx, *key);
+    auto const txHash = web3Tx.txHash();
+    GossipTestPeer source, other;
+    service.addPeer(source.state);
+    service.addPeer(other.state);
+
+    gossipDeliver(service, *source.state, eth::frameId(eth::msg::Transactions),
+        eth::encodeTransactions(eth::TransactionsMessage{.transactions = {raw}}));
+    BOOST_CHECK(source.frames.empty());
+    BOOST_REQUIRE_EQUAL(other.frames.size(), 1U);
+    auto announcement =
+        eth::decodeNewPooledTransactionHashes(bcos::ref(other.frames.front().second));
+    BOOST_REQUIRE(announcement.has_value());
+    BOOST_CHECK(announcement->hashes == std::vector<bcos::h256>{txHash});
 }
 
 BOOST_AUTO_TEST_CASE(blobWrapperIngressAdmittedWithSidecar)
@@ -311,6 +335,28 @@ BOOST_AUTO_TEST_CASE(newPooledTransactionHashesTriggersSingleRequest)
     BOOST_REQUIRE(request2.has_value());
     BOOST_REQUIRE_EQUAL(request2->hashes.size(), 1);
     BOOST_CHECK(request2->hashes.front() == hash2);
+}
+
+BOOST_AUTO_TEST_CASE(fetchCanRetryFromAnotherPeerAfterTheRetryInterval)
+{
+    GossipTestFixture retryFixture{std::chrono::milliseconds{0}};
+    auto const hash = h256("abababababababababababababababababababababababababababababababab");
+    eth::NewPooledTransactionHashesMessage announcement{
+        .types = {0x02}, .sizes = {128}, .hashes = {hash}};
+    auto const payload = eth::encodeNewPooledTransactionHashes(announcement);
+    GossipTestPeer first, second;
+    gossipDeliver(retryFixture.service, *first.state,
+        eth::frameId(eth::msg::NewPooledTransactionHashes), payload);
+    gossipDeliver(retryFixture.service, *second.state,
+        eth::frameId(eth::msg::NewPooledTransactionHashes), payload);
+    BOOST_REQUIRE_EQUAL(first.frames.size(), 1U);
+    BOOST_REQUIRE_EQUAL(second.frames.size(), 1U);
+    auto firstRequest = eth::decodeGetPooledTransactions(bcos::ref(first.frames.front().second));
+    auto secondRequest = eth::decodeGetPooledTransactions(bcos::ref(second.frames.front().second));
+    BOOST_REQUIRE(firstRequest.has_value());
+    BOOST_REQUIRE(secondRequest.has_value());
+    BOOST_CHECK(firstRequest->hashes == std::vector<bcos::h256>{hash});
+    BOOST_CHECK(secondRequest->hashes == std::vector<bcos::h256>{hash});
 }
 
 BOOST_AUTO_TEST_CASE(getPooledTransactionsServedWithExactEnvelope)

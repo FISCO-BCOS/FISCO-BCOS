@@ -19,13 +19,16 @@
 #include <boost/multi_index/sequenced_index.hpp>
 #include <boost/multi_index_container.hpp>
 #include <algorithm>
+#include <chrono>
 #include <concepts>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <queue>
 #include <ranges>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -49,6 +52,7 @@ struct TransactionData
     protocol::Transaction::Ptr m_transaction;
     int64_t m_nonce;
     std::size_t m_bodySize;
+    int64_t m_importTime;
 
     int64_t importTime() const;
     crypto::HashType hash() const;
@@ -57,7 +61,7 @@ struct TransactionData
     u256 feeTip() const;
     std::size_t bodySize() const { return m_bodySize; }
 
-    TransactionData(protocol::Transaction::Ptr transaction);
+    TransactionData(protocol::Transaction::Ptr transaction, int64_t importTime);
 };
 
 inline std::size_t blobSidecarSize(engine::BlobTxSidecar const& sidecar)
@@ -137,6 +141,9 @@ struct MemPoolConfig
     /// Canonical head used to reject validation results captured before a chain update.
     std::function<crypto::HashType()> headHash{};
     protocol::BlobForkTimes blobForks{};
+    std::function<int64_t()> clock{};
+    int64_t cleanupIntervalMs = 1000;
+    int64_t statsIntervalMs = 60 * 1000;
 };
 
 /// Static fee keys of a transaction, without the block's base fee: the most the
@@ -207,6 +214,15 @@ struct PooledTransaction
     protocol::Transaction::Ptr transaction;
     int64_t nonce = 0;
     bool pending = false;  ///< sealable now (false = queued)
+};
+
+struct MemPoolStats
+{
+    std::size_t transactions = 0;
+    std::size_t transactionBytes = 0;
+    std::size_t blobBytes = 0;
+    uint64_t expiredTransactions = 0;
+    uint64_t capacityEvictedTransactions = 0;
 };
 
 template <class TransactionsType>
@@ -303,6 +319,17 @@ private:
     // mutable: the const query entries (blobSidecar / blobsByVersionedHashes) lock it too.
     mutable std::mutex m_mutex;
     MemPoolConfig m_config;
+    uint64_t m_expiredTransactions = 0;
+    uint64_t m_capacityEvictedTransactions = 0;
+    std::mutex m_cleanupMutex;
+    std::condition_variable m_cleanupCv;
+    std::thread m_cleanupThread;
+    bool m_cleanupStopped = false;
+
+    int64_t currentTime() const
+    {
+        return m_config.clock ? m_config.clock() : static_cast<int64_t>(utcTime());
+    }
 
     /// The mempool stores the sender as raw address bytes (TransactionImpl::sender());
     /// convert them to an evmc_address so EVMAccount resolves the same account table path
@@ -408,11 +435,12 @@ private:
         {
             return;
         }
-        auto const cutoff = static_cast<int64_t>(utcTime()) - m_config.txLifetimeMs;
+        auto const cutoff = currentTime() - m_config.txLifetimeMs;
         auto& sequenceIndex = m_transactions.get<3>();
         while (!sequenceIndex.empty() && sequenceIndex.front().importTime() < cutoff)
         {
             eraseTransactionLocked(sequenceIndex, sequenceIndex.begin());
+            ++m_expiredTransactions;
         }
     }
 
@@ -435,6 +463,7 @@ private:
                 std::make_tuple(sender, std::numeric_limits<int64_t>::max()));
             --tail;
             eraseTransactionLocked(nonceIndex, tail);
+            ++m_capacityEvictedTransactions;
         }
     }
 
@@ -485,6 +514,19 @@ private:
 public:
     /// The default config is the FISCO-lane pool; the Ethereum lanes pass a config.
     explicit MemPoolImpl(MemPoolConfig config = {}) : m_config(std::move(config)) {}
+    ~MemPoolImpl();
+
+    void startCleanup();
+    void stopCleanup();
+    MemPoolStats stats() const
+    {
+        std::lock_guard lock(m_mutex);
+        return MemPoolStats{.transactions = m_transactions.size(),
+            .transactionBytes = m_transactionBytes,
+            .blobBytes = m_blobBytes,
+            .expiredTransactions = m_expiredTransactions,
+            .capacityEvictedTransactions = m_capacityEvictedTransactions};
+    }
 
     MemPoolConfig const& config() const { return m_config; }
 
