@@ -107,6 +107,35 @@ BOOST_AUTO_TEST_CASE(ethereumMempoolMaxTxsPerSender)
     }
 }
 
+BOOST_AUTO_TEST_CASE(ethereumMempoolByteLimits)
+{
+    LoaderProbe defaults;
+    defaults.loadEthereumConfig(fromIni("[ethereum]\n"));
+    BOOST_CHECK_EQUAL(defaults.ethereumMempoolMaxTransactionBytes(), 128 * 1024);
+    BOOST_CHECK_EQUAL(defaults.ethereumMempoolMaxTotalTransactionBytes(), 128 * 1024 * 1024);
+    BOOST_CHECK_EQUAL(defaults.ethereumMempoolMaxTotalBlobBytes(), 1ULL << 30);
+
+    LoaderProbe custom;
+    custom.loadEthereumConfig(
+        fromIni("[ethereum]\nmempool_max_transaction_bytes=1024\n"
+                "mempool_max_total_transaction_bytes=2048\n"
+                "mempool_max_total_blob_bytes=4096\n"));
+    BOOST_CHECK_EQUAL(custom.ethereumMempoolMaxTransactionBytes(), 1024);
+    BOOST_CHECK_EQUAL(custom.ethereumMempoolMaxTotalTransactionBytes(), 2048);
+    BOOST_CHECK_EQUAL(custom.ethereumMempoolMaxTotalBlobBytes(), 4096);
+
+    for (auto const* key : {"mempool_max_transaction_bytes", "mempool_max_total_transaction_bytes",
+             "mempool_max_total_blob_bytes"})
+    {
+        LoaderProbe probe;
+        BOOST_CHECK_EXCEPTION(
+            probe.loadEthereumConfig(fromIni(std::string("[ethereum]\n") + key + "=0\n")),
+            InvalidConfig, [key](InvalidConfig const& e) {
+                return errinfoContains(e, std::string(key) + " must be in [1, 1099511627776]");
+            });
+    }
+}
+
 BOOST_AUTO_TEST_CASE(ethereumDepositContractAddress)
 {
     // Default (key absent or empty): the Ethereum mainnet deposit contract.

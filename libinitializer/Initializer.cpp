@@ -364,27 +364,24 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
     m_txpoolInitializer = std::make_shared<TxPoolInitializer>(m_nodeConfig, m_protocolInitializer,
         m_frontServiceInitializer->front(), ledger, *m_ioServicePool->getIOService(),
         m_ioServicePool, m_ledgerConfigState);
-    // executor_version==2 (the pure-Ethereum executor): the mempool runs the L1 fee market —
-    // blob transactions admitted, fee-ordered sealing, fee-bump replacement. A v2 genesis
-    // (either v2 driver: Engine or [debug] enable) additionally sizes the pool (capacity,
-    // lifetime) and resolves the per-transaction blob limit dynamically: the EIP-7840 schedule
-    // evaluated at the chain head's timestamp — LedgerConfigState is republished with every
-    // committed block (MultiVersionScheduler's commitBlock wrapper, the engine services' commit
-    // lanes, and the devp2p sync loop in EthereumSyncInitializer) and carries the head header's
-    // millisecond timestamp. The OP lane (executor_version >= 3) runs the same fee market
-    // without blob transactions and sizes the pool from the same keys; the FISCO lanes keep
-    // the default pool (no fee market, blobs refused, first come first served).
+    // Every engine lane has count and byte budgets. executor_version==2 runs the L1 fee market;
+    // a v2 genesis also resolves the blob limit dynamically from the chain head's timestamp.
+    // OP runs the same fee market without blobs, while FISCO keeps first-come-first-served
+    // nonce admission and refuses blobs.
     bcos::txpool::MemPoolConfig memPoolConfig;
+    memPoolConfig.capacity = m_nodeConfig->ethereumMempoolCapacity();
+    memPoolConfig.txLifetimeMs = m_nodeConfig->ethereumMempoolTxLifetimeMinutes() * 60 * 1000;
+    memPoolConfig.maxTxsPerSender = m_nodeConfig->ethereumMempoolMaxTxsPerSender();
+    memPoolConfig.maxTransactionBytes = m_nodeConfig->ethereumMempoolMaxTransactionBytes();
+    memPoolConfig.maxTotalTransactionBytes =
+        m_nodeConfig->ethereumMempoolMaxTotalTransactionBytes();
+    memPoolConfig.maxTotalBlobBytes = m_nodeConfig->ethereumMempoolMaxTotalBlobBytes();
     if (m_executorVersion == bcos::ledger::ETHEREUM_EXECUTOR_VERSION)
     {
         memPoolConfig.chainKind = bcos::txpool::ChainKind::L1;
         if (m_nodeConfig->executorVersion() == bcos::ledger::ETHEREUM_EXECUTOR_VERSION)
         {
             auto const forkSchedule = EthereumSyncInitializer::evmcForkSchedule(*m_nodeConfig);
-            memPoolConfig.capacity = m_nodeConfig->ethereumMempoolCapacity();
-            memPoolConfig.txLifetimeMs =
-                m_nodeConfig->ethereumMempoolTxLifetimeMinutes() * 60 * 1000;
-            memPoolConfig.maxTxsPerSender = m_nodeConfig->ethereumMempoolMaxTxsPerSender();
             memPoolConfig.blobForks =
                 bcos::protocol::BlobForkTimes{.cancunTime = forkSchedule.cancunTime,
                     .pragueTime = forkSchedule.pragueTime,
@@ -400,9 +397,6 @@ void Initializer::init(bcos::protocol::NodeArchitectureType _nodeArchType,
     {
         // OP keeps pooled txs through finality for rewinds. Bound their retention.
         memPoolConfig.chainKind = bcos::txpool::ChainKind::Op;
-        memPoolConfig.capacity = m_nodeConfig->ethereumMempoolCapacity();
-        memPoolConfig.txLifetimeMs = m_nodeConfig->ethereumMempoolTxLifetimeMinutes() * 60 * 1000;
-        memPoolConfig.maxTxsPerSender = m_nodeConfig->ethereumMempoolMaxTxsPerSender();
     }
     m_memPoolInitializer = MemPoolInitializer::build(memPoolConfig);
 

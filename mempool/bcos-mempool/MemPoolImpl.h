@@ -47,14 +47,30 @@ struct TransactionData
 {
     protocol::Transaction::Ptr m_transaction;
     int64_t m_nonce;
+    std::size_t m_bodySize;
 
     int64_t importTime() const;
     crypto::HashType hash() const;
     std::string_view sender() const;
     int64_t nonce() const;
+    u256 feeTip() const;
+    std::size_t bodySize() const { return m_bodySize; }
 
     TransactionData(protocol::Transaction::Ptr transaction);
 };
+
+inline std::size_t blobSidecarSize(engine::BlobTxSidecar const& sidecar)
+{
+    std::size_t size = 0;
+    for (auto const* items : {&sidecar.blobs, &sidecar.commitments, &sidecar.proofs})
+    {
+        for (auto const& item : *items)
+        {
+            size += item.size();
+        }
+    }
+    return size;
+}
 
 /// Which chain shape the pool serves. The kind fixes two admission rules at once: whether a
 /// taken (sender, nonce) is a fee-market decision (the incoming transaction must outbid the
@@ -90,8 +106,8 @@ inline constexpr int64_t c_minSealGas = 21000;
 struct MemPoolConfig
 {
     ChainKind chainKind = ChainKind::Fisco;
-    /// Max pooled transactions; 0 = unlimited (the Fisco default). When full, the cheapest
-    /// transaction by static tip key is evicted.
+    /// Max pooled transactions; 0 = unlimited (the Fisco default). On overflow, the cheapest
+    /// account by static tip key loses its highest-nonce transaction.
     std::size_t capacity = 0;
     /// Milliseconds a transaction may sit in the pool before it is evicted; 0 = never
     /// expires (the Fisco default).
@@ -102,6 +118,10 @@ struct MemPoolConfig
     /// which has no per-account cap on executable transactions (AccountSlots 16 is a
     /// guaranteed minimum under global pressure; AccountQueue 64 bounds gapped ones only).
     std::size_t maxTxsPerSender = 0;
+    /// Byte limits for transaction payloads and blob sidecars; 0 = unlimited.
+    std::size_t maxTransactionBytes = 0;
+    std::size_t maxTotalTransactionBytes = 0;
+    std::size_t maxTotalBlobBytes = 0;
     /// EIP-4844: max blob versioned hashes one transaction may carry (L1 only).
     std::size_t maxBlobsPerTransaction = 6;
     /// When set (EL mode), the per-transaction blob limit resolves dynamically instead of
@@ -224,6 +244,8 @@ private:
     //        - 快速按发送者分组遍历（一个 sender 对应多笔交易），用于按 sender 遍历；
     //   3 -> SequenceIndex（sequenced）
     //        - 维护插入顺序（FIFO），便于基于时间/先来先服务的策略，用于超时淘汰；
+    //   4 -> PriceIndex（ordered_non_unique by (feeTip, hash)）
+    //        - 对数复杂度定位低价账户，用于容量和字节预算淘汰；
     //
     // Notes:
     // - ordered_unique composite key uses (sender, nonce) to avoid duplicates and keep
@@ -246,13 +268,21 @@ private:
                 bcos::crypto::HashType, &TransactionData::hash>>,
             boost::multi_index::hashed_non_unique<boost::multi_index::const_mem_fun<TransactionData,
                 std::string_view, &TransactionData::sender>>,
-            boost::multi_index::sequenced<>>>;
+            boost::multi_index::sequenced<>,
+            boost::multi_index::ordered_non_unique<boost::multi_index::composite_key<
+                TransactionData,
+                boost::multi_index::const_mem_fun<TransactionData, u256, &TransactionData::feeTip>,
+                boost::multi_index::const_mem_fun<TransactionData, bcos::crypto::HashType,
+                    &TransactionData::hash>>>>>;
 
     Transactions m_transactions;
+    std::size_t m_transactionBytes = 0;
+    std::size_t m_blobBytes = 0;
     /// EIP-4844 blob sidecars of pooled blob transactions, keyed by transaction hash (L1
     /// only; the Fisco and Op pools never admit blob transactions). Registered atomically with the
     /// admission that carries them and dropped at every eviction point below, so the map
-    /// can never hold a sidecar whose transaction is gone. Guarded by m_mutex.
+    /// can never hold a sidecar whose transaction is gone. The map and m_blobBytes are guarded by
+    /// m_mutex.
     std::unordered_map<crypto::HashType, engine::BlobTxSidecar> m_blobSidecars;
     // Allocate the shared history when its first consumer starts listening. The pool mutex
     // protects both the admission decision and publication, so hashes are ordered by admission.
@@ -310,6 +340,34 @@ private:
     protocol::TransactionStatus insertLocked(protocol::Transaction::Ptr transaction,
         OnTakenNonce onTakenNonce, std::optional<engine::BlobTxSidecar> sidecar);
 
+    void eraseBlobSidecarLocked(crypto::HashType const& hash)
+    {
+        if (auto it = m_blobSidecars.find(hash); it != m_blobSidecars.end())
+        {
+            m_blobBytes -= blobSidecarSize(it->second);
+            m_blobSidecars.erase(it);
+        }
+    }
+
+    void registerBlobSidecarLocked(
+        crypto::HashType const& hash, std::optional<engine::BlobTxSidecar>& sidecar)
+    {
+        if (sidecar)
+        {
+            m_blobBytes += blobSidecarSize(*sidecar);
+            m_blobSidecars.emplace(hash, std::move(*sidecar));
+        }
+    }
+
+    template <class Index>
+    auto eraseTransactionLocked(Index& index, typename Index::iterator it)
+        -> decltype(index.erase(it))
+    {
+        eraseBlobSidecarLocked(it->hash());
+        m_transactionBytes -= it->bodySize();
+        return index.erase(it);
+    }
+
     /// Drop transactions older than the configured lifetime; a no-op when the lifetime
     /// is 0 (the default; the FISCO lanes never set it). The sequenced index is insertion order and
     /// every insert stamps importTime, so the expired transactions form a prefix of it.
@@ -323,33 +381,29 @@ private:
         auto& sequenceIndex = m_transactions.get<3>();
         while (!sequenceIndex.empty() && sequenceIndex.front().importTime() < cutoff)
         {
-            m_blobSidecars.erase(sequenceIndex.front().hash());
-            sequenceIndex.pop_front();
+            eraseTransactionLocked(sequenceIndex, sequenceIndex.begin());
         }
     }
 
-    /// Enforce the configured capacity by evicting the cheapest transaction (lowest
-    /// static tip key; the first minimum found wins the tie) until the pool fits. A no-op
-    /// when the capacity is 0 (unlimited — the default; the FISCO lanes never set it).
+    /// Evict the highest nonce of the account containing the cheapest transaction. Choosing
+    /// the suffix preserves the account's executable prefix and uses the ordered price index.
     void evictOverCapacityLocked()
     {
-        if (m_config.capacity == 0)
+        auto const overCapacity = [this] {
+            return (m_config.capacity != 0 && m_transactions.size() > m_config.capacity) ||
+                   (m_config.maxTotalTransactionBytes != 0 &&
+                       m_transactionBytes > m_config.maxTotalTransactionBytes) ||
+                   (m_config.maxTotalBlobBytes != 0 && m_blobBytes > m_config.maxTotalBlobBytes);
+        };
+        while (overCapacity())
         {
-            return;
-        }
-        auto& sequenceIndex = m_transactions.get<3>();
-        while (m_transactions.size() > m_config.capacity)
-        {
-            auto cheapest = sequenceIndex.begin();
-            for (auto it = sequenceIndex.begin(); it != sequenceIndex.end(); ++it)
-            {
-                if (feeTipKey(*it->m_transaction) < feeTipKey(*cheapest->m_transaction))
-                {
-                    cheapest = it;
-                }
-            }
-            m_blobSidecars.erase(cheapest->hash());
-            sequenceIndex.erase(cheapest);
+            auto& priceIndex = m_transactions.get<4>();
+            std::string const sender{priceIndex.begin()->sender()};
+            auto& nonceIndex = m_transactions.get<0>();
+            auto tail = nonceIndex.upper_bound(
+                std::make_tuple(sender, std::numeric_limits<int64_t>::max()));
+            --tail;
+            eraseTransactionLocked(nonceIndex, tail);
         }
     }
 
@@ -364,8 +418,7 @@ private:
             auto end = senderNonceIndex.upper_bound(std::make_tuple(sender, nonce));
             for (auto it = start; it != end;)
             {
-                m_blobSidecars.erase(it->hash());
-                it = senderNonceIndex.erase(it);
+                it = eraseTransactionLocked(senderNonceIndex, it);
             }
         }
     }
@@ -375,6 +428,22 @@ public:
     explicit MemPoolImpl(MemPoolConfig config = {}) : m_config(std::move(config)) {}
 
     MemPoolConfig const& config() const { return m_config; }
+
+    std::size_t size() const
+    {
+        std::lock_guard lock(m_mutex);
+        return m_transactions.size();
+    }
+    std::size_t transactionBytes() const
+    {
+        std::lock_guard lock(m_mutex);
+        return m_transactionBytes;
+    }
+    std::size_t blobBytes() const
+    {
+        std::lock_guard lock(m_mutex);
+        return m_blobBytes;
+    }
 
     /// The per-transaction blob limit in force now: the EIP-7840 schedule resolved at the
     /// chain head's timestamp when the config wires a provider (EL mode), else the static
@@ -440,7 +509,8 @@ public:
     /// through that gap both pass -- the TOCTOU FIB-51 removed from the other pool.
     ///
     /// @return None when the transaction is now in the pool; AlreadyInTxPool, NonceCheckFail,
-    /// ReplacementUnderpriced, SenderTxLimitExceeded or Malformed when it is not. THROWS on a
+    /// ReplacementUnderpriced, SenderTxLimitExceeded, TxPoolIsFull or Malformed when it is not.
+    /// THROWS on a
     /// null or tainted transaction, and on a blob transaction where the kind admits none: none
     /// of those is a verdict about an otherwise well-formed transaction -- they mean the caller
     /// skipped admission, so they must not be reportable as one of its statuses. On L1 a blob
@@ -694,8 +764,7 @@ public:
                 auto end = senderNonceIndex.upper_bound(std::make_tuple(sender, nonce - 1));
                 for (auto eraseIt = start; eraseIt != end;)
                 {
-                    m_blobSidecars.erase(eraseIt->hash());
-                    eraseIt = senderNonceIndex.erase(eraseIt);
+                    eraseIt = eraseTransactionLocked(senderNonceIndex, eraseIt);
                 }
             }
 
@@ -784,8 +853,10 @@ public:
         auto& hashIndex = m_transactions.get<1>();
         for (auto const& hash : hashes)
         {
-            m_blobSidecars.erase(hash);
-            hashIndex.erase(hash);
+            if (auto it = hashIndex.find(hash); it != hashIndex.end())
+            {
+                eraseTransactionLocked(hashIndex, it);
+            }
         }
     }
 

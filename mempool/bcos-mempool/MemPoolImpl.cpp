@@ -26,6 +26,10 @@ int64_t bcos::txpool::TransactionData::nonce() const
 {
     return m_nonce;
 }
+bcos::u256 bcos::txpool::TransactionData::feeTip() const
+{
+    return feeTipKey(*m_transaction);
+}
 std::optional<int64_t> bcos::txpool::parseNonce(std::string_view view)
 {
     // Web3 transactions store the nonce as a "0x"-prefixed hex string
@@ -46,7 +50,8 @@ std::optional<int64_t> bcos::txpool::parseNonce(std::string_view view)
 }
 
 bcos::txpool::TransactionData::TransactionData(protocol::Transaction::Ptr transaction)
-  : m_transaction(std::move(transaction)), m_nonce([&]() {
+  : m_transaction(std::move(transaction)),
+    m_nonce([&]() {
         auto view = m_transaction->nonce();
         auto nonce = parseNonce(view);
         if (!nonce.has_value())
@@ -54,7 +59,8 @@ bcos::txpool::TransactionData::TransactionData(protocol::Transaction::Ptr transa
             bcos::throwTrace(InvalidNonce{} << bcos::errinfo_comment(std::string{view}));
         }
         return *nonce;
-    }())
+    }()),
+    m_bodySize(m_transaction->size())
 {}
 /// The shared body of add() and tryAdd(). The caller holds m_mutex; the lookup and the insert
 /// are one step under it, which is what makes tryAdd's reservation atomic.
@@ -131,6 +137,16 @@ bcos::protocol::TransactionStatus bcos::txpool::MemPoolImpl::insertLocked(
     try
     {
         TransactionData transactionData{std::move(transaction)};
+        if ((m_config.maxTransactionBytes != 0 &&
+                transactionData.bodySize() > m_config.maxTransactionBytes) ||
+            (m_config.maxTotalTransactionBytes != 0 &&
+                transactionData.bodySize() > m_config.maxTotalTransactionBytes) ||
+            (m_config.maxTotalBlobBytes != 0 && sidecar &&
+                blobSidecarSize(*sidecar) > m_config.maxTotalBlobBytes))
+        {
+            return TransactionStatus::TxPoolIsFull;
+        }
+        auto const bodySize = transactionData.bodySize();
         auto const position = nonceIndex.lower_bound(
             std::make_tuple(transactionData.sender(), transactionData.nonce()));
         if (position != nonceIndex.end() && position->sender() == transactionData.sender() &&
@@ -161,13 +177,10 @@ bcos::protocol::TransactionStatus bcos::txpool::MemPoolImpl::insertLocked(
             // would leave a fresh importTime early in that sequence, and every older
             // transaction behind it would stop expiring for as long as the slot kept being
             // re-bid -- reachable from eth_sendRawTransaction now that tryAdd() replaces.
-            m_blobSidecars.erase(position->hash());
-            nonceIndex.erase(position);
+            eraseTransactionLocked(nonceIndex, position);
             nonceIndex.emplace(std::move(transactionData));
-            if (sidecar.has_value())
-            {
-                m_blobSidecars.emplace(hash, std::move(*sidecar));
-            }
+            m_transactionBytes += bodySize;
+            registerBlobSidecarLocked(hash, sidecar);
             if (onTakenNonce == OnTakenNonce::Refuse && !m_pendingAdmissions.empty())
             {
                 m_pendingAdmissions[m_nextPendingAdmission % PENDING_ADMISSION_HISTORY_CAPACITY] =
@@ -182,10 +195,8 @@ bcos::protocol::TransactionStatus bcos::txpool::MemPoolImpl::insertLocked(
             return TransactionStatus::SenderTxLimitExceeded;
         }
         nonceIndex.emplace_hint(position, std::move(transactionData));
-        if (sidecar.has_value())
-        {
-            m_blobSidecars.emplace(hash, std::move(*sidecar));
-        }
+        m_transactionBytes += bodySize;
+        registerBlobSidecarLocked(hash, sidecar);
         evictOverCapacityLocked();
         if (!hashIndex.contains(hash))
         {
