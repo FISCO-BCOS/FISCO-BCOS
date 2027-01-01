@@ -168,6 +168,12 @@ bcos::protocol::TransactionStatus bcos::txpool::MemPoolImpl::insertLocked(
             {
                 m_blobSidecars.emplace(hash, std::move(*sidecar));
             }
+            if (onTakenNonce == OnTakenNonce::Refuse && !m_pendingAdmissions.empty())
+            {
+                m_pendingAdmissions[m_nextPendingAdmission % PENDING_ADMISSION_HISTORY_CAPACITY] =
+                    hash;
+                ++m_nextPendingAdmission;
+            }
             return TransactionStatus::None;
         }
         if (m_config.maxTxsPerSender != 0 &&
@@ -181,9 +187,11 @@ bcos::protocol::TransactionStatus bcos::txpool::MemPoolImpl::insertLocked(
             m_blobSidecars.emplace(hash, std::move(*sidecar));
         }
         evictOverCapacityLocked();
-        // Capacity enforcement can evict the candidate before it becomes visible in the pool.
-        if (onTakenNonce == OnTakenNonce::Refuse && !m_pendingAdmissions.empty() &&
-            hashIndex.contains(hash))
+        if (!hashIndex.contains(hash))
+        {
+            return TransactionStatus::TxPoolIsFull;
+        }
+        if (onTakenNonce == OnTakenNonce::Refuse && !m_pendingAdmissions.empty())
         {
             m_pendingAdmissions[m_nextPendingAdmission % PENDING_ADMISSION_HISTORY_CAPACITY] = hash;
             ++m_nextPendingAdmission;

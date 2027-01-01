@@ -105,6 +105,15 @@ BOOST_AUTO_TEST_CASE(contractSenderIsRejected)
     BOOST_CHECK(harness.run(*tx) == TransactionStatus::SenderNoEOA);
 }
 
+BOOST_AUTO_TEST_CASE(contractSenderIsRejectedFromCommittedState)
+{
+    AdmitHarness harness;
+    harness.account.code = {0x60, 0x60, 0x60};
+    harness.pendingCost = 0;
+    auto tx = admitTx();
+    BOOST_CHECK(harness.run(*tx) == TransactionStatus::SenderNoEOA);
+}
+
 // ... but EIP-7702 delegated code still belongs to an EOA.
 BOOST_AUTO_TEST_CASE(delegatedSenderIsAccepted)
 {

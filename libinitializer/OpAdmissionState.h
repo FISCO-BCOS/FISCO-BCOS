@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <bcos-framework/ledger/EVMAccount.h>
 #include <bcos-framework/ledger/Ledger.h>
 #include <bcos-ledger/LedgerMethods.h>
 #include <bcos-ledger/mpt/MPTReadView.h>
@@ -113,6 +114,13 @@ txvalidator::AdmissionChainStateFn makeOpAdmissionChainState(std::weak_ptr<Sched
             {
                 sender.balance = account->balance;
                 sender.nonce = account->nonce;
+                ledger::account::EVMAccount flatAccount(
+                    view, address, ledger::account::nodeAddressTableMode());
+                if (auto code = co_await flatAccount.code())
+                {
+                    auto const codeBytes = code->get();
+                    sender.code.assign(codeBytes.begin(), codeBytes.end());
+                }
             }
             if ((checks & txvalidator::c_rollupCostDependent) != txvalidator::Check::None)
             {

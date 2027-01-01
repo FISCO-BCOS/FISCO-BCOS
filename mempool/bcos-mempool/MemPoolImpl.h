@@ -153,13 +153,20 @@ inline u256 effectivePriorityTip(protocol::Transaction const& transaction, u256 
     return std::min(feeTipKey(transaction), feeCap - baseFee);
 }
 
-/// The EIP-1559 replacement rule (geth's PriceBump = 10%): the incoming transaction must
-/// bump BOTH its tip cap and its fee cap by at least 10% over the stored one. Computed
-/// exactly in u512 so no u256 product overflows.
+/// The replacement rule (geth's PriceBump = 10%): the incoming transaction must bump its
+/// execution tip cap and fee cap, plus the blob fee cap for a type-3 transaction. Blob and
+/// non-blob transactions cannot replace each other. Computed exactly in u512.
 inline bool bumpsFee(protocol::Transaction const& stored, protocol::Transaction const& incoming)
 {
+    auto const storedBlobFee = stored.maxFeePerBlobGas();
+    auto const incomingBlobFee = incoming.maxFeePerBlobGas();
+    if (storedBlobFee.has_value() != incomingBlobFee.has_value())
+    {
+        return false;
+    }
     return u512(feeTipKey(incoming)) * 10 >= u512(feeTipKey(stored)) * 11 &&
-           u512(feeCapKey(incoming)) * 10 >= u512(feeCapKey(stored)) * 11;
+           u512(feeCapKey(incoming)) * 10 >= u512(feeCapKey(stored)) * 11 &&
+           (!storedBlobFee || u512(*incomingBlobFee) * 10 >= u512(*storedBlobFee) * 11);
 }
 
 /// One entry of MemPoolImpl::snapshotPendingQueued.
@@ -419,7 +426,7 @@ public:
     /// (ChainKind::Fisco): this one refuses -- first come first served, what the other pool
     /// does (MemoryStorage's insertMemoryNonce) -- while add() replaces. With a fee market
     /// (Op, L1) the pair is priced on both entries: the incoming transaction replaces the
-    /// stored one when it bumps both caps by 10% (bumpsFee) and is ReplacementUnderpriced
+    /// stored one when it bumps every fee cap by 10% (bumpsFee) and is ReplacementUnderpriced
     /// otherwise, which is what gives eth_sendRawTransaction and gossip geth's replace-by-fee.
     ///
     /// Refusing and reserving are ONE step here, under the same lock as the lookup. Asking the

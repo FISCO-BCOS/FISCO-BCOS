@@ -922,8 +922,6 @@ task::Task<std::optional<AccountState>> TxValidator::readAccountState(std::strin
         // never performed it -- it logged and left the balance at 0, so every transaction came
         // back InsufficientFunds whenever the scheduler was missing.
         //
-        // `code` stays empty on this path as on the pending one, so EIP-3607 passes here too;
-        // balance and nonce are still enforced.
         //
         // The balance row alone: getStorageState answers nullopt without a nonce row, which a
         // deposit-funded account does not have yet.
@@ -933,6 +931,17 @@ task::Task<std::optional<AccountState>> TxValidator::readAccountState(std::strin
             if (auto const balance = entry->get(); !balance.empty())
             {
                 state.balance = parseBalance(balance);
+            }
+        }
+        if (auto const codeHash = co_await m_ledger->getStorageAt(
+                senderHex, ledger::ACCOUNT_TABLE_FIELDS::CODE_HASH, 0);
+            codeHash && !codeHash->get().empty())
+        {
+            if (auto const code = co_await m_ledger->getStorageAt(
+                    senderHex, ledger::ACCOUNT_TABLE_FIELDS::CODE, 0))
+            {
+                auto const view = code->get();
+                state.code.assign(view.begin(), view.end());
             }
         }
         co_return state;
@@ -948,23 +957,17 @@ task::Task<std::optional<AccountState>> TxValidator::readAccountState(std::strin
             state.balance = parseBalance(value);
         }
     }
-    // Contract code is not read, so `code` stays empty and EIP-3607 (Check::SenderIsEOA) does
-    // not fire at admission on any path. Execution still enforces it, so this is a missed early
-    // rejection, not a hole: a contract-sender transaction occupies the pool until the executor
-    // rejects it. The check is kept because the rule is correct and starts working the moment
-    // this function fills the field.
-    //
-    // What it would take, since a previous version of this comment got it wrong: the code IS
-    // reachable from here. ACCOUNT_TABLE_FIELDS::CODE_HASH and ::CODE go through the same
-    // getPendingStorageAt coroutine used for BALANCE above -- SchedulerInterface::getCode is not
-    // the only route, and no callback is involved.
-    //
-    // It is left undone because codeHash ALONE is not sufficient and would be wrong. An EIP-7702
-    // delegated account has non-empty code and is still an EOA, so rejecting on
-    // "codeHash != EMPTY_CODE_HASH" would refuse transactions the executor accepts -- admission
-    // stricter than execution, the one failure this module exists to avoid. Doing it correctly
-    // needs the code BYTES to test the 0xef0100 delegation prefix, i.e. a second read on the
-    // rare non-empty-codeHash path. That is a behaviour change and belongs in its own commit.
+    if (auto const codeHash = co_await scheduler->getPendingStorageAt(
+            senderHex, ledger::ACCOUNT_TABLE_FIELDS::CODE_HASH, blockNumber);
+        codeHash && !codeHash->get().empty())
+    {
+        if (auto const code = co_await scheduler->getPendingStorageAt(
+                senderHex, ledger::ACCOUNT_TABLE_FIELDS::CODE, blockNumber))
+        {
+            auto const view = code->get();
+            state.code.assign(view.begin(), view.end());
+        }
+    }
     co_return state;
 }
 

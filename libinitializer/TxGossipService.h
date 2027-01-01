@@ -97,9 +97,9 @@ public:
     /// An offered-hash list is requested at most this deep; geth caps its own serving at
     /// the same 256 (eth::kMaxGetPooledTransactions).
     static constexpr size_t c_maxHashesPerRequest = devp2p::eth::kMaxGetPooledTransactions;
-    /// Largest envelope admitted from the wire: the pool's own per-transaction blob cap
-    /// (6) plus the tx body — a larger frame is dropped unread.
-    static constexpr size_t c_maxEnvelopeBytes = 6 * crypto::kzg::BlobSize + 64 * 1024;
+    static constexpr size_t c_maxTransactionEnvelopeBytes = 64 * 1024;
+    static constexpr size_t c_maxBlobWrapperOverhead =
+        crypto::kzg::CommitmentSize + (CELLS_PER_EXT_BLOB + 1) * crypto::kzg::ProofSize;
     /// Dedup LRU of offered/requested hashes.
     static constexpr size_t c_seenHashCapacity = 32768;
     /// Raw-envelope egress cache (serving GetPooledTransactions): entry-count and total-byte
@@ -117,6 +117,13 @@ public:
     TxGossipService& operator=(TxGossipService const&) = delete;
 
     bool running() const { return m_running.load(); }
+
+    size_t maxEnvelopeBytes() const
+    {
+        return c_maxTransactionEnvelopeBytes +
+               m_memPool.maxBlobsPerTransaction() *
+                   (crypto::kzg::BlobSize + c_maxBlobWrapperOverhead);
+    }
 
     static devp2p::rlpx::EccKeyPair deriveGossipKey(devp2p::rlpx::EccKeyPair const& localKey)
     {
@@ -457,7 +464,7 @@ private:
     /// (it may simply be ahead of our fork view).
     bool ingestTransaction(PeerState& peer, bcos::bytesConstRef raw)
     {
-        if (raw.size() > c_maxEnvelopeBytes) [[unlikely]]
+        if (raw.size() > maxEnvelopeBytes()) [[unlikely]]
         {
             ++m_ingressDrops;
             INITIALIZER_LOG(WARNING)

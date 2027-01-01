@@ -94,27 +94,38 @@ rpc::Web3Transaction gossipMakeTransfer(uint64_t nonce, bcos::Address recipient)
 
 // A one-blob sidecar with a genuine KZG commitment/proof (seed in the last byte, so every
 // 32-byte field element stays below the BLS12-381 scalar modulus).
-engine::BlobTxSidecar gossipMakeSidecar(uint8_t seed)
+engine::BlobTxSidecar gossipMakeSidecar(uint8_t seed, size_t count = 1)
 {
     engine::BlobTxSidecar sidecar;
-    bcos::bytes blob(crypto::kzg::BlobSize, bcos::byte{0});
-    blob.back() = bcos::byte{seed};
-    bcos::bytes commitment, proof;
-    BOOST_REQUIRE(crypto::kzg::blobToKzgCommitment(bcos::ref(blob), commitment));
-    BOOST_REQUIRE(crypto::kzg::computeBlobKzgProof(bcos::ref(blob), bcos::ref(commitment), proof));
-    sidecar.blobs.push_back(std::move(blob));
-    sidecar.commitments.push_back(std::move(commitment));
-    sidecar.proofs.push_back(std::move(proof));
+    for (size_t i = 0; i < count; ++i)
+    {
+        bcos::bytes blob(crypto::kzg::BlobSize, bcos::byte{0});
+        blob.back() = bcos::byte{static_cast<uint8_t>(seed + i)};
+        bcos::bytes commitment, proof;
+        BOOST_REQUIRE(crypto::kzg::blobToKzgCommitment(bcos::ref(blob), commitment));
+        BOOST_REQUIRE(
+            crypto::kzg::computeBlobKzgProof(bcos::ref(blob), bcos::ref(commitment), proof));
+        sidecar.blobs.push_back(std::move(blob));
+        sidecar.commitments.push_back(std::move(commitment));
+        sidecar.proofs.push_back(std::move(proof));
+    }
     return sidecar;
 }
 
-rpc::Web3Transaction gossipMakeBlobTx(uint64_t nonce, bcos::Address recipient, h256 versionedHash)
+rpc::Web3Transaction gossipMakeBlobTx(
+    uint64_t nonce, bcos::Address recipient, std::span<const h256> versionedHashes)
 {
     auto tx = gossipMakeTransfer(nonce, recipient);
     tx.type = rpc::TransactionType::EIP4844;
     tx.maxFeePerBlobGas = u256(50);
-    tx.blobVersionedHashes = {versionedHash};
+    tx.blobVersionedHashes.assign(versionedHashes.begin(), versionedHashes.end());
     return tx;
+}
+
+rpc::Web3Transaction gossipMakeBlobTx(uint64_t nonce, bcos::Address recipient, h256 versionedHash)
+{
+    std::array hashes{versionedHash};
+    return gossipMakeBlobTx(nonce, recipient, std::span<const h256>{hashes});
 }
 }  // namespace
 
@@ -193,6 +204,42 @@ BOOST_AUTO_TEST_CASE(blobWrapperIngressAdmittedWithSidecar)
     gossipDeliver(service, *peer.state, eth::frameId(eth::msg::Transactions),
         eth::encodeTransactions(eth::TransactionsMessage{.transactions = {badWrapper}}));
     BOOST_CHECK(!memPool.get(std::vector<crypto::HashType>{thirdHash}).front());
+}
+
+BOOST_AUTO_TEST_CASE(blobWrapperUsesThePoolsDynamicBlobLimit)
+{
+    txpool::MemPoolImpl pool{
+        txpool::MemPoolConfig{.chainKind = txpool::ChainKind::L1, .maxBlobsPerTransaction = 7}};
+    TxGossipService dynamicService(
+        pool, [this](protocol::Transaction& tx) -> task::Task<protocol::TransactionStatus> {
+            crypto::Secp256k1Crypto secp;
+            tx.verify(*hashImpl, secp);
+            co_return protocol::TransactionStatus::None;
+        });
+    auto sidecar = gossipMakeSidecar(0x30, 7);
+    std::vector<h256> versionedHashes;
+    for (auto const& commitment : sidecar.commitments)
+    {
+        versionedHashes.emplace_back(
+            crypto::kzg::versionedHashFromCommitment(bcos::ref(commitment)));
+    }
+    crypto::Secp256k1Crypto secp;
+    auto key = secp.generateKeyPair();
+    auto web3Tx =
+        gossipMakeBlobTx(0, Address("2424242424242424242424242424242424242424"), versionedHashes);
+    auto stripped = gossipSign(web3Tx, *key);
+    auto const txHash = web3Tx.txHash();
+    rpc::Web3Transaction signedTx;
+    bcos::bytesRef strippedRef = bcos::ref(stripped);
+    BOOST_REQUIRE(signedTx.tryDecode(strippedRef).has_value());
+    auto wrapper = rpc::encodeBlobTxNetworkWrapper(signedTx, sidecar);
+    BOOST_REQUIRE_GT(wrapper.size(), 6 * crypto::kzg::BlobSize + 64 * 1024);
+    BOOST_REQUIRE_LE(wrapper.size(), dynamicService.maxEnvelopeBytes());
+
+    GossipTestPeer peer;
+    gossipDeliver(dynamicService, *peer.state, eth::frameId(eth::msg::Transactions),
+        eth::encodeTransactions(eth::TransactionsMessage{.transactions = {wrapper}}));
+    BOOST_CHECK(pool.get(std::vector<crypto::HashType>{txHash}).front());
 }
 
 BOOST_AUTO_TEST_CASE(newPooledTransactionHashesTriggersSingleRequest)
