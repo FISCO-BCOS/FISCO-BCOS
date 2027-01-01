@@ -1737,24 +1737,40 @@ void NodeConfig::loadEthereumConfig(boost::property_tree::ptree const& _pt)
                 std::to_string(maxTxsPerSender)));
     }
     m_ethereumMempoolMaxTxsPerSender = static_cast<size_t>(maxTxsPerSender);
+    auto const loadByteLimit = [this, &_pt](std::string const& key, std::string const& defaultValue,
+                                   size_t& target) {
+        auto const value = checkAndGetValue(_pt, "ethereum." + key, defaultValue);
+        if (value <= 0 || value > 1'099'951'627'776LL)
+        {
+            BOOST_THROW_EXCEPTION(
+                InvalidConfig() << errinfo_comment(
+                    key + " must be in [1, 1099511627776], got " + std::to_string(value)));
+        }
+        target = static_cast<size_t>(value);
+    };
+    loadByteLimit("mempool_max_transaction_bytes", "131072", m_ethereumMempoolMaxTransactionBytes);
+    loadByteLimit("mempool_max_total_transaction_bytes", "134217728",
+        m_ethereumMempoolMaxTotalTransactionBytes);
+    loadByteLimit("mempool_max_total_blob_bytes", "1073741824", m_ethereumMempoolMaxTotalBlobBytes);
 
-    NodeConfig_LOG(INFO) << LOG_DESC("loadEthereumConfig")
-                         << LOG_KV("bootnodesFile", m_ethereumBootnodesFile)
-                         << LOG_KV("nodeKeyFile", m_ethereumNodeKeyFile)
-                         << LOG_KV("maxBatchSize", m_ethereumMaxBatchSize)
-                         << LOG_KV("reorgWindow", m_ethereumReorgWindow)
-                         << LOG_KV("mempoolCapacity", m_ethereumMempoolCapacity)
-                         << LOG_KV("mempoolTxLifetimeMinutes", m_ethereumMempoolTxLifetimeMinutes)
-                         << LOG_KV("mempoolMaxTxsPerSender", m_ethereumMempoolMaxTxsPerSender)
-                         << LOG_KV("depositContractAddress",
-                                "0x" + m_ethereumDepositContractAddress.hex())
-                         << LOG_KV("opBlockTimeSeconds", m_opBlockTimeSeconds)
-                         << LOG_KV("opSyncLagBlocks", m_opSyncLagBlocks)
-                         << LOG_KV("finalizedCheckpoint",
-                                m_ethereumFinalizedCheckpoint ?
-                                    std::to_string(m_ethereumFinalizedCheckpoint->number) + ":" +
-                                        m_ethereumFinalizedCheckpoint->hash.hex() :
-                                    "none");
+    NodeConfig_LOG(INFO)
+        << LOG_DESC("loadEthereumConfig") << LOG_KV("bootnodesFile", m_ethereumBootnodesFile)
+        << LOG_KV("nodeKeyFile", m_ethereumNodeKeyFile)
+        << LOG_KV("maxBatchSize", m_ethereumMaxBatchSize)
+        << LOG_KV("reorgWindow", m_ethereumReorgWindow)
+        << LOG_KV("mempoolCapacity", m_ethereumMempoolCapacity)
+        << LOG_KV("mempoolTxLifetimeMinutes", m_ethereumMempoolTxLifetimeMinutes)
+        << LOG_KV("mempoolMaxTxsPerSender", m_ethereumMempoolMaxTxsPerSender)
+        << LOG_KV("mempoolMaxTransactionBytes", m_ethereumMempoolMaxTransactionBytes)
+        << LOG_KV("mempoolMaxTotalTransactionBytes", m_ethereumMempoolMaxTotalTransactionBytes)
+        << LOG_KV("mempoolMaxTotalBlobBytes", m_ethereumMempoolMaxTotalBlobBytes)
+        << LOG_KV("depositContractAddress", "0x" + m_ethereumDepositContractAddress.hex())
+        << LOG_KV("opBlockTimeSeconds", m_opBlockTimeSeconds)
+        << LOG_KV("opSyncLagBlocks", m_opSyncLagBlocks)
+        << LOG_KV("finalizedCheckpoint", m_ethereumFinalizedCheckpoint ?
+                                             std::to_string(m_ethereumFinalizedCheckpoint->number) +
+                                                 ":" + m_ethereumFinalizedCheckpoint->hash.hex() :
+                                             "none");
 }
 
 // The L1 EL lane's fork schedule ([fork_timestamps] in config.genesis), the only source of a v2
@@ -4160,6 +4176,18 @@ std::int64_t bcos::tool::NodeConfig::ethereumMempoolTxLifetimeMinutes() const
 size_t bcos::tool::NodeConfig::ethereumMempoolMaxTxsPerSender() const
 {
     return m_ethereumMempoolMaxTxsPerSender;
+}
+size_t bcos::tool::NodeConfig::ethereumMempoolMaxTransactionBytes() const
+{
+    return m_ethereumMempoolMaxTransactionBytes;
+}
+size_t bcos::tool::NodeConfig::ethereumMempoolMaxTotalTransactionBytes() const
+{
+    return m_ethereumMempoolMaxTotalTransactionBytes;
+}
+size_t bcos::tool::NodeConfig::ethereumMempoolMaxTotalBlobBytes() const
+{
+    return m_ethereumMempoolMaxTotalBlobBytes;
 }
 bool bcos::tool::NodeConfig::singlePointConsensus() const
 {

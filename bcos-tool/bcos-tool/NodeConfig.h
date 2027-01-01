@@ -370,15 +370,19 @@ public:
     // storage.mpt_prune_window to be -1 or >= this value (validated in
     // validateELModeInvariants). Default 256.
     std::int64_t ethereumReorgWindow() const;
-    // Ethereum-lane (L1 and OP) engine mempool sizing ([ethereum] mempool_capacity /
-    // mempool_tx_lifetime_minutes in config.ini): how many transactions the in-process
-    // pool holds and how many minutes one lives before expiry. Defaults 5120 / 30.
+    // Engine mempool sizing ([ethereum] mempool_capacity / mempool_tx_lifetime_minutes in
+    // config.ini): how many transactions the in-process pool holds and how many minutes one
+    // lives before expiry. Defaults 5120 / 30.
     size_t ethereumMempoolCapacity() const;
     std::int64_t ethereumMempoolTxLifetimeMinutes() const;
     // [ethereum] mempool_max_txs_per_sender: how many of one sender's transactions the
     // engine mempool holds at once; 0 = unlimited. Default 64 (geth has no such cap on
     // executable transactions; its AccountQueue bounds gapped ones at 64).
     size_t ethereumMempoolMaxTxsPerSender() const;
+    // Per-transaction, aggregate transaction-body, and aggregate blob-sidecar byte limits.
+    size_t ethereumMempoolMaxTransactionBytes() const;
+    size_t ethereumMempoolMaxTotalTransactionBytes() const;
+    size_t ethereumMempoolMaxTotalBlobBytes() const;
 
     // config for cert
     const std::string& certPath();
@@ -721,10 +725,13 @@ private:
     // [ethereum] reorg_window: EL shallow-reorg depth bound (see ethereumReorgWindow()).
     std::int64_t m_ethereumReorgWindow = 256;
     // [ethereum] mempool_capacity / mempool_tx_lifetime_minutes: engine mempool sizing
-    // (the L1 and OP lanes; see ethereumMempoolCapacity()).
+    // (see ethereumMempoolCapacity()).
     size_t m_ethereumMempoolCapacity = 5120;
     std::int64_t m_ethereumMempoolTxLifetimeMinutes = 30;
     size_t m_ethereumMempoolMaxTxsPerSender = 64;
+    size_t m_ethereumMempoolMaxTransactionBytes = 128 * 1024;
+    size_t m_ethereumMempoolMaxTotalTransactionBytes = 128 * 1024 * 1024;
+    size_t m_ethereumMempoolMaxTotalBlobBytes = 1ULL << 30;
     // EIP-6110 deposit contract ([ethereum] deposit_contract_address in config.ini) for the
     // Prague+ requestsHash cross-check. Defaults to the Ethereum mainnet deposit contract —
     // the same address scheduler_v1::c_mainnetDepositContractAddress pins (Sepolia:

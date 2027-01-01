@@ -636,6 +636,59 @@ BOOST_AUTO_TEST_CASE(capacity_evicts_cheapest_transaction)
     BOOST_CHECK(fetched[2]);
 }
 
+BOOST_AUTO_TEST_CASE(capacity_evicts_the_cheapest_accounts_nonce_suffix)
+{
+    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1, .capacity = 3}};
+    std::string senderA("AAAAAAAAAAAAAAAAAAAA", 20);
+    std::string senderB("BBBBBBBBBBBBBBBBBBBB", 20);
+    std::string senderC("CCCCCCCCCCCCCCCCCCCC", 20);
+    auto a0 = makeFeeTx(senderA, 0, 1, 100);
+    auto a1 = makeFeeTx(senderA, 1, 100, 100);
+    BOOST_REQUIRE(pool.tryAdd(a0) == TransactionStatus::None);
+    BOOST_REQUIRE(pool.tryAdd(a1) == TransactionStatus::None);
+    BOOST_REQUIRE(pool.tryAdd(makeFeeTx(senderB, 0, 2, 100)) == TransactionStatus::None);
+    BOOST_REQUIRE(pool.tryAdd(makeFeeTx(senderB, 1, 3, 100)) == TransactionStatus::None);
+    BOOST_CHECK(pool.get(std::vector{a0->hash()})[0]);
+    BOOST_CHECK(!pool.get(std::vector{a1->hash()})[0]);
+
+    auto c0 = makeFeeTx(senderC, 0, 4, 100);
+    BOOST_REQUIRE(pool.tryAdd(c0) == TransactionStatus::None);
+    BOOST_CHECK(!pool.get(std::vector{a0->hash()})[0]);
+    BOOST_CHECK(pool.get(std::vector{c0->hash()})[0]);
+    BOOST_CHECK_EQUAL(pool.size(), 3U);
+}
+
+BOOST_AUTO_TEST_CASE(transaction_byte_budget_is_enforced_and_accounted)
+{
+    auto const first = makeFeeTx("DDDDDDDDDDDDDDDDDDDD", 0, 1, 100);
+    auto const second = makeFeeTx("EEEEEEEEEEEEEEEEEEEE", 0, 2, 100);
+    auto const budget = first->size() + second->size();
+    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1, .maxTotalTransactionBytes = budget}};
+    BOOST_REQUIRE(pool.tryAdd(first) == TransactionStatus::None);
+    BOOST_REQUIRE(pool.tryAdd(second) == TransactionStatus::None);
+    BOOST_CHECK_EQUAL(pool.transactionBytes(), budget);
+
+    auto const third = makeFeeTx("FFFFFFFFFFFFFFFFFFFF", 0, 3, 100);
+    BOOST_REQUIRE(pool.tryAdd(third) == TransactionStatus::None);
+    BOOST_CHECK_LE(pool.transactionBytes(), budget);
+    BOOST_CHECK_EQUAL(pool.size(), 2U);
+    pool.removeByHash(std::vector{first->hash(), second->hash(), third->hash()});
+    BOOST_CHECK_EQUAL(pool.transactionBytes(), 0U);
+    BOOST_CHECK_EQUAL(pool.blobBytes(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(oversized_transaction_is_refused_before_admission)
+{
+    auto const tx = makeFeeTx("GGGGGGGGGGGGGGGGGGGG", 0, 1, 100);
+    MemPoolImpl pool{
+        MemPoolConfig{.chainKind = ChainKind::L1, .maxTransactionBytes = tx->size() - 1}};
+    auto const cursor = pool.pendingAdmissionCursor();
+    BOOST_CHECK(pool.tryAdd(tx) == TransactionStatus::TxPoolIsFull);
+    BOOST_CHECK_EQUAL(pool.size(), 0U);
+    BOOST_CHECK_EQUAL(pool.transactionBytes(), 0U);
+    BOOST_CHECK(pool.pendingAdmissions(cursor)->empty());
+}
+
 BOOST_AUTO_TEST_CASE(capacity_eviction_does_not_publish_a_pending_admission)
 {
     MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1, .capacity = 1}};
@@ -949,6 +1002,26 @@ BOOST_AUTO_TEST_CASE(sidecar_dropped_on_expiry)
     BOOST_CHECK(!pool.blobSidecar(staleHash).has_value());
 }
 
+BOOST_AUTO_TEST_CASE(blob_byte_budget_evicts_the_sidecar_with_its_transaction)
+{
+    auto sidecar = makeSidecar(1);
+    auto const budget = blobSidecarSize(sidecar);
+    MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1, .maxTotalBlobBytes = budget}};
+    auto blobTx = makeBlobTx("shShShShShShShShShSh", 0, 1, 1, 100, 100);
+    auto const blobHash = blobTx->hash();
+    BOOST_REQUIRE(pool.tryAdd(blobTx, std::move(sidecar)) == TransactionStatus::None);
+    BOOST_CHECK_EQUAL(pool.blobBytes(), budget);
+
+    auto second = makeBlobTx("siSiSiSiSiSiSiSiSiSi", 0, 1, 2, 100, 100);
+    auto const secondHash = second->hash();
+    BOOST_REQUIRE(pool.tryAdd(second, makeSidecar(1)) == TransactionStatus::None);
+    BOOST_CHECK_EQUAL(pool.size(), 1U);
+    BOOST_CHECK(pool.get(std::vector{secondHash})[0]);
+    BOOST_CHECK_EQUAL(pool.blobBytes(), budget);
+    BOOST_CHECK(!pool.blobSidecar(blobHash));
+    BOOST_CHECK(!pool.get(std::vector{blobHash})[0]);
+}
+
 BOOST_AUTO_TEST_CASE(blobs_by_versioned_hashes)
 {
     MemPoolImpl pool{MemPoolConfig{.chainKind = ChainKind::L1}};
@@ -999,8 +1072,8 @@ BOOST_AUTO_TEST_CASE(op_mempool_enforces_capacity_sender_limit_and_lifetime)
     BOOST_CHECK(pool.tryAdd(b0) == TransactionStatus::None);
     BOOST_CHECK(pool.tryAdd(b1) == TransactionStatus::None);
     auto fetched = pool.get(std::vector{a0->hash(), a1->hash(), b0->hash(), b1->hash()});
-    BOOST_CHECK(!fetched[0]);  // cheapest evicted at capacity 3
-    BOOST_CHECK(fetched[1]);
+    BOOST_CHECK(fetched[0]);
+    BOOST_CHECK(!fetched[1]);  // the cheapest account loses its nonce suffix
     BOOST_CHECK(fetched[2]);
     BOOST_CHECK(fetched[3]);
 
