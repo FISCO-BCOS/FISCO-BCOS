@@ -6,10 +6,14 @@
 #include <fmt/format.h>
 #include <boost/test/tools/old/interface.hpp>
 #include <boost/test/unit_test.hpp>
+#include <barrier>
+#include <bit>
 #include <functional>
+#include <numeric>
 #include <range/v3/view/enumerate.hpp>
 #include <ranges>
 #include <string>
+#include <thread>
 #include <variant>
 
 using namespace bcos;
@@ -160,13 +164,13 @@ BOOST_AUTO_TEST_CASE(lru)
             BOOST_REQUIRE(value);
         }
 
-        // ensure 0 is erased
+        // The newly inserted cold entry is evicted before entries referenced by reads.
         co_await storage2::writeOne(storage, 10, entry);
-        auto notExists = co_await storage2::readOne(storage, 0);
+        auto notExists = co_await storage2::readOne(storage, 10);
         BOOST_REQUIRE(!notExists);
 
-        // ensure another still exists
-        auto values2 = co_await storage2::readSome(storage, std::ranges::views::iota(1, 11));
+        // Existing hot entries remain usable.
+        auto values2 = co_await storage2::readSome(storage, std::ranges::views::iota(0, 10));
         for (auto&& value : values2)
         {
             BOOST_REQUIRE(value);
@@ -181,6 +185,184 @@ BOOST_AUTO_TEST_CASE(lru)
         }
         BOOST_CHECK_EQUAL(count, 10);
     }());
+}
+
+BOOST_AUTO_TEST_CASE(clockSecondChance)
+{
+    task::syncWait([]() -> task::Task<void> {
+        MemoryStorage<int, int, LRU> storage(1, 24);
+        for (auto key : std::ranges::views::iota(0, 3))
+        {
+            co_await storage2::writeOne(storage, key, key);
+        }
+        co_await storage2::writeOne(storage, 3, 3);
+        BOOST_REQUIRE(!(co_await storage2::readOne(storage, 0)));
+        BOOST_REQUIRE(co_await storage2::readOne(storage, 1));
+
+        co_await storage2::writeOne(storage, 4, 4);
+        BOOST_REQUIRE(co_await storage2::readOne(storage, 1));
+        BOOST_REQUIRE(!(co_await storage2::readOne(storage, 2)));
+
+        auto snapshot = storage.readSnapshot();
+        co_await storage2::writeOne(snapshot, 5, 5);
+        auto moved = std::move(snapshot);
+        co_await storage2::writeOne(moved, 6, 6);
+        BOOST_CHECK_LE(moved.m_buckets[0].capacity, moved.m_buckets[0].capacityLimit);
+
+        storage.clear();
+        co_await storage2::writeOne(storage, 7, 7);
+        auto value = co_await storage2::readOne(storage, 7);
+        BOOST_REQUIRE(value);
+        BOOST_CHECK_EQUAL(*value, 7);
+    }());
+}
+
+BOOST_AUTO_TEST_CASE(lruCapacityAccountingAfterDelete)
+{
+    task::syncWait([]() -> task::Task<void> {
+        MemoryStorage<int, int, Attribute(LRU | LOGICAL_DELETION)> storage(1, 24);
+        for (auto key : std::ranges::views::iota(0, 3))
+        {
+            co_await storage2::writeOne(storage, key, key);
+        }
+        BOOST_CHECK_EQUAL(storage.m_buckets[0].capacity, 24);
+
+        co_await storage2::removeOne(storage, 1, storage2::BYPASS_LOGICAL_DELETE);
+        BOOST_CHECK_EQUAL(storage.m_buckets[0].capacity, 16);
+        co_await storage2::writeOne(storage, 3, 3);
+        BOOST_CHECK_EQUAL(storage.m_buckets[0].capacity, 24);
+        BOOST_REQUIRE(co_await storage2::readOne(storage, 0));
+
+        co_await storage2::removeOne(storage, 0);
+        BOOST_CHECK_EQUAL(storage.m_buckets[0].capacity, 21);
+        auto deleted = co_await storage.readOneRaw(0);
+        BOOST_CHECK(std::holds_alternative<storage2::DELETED_TYPE>(deleted));
+
+        auto snapshot = storage.readSnapshot();
+        BOOST_CHECK_EQUAL(snapshot.m_buckets[0].capacity, 21);
+        BOOST_CHECK_EQUAL(snapshot.m_buckets[0].capacityLimit, 24);
+        BOOST_REQUIRE(co_await storage2::readOne(snapshot, 2));
+
+        co_await storage2::removeOne(storage, 0, storage2::BYPASS_LOGICAL_DELETE);
+        BOOST_CHECK_EQUAL(storage.m_buckets[0].capacity, 16);
+        co_await storage2::removeOne(storage, 9);
+        BOOST_CHECK_EQUAL(storage.m_buckets[0].capacity, 21);
+        deleted = co_await storage.readOneRaw(9);
+        BOOST_CHECK(std::holds_alternative<storage2::DELETED_TYPE>(deleted));
+    }());
+}
+
+BOOST_AUTO_TEST_CASE(concurrentCapacityIsGlobal)
+{
+    task::syncWait([]() -> task::Task<void> {
+        MemoryStorage<int, int, Attribute(CONCURRENT | LRU)> storage(4, 32);
+        auto quota = std::accumulate(storage.m_buckets.begin(), storage.m_buckets.end(), int64_t{0},
+            [](int64_t sum, auto const& bucket) { return sum + bucket.capacityLimit; });
+        BOOST_CHECK_EQUAL(quota, 32);
+
+        for (auto key : std::ranges::views::iota(0, 8))
+        {
+            co_await storage2::writeOne(storage, key, key);
+        }
+        for (auto const& bucket : storage.m_buckets)
+        {
+            BOOST_CHECK_LE(bucket.capacity, bucket.capacityLimit);
+        }
+
+        size_t count = 0;
+        {
+            auto range = co_await storage2::range(storage);
+            while (co_await range.next())
+            {
+                ++count;
+            }
+        }
+        BOOST_CHECK_EQUAL(count, 4);
+
+        storage.setMaxCapacity(16);
+        quota = std::accumulate(storage.m_buckets.begin(), storage.m_buckets.end(), int64_t{0},
+            [](int64_t sum, auto const& bucket) { return sum + bucket.capacityLimit; });
+        BOOST_CHECK_EQUAL(quota, 16);
+        for (auto const& bucket : storage.m_buckets)
+        {
+            BOOST_CHECK_EQUAL(bucket.capacity, 0);
+            BOOST_CHECK(bucket.container.empty());
+        }
+    }());
+}
+
+BOOST_AUTO_TEST_CASE(powerOfTwoBuckets)
+{
+    MemoryStorage<int, int, CONCURRENT> storage;
+    auto const expected = std::bit_ceil(std::max(16U, std::thread::hardware_concurrency() * 8));
+    BOOST_CHECK_EQUAL(storage.m_buckets.size(), expected);
+    BOOST_CHECK(std::has_single_bit(storage.m_buckets.size()));
+    for (auto key : std::ranges::views::iota(0, 1000))
+    {
+        BOOST_CHECK_LT(storage.getBucketIndex(key), storage.m_buckets.size());
+    }
+
+    MemoryStorage<int, int, Attribute(CONCURRENT | LRU)> lruStorage;
+    auto const expectedLRU = std::bit_ceil(std::max(32U, std::thread::hardware_concurrency() * 32));
+    BOOST_CHECK_EQUAL(lruStorage.m_buckets.size(), expectedLRU);
+    BOOST_CHECK(std::has_single_bit(lruStorage.m_buckets.size()));
+
+    MemoryStorage<int, int, CONCURRENT> explicitBuckets(3);
+    BOOST_CHECK_EQUAL(explicitBuckets.m_buckets.size(), 3);
+    for (auto key : std::ranges::views::iota(0, 1000))
+    {
+        BOOST_CHECK_LT(explicitBuckets.getBucketIndex(key), 3);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(concurrentClockStress)
+{
+    MemoryStorage<int, int, Attribute(CONCURRENT | LRU)> storage(4, 4096);
+    constexpr unsigned threadCount = 4;
+    constexpr int operations = 4000;
+    std::barrier start(threadCount + 1);
+    {
+        std::vector<std::jthread> workers;
+        for (auto thread = 0U; thread < threadCount; ++thread)
+        {
+            workers.emplace_back([&, thread] {
+                start.arrive_and_wait();
+                for (auto i = 0; i < operations; ++i)
+                {
+                    auto key = (i * 17 + static_cast<int>(thread) * 31) % 256;
+                    if (i % 10 < 2)
+                    {
+                        (void)storage.removeOne(key, storage2::BYPASS_LOGICAL_DELETE);
+                    }
+                    else if (i % 10 < 5)
+                    {
+                        (void)storage.writeOne(key, key);
+                    }
+                    else
+                    {
+                        (void)storage.readOne(key);
+                    }
+                }
+            });
+        }
+        start.arrive_and_wait();
+    }
+
+    auto used = std::accumulate(storage.m_buckets.begin(), storage.m_buckets.end(), int64_t{0},
+        [](int64_t sum, auto const& bucket) { return sum + bucket.capacity; });
+    BOOST_CHECK_LE(used, 4096);
+    for (auto const& bucket : storage.m_buckets)
+    {
+        BOOST_CHECK_LE(bucket.capacity, bucket.capacityLimit);
+    }
+    for (auto key : std::ranges::views::iota(0, 256))
+    {
+        auto value = storage.readOne(key).value();
+        if (value)
+        {
+            BOOST_CHECK_EQUAL(*value, key);
+        }
+    }
 }
 
 BOOST_AUTO_TEST_CASE(logicalDeletion)
@@ -337,6 +519,36 @@ BOOST_AUTO_TEST_CASE(merge)
             std::ranges::views::transform([](int i) { return std::make_optional(100); }) |
             std::ranges::to<std::vector>();
         BOOST_CHECK(values2 == expectValues2);
+    }());
+}
+
+BOOST_AUTO_TEST_CASE(lruMergeCapacity)
+{
+    task::syncWait([]() -> task::Task<void> {
+        using Storage = MemoryStorage<int, std::string, LRU>;
+        Storage from(1, 1024);
+        Storage to(1, 1024);
+        co_await storage2::writeOne(from, 0, std::string("a"));
+        co_await storage2::writeOne(from, 1, std::string("bb"));
+        co_await storage2::merge(to, from);
+        BOOST_CHECK_EQUAL(to.m_buckets[0].capacity, 11);
+        BOOST_CHECK_EQUAL(from.m_buckets[0].capacity, 0);
+
+        co_await storage2::writeOne(from, 1, std::string("cccc"));
+        co_await storage2::writeOne(from, 2, std::string("dd"));
+        co_await storage2::merge(to, from);
+        BOOST_CHECK_EQUAL(to.m_buckets[0].capacity, 19);
+        BOOST_CHECK_EQUAL(from.m_buckets[0].capacity, 0);
+        auto value = co_await storage2::readOne(to, 1);
+        BOOST_REQUIRE(value);
+        BOOST_CHECK_EQUAL(*value, "cccc");
+
+        to.setMaxCapacity(19);
+        co_await storage2::writeOne(to, 3, std::string("eeee"));
+        BOOST_CHECK_LE(to.m_buckets[0].capacity, to.m_buckets[0].capacityLimit);
+        value = co_await storage2::readOne(to, 1);
+        BOOST_REQUIRE(value);
+        BOOST_CHECK_EQUAL(*value, "cccc");
     }());
 }
 
