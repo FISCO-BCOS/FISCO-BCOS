@@ -33,6 +33,9 @@
 #include <boost/multi_index/sequenced_index.hpp>
 #include <boost/multi_index_container.hpp>
 #include <boost/throw_exception.hpp>
+#include <algorithm>
+#include <atomic>
+#include <bit>
 #include <concepts>
 #include <memory>
 #include <optional>
@@ -70,13 +73,58 @@ struct Empty
 {
 };
 
+struct ClockState
+{
+    std::atomic<bool> referenced{false};
+
+    ClockState() = default;
+    ClockState(const ClockState& other) noexcept
+      : referenced(other.referenced.load(std::memory_order_relaxed))
+    {}
+    ClockState(ClockState&& other) noexcept : ClockState(other) {}
+    ClockState& operator=(const ClockState& other) noexcept
+    {
+        referenced.store(
+            other.referenced.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return *this;
+    }
+    ClockState& operator=(ClockState&& other) noexcept { return *this = other; }
+
+    void refer() noexcept
+    {
+        if (!referenced.load(std::memory_order_relaxed))
+        {
+            referenced.store(true, std::memory_order_relaxed);
+        }
+    }
+    bool takeReference() noexcept
+    {
+        if (!referenced.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+        referenced.store(false, std::memory_order_relaxed);
+        return true;
+    }
+};
+
 enum Attribute : uint8_t
 {
     UNORDERED = 0,
     ORDERED = 1,
     CONCURRENT = 1 << 1,
-    LRU = 1 << 2,
+    LRU = 1 << 2,  // CLOCK with cold admission
     LOGICAL_DELETION = 1 << 3
+};
+
+template <class Container, bool withHand>
+struct ClockHandState
+{
+};
+template <class Container>
+struct ClockHandState<Container, true>
+{
+    typename Container::template nth_index<1>::type::iterator value{};
 };
 
 template <class KeyType, class ValueType = Empty, uint8_t attribute = Attribute::UNORDERED,
@@ -102,7 +150,7 @@ public:
         }
         if constexpr (withLRU)
         {
-            m_maxCapacity = capacity;
+            setMaxCapacity(capacity);
         }
     }
     MemoryStorage(const MemoryStorage& other)
@@ -124,22 +172,36 @@ public:
             auto& bucket = other.m_buckets[index];
             m_buckets[index].container = bucket.container;
             m_buckets[index].capacity = bucket.capacity;
+            m_buckets[index].capacityLimit = bucket.capacityLimit;
+            m_buckets[index].resetClockHand();
         }
     }
     MemoryStorage(MemoryStorage&&) noexcept = default;
-    MemoryStorage& operator=(const MemoryStorage&) = default;
+    MemoryStorage& operator=(const MemoryStorage&)
+        requires withConcurrent
+    = delete;
+    MemoryStorage& operator=(const MemoryStorage&)
+        requires(!withConcurrent)
+    = default;
     MemoryStorage& operator=(MemoryStorage&&) noexcept = default;
     ~MemoryStorage() noexcept = default;
 
     constexpr unsigned getBucketSize()
     {
-        return withConcurrent ? std::thread::hardware_concurrency() * 2 + 1 : 1;  // Magic
+        if constexpr (!withConcurrent)
+        {
+            return 1;
+        }
+        constexpr auto bucketsPerThread = withLRU ? 32U : 8U;
+        constexpr auto minimumBuckets = withLRU ? 32U : 16U;
+        return std::bit_ceil(
+            std::max(minimumBuckets, std::thread::hardware_concurrency() * bucketsPerThread));
     }
 
     static_assert(withOrdered || !std::is_void_v<HasherType>);
     static_assert(!withConcurrent || !std::is_void_v<BucketHasherType>);
 
-    constexpr static unsigned DEFAULT_CAPACITY = 32 * 1024 * 1024;  // For mru
+    constexpr static unsigned DEFAULT_CAPACITY = 32 * 1024 * 1024;  // Total bytes across buckets
     using Mutex = std::conditional_t<withConcurrent, tbb::rw_mutex, Empty>;
     using Lock = std::conditional_t<withConcurrent, tbb::rw_mutex::scoped_lock, NullLock>;
     using DataValue = StorageValueType<Value>;
@@ -163,6 +225,7 @@ public:
     {
         KeyType key;
         DataValue value;
+        [[no_unique_address]] mutable std::conditional_t<withLRU, ClockState, Empty> clockState;
     };
 
     using IndexType = std::conditional_t<withOrdered,
@@ -174,11 +237,68 @@ public:
         boost::multi_index_container<Data,
             boost::multi_index::indexed_by<IndexType, boost::multi_index::sequenced<>>>,
         boost::multi_index_container<Data, boost::multi_index::indexed_by<IndexType>>>;
-    struct Bucket
+    struct alignas(withConcurrent ? 64 : alignof(Container)) Bucket
     {
         Container container;
         [[no_unique_address]] Mutex mutex;  // For concurrent
-        [[no_unique_address]] std::conditional_t<withLRU, int64_t, Empty> capacity = {};  // LRU
+        [[no_unique_address]] std::conditional_t<withLRU, int64_t, Empty> capacity = {};
+        [[no_unique_address]] std::conditional_t<withLRU, int64_t, Empty> capacityLimit = {};
+        [[no_unique_address]] ClockHandState<Container, withLRU> clockHand;
+
+        Bucket() { resetClockHand(); }
+        Bucket(const Bucket& other)
+          : container(other.container), capacity(other.capacity), capacityLimit(other.capacityLimit)
+        {
+            resetClockHand();
+        }
+        Bucket(Bucket&& other) noexcept
+          : container(std::move(other.container)),
+            capacity(other.capacity),
+            capacityLimit(other.capacityLimit)
+        {
+            resetClockHand();
+            other.resetClockHand();
+        }
+        Bucket& operator=(const Bucket& other)
+        {
+            if (this != &other)
+            {
+                container = other.container;
+                capacity = other.capacity;
+                capacityLimit = other.capacityLimit;
+                resetClockHand();
+            }
+            return *this;
+        }
+        Bucket& operator=(Bucket&& other) noexcept
+        {
+            if (this != &other)
+            {
+                container = std::move(other.container);
+                capacity = other.capacity;
+                capacityLimit = other.capacityLimit;
+                resetClockHand();
+                other.resetClockHand();
+            }
+            return *this;
+        }
+
+        void resetClockHand()
+        {
+            if constexpr (withLRU)
+            {
+                clockHand.value = container.template get<1>().end();
+            }
+        }
+        void beforeErase(typename Container::iterator entryIt)
+            requires withLRU
+        {
+            auto& index = container.template get<1>();
+            if (clockHand.value != index.end() && clockHand.value == index.iterator_to(*entryIt))
+            {
+                ++clockHand.value;
+            }
+        }
     };
     using Buckets = std::conditional_t<withConcurrent, std::vector<Bucket>, std::array<Bucket, 1>>;
 
@@ -188,7 +308,17 @@ public:
     void setMaxCapacity(int64_t capacity)
         requires withLRU
     {
-        m_maxCapacity = capacity;
+        m_maxCapacity = std::max<int64_t>(capacity, 0);
+        auto const bucketCount = static_cast<int64_t>(m_buckets.size());
+        auto const baseQuota = m_maxCapacity / bucketCount;
+        auto const remainder = m_maxCapacity % bucketCount;
+        for (auto index = 0U; index < m_buckets.size(); ++index)
+        {
+            auto& bucket = m_buckets[index];
+            Lock lock(bucket.mutex, true);
+            bucket.capacityLimit = baseQuota + (static_cast<int64_t>(index) < remainder ? 1 : 0);
+            evictLRU(bucket);
+        }
     }
 
     // The copy constructor locks every source bucket while copying its contents.
@@ -200,6 +330,7 @@ public:
         {
             Lock lock(bucket.mutex, true);
             bucket.container.clear();
+            bucket.resetClockHand();
             if constexpr (withLRU)
             {
                 bucket.capacity = {};
@@ -216,7 +347,12 @@ public:
         else
         {
             auto hash = typename MemoryStorage::BucketHasher{}(key);
-            return hash % m_buckets.size();
+            auto const bucketCount = m_buckets.size();
+            if (std::has_single_bit(bucketCount))
+            {
+                return hash & (bucketCount - 1);
+            }
+            return hash % bucketCount;
         }
     }
 
@@ -233,20 +369,40 @@ public:
         }
     }
 
-    void updateLRUAndCheck(
-        Bucket& bucket, typename Container::template nth_index<0>::type::iterator entryIt)
+    void evictLRU(Bucket& bucket)
         requires withLRU
     {
         auto& index = bucket.container.template get<1>();
-        auto seqIt = index.iterator_to(*entryIt);
-        index.relocate(index.end(), seqIt);
-
-        while (bucket.capacity > m_maxCapacity && !bucket.container.empty())
+        if (bucket.clockHand.value == index.end())
         {
-            auto const& item = index.front();
-            bucket.capacity -= (getSize(item.key) + getSize(item.value));
-            index.pop_front();
+            bucket.clockHand.value = index.begin();
         }
+        while (bucket.capacity > bucket.capacityLimit && !bucket.container.empty())
+        {
+            if (bucket.clockHand.value == index.end())
+            {
+                bucket.clockHand.value = index.begin();
+            }
+            auto entryIt = bucket.clockHand.value++;
+            if (entryIt->clockState.takeReference())
+            {
+                continue;
+            }
+            auto const& item = *entryIt;
+            bucket.capacity -= (getSize(item.key) + getSize(item.value));
+            index.erase(entryIt);
+        }
+    }
+
+    void updateLRUAndCheck(Bucket& bucket,
+        typename Container::template nth_index<0>::type::iterator entryIt, bool found = true)
+        requires withLRU
+    {
+        if (found)
+        {
+            entryIt->clockState.refer();
+        }
+        evictLRU(bucket);
     }
 
     auto readOneRaw(const auto& key, auto&&... /*args*/) -> task::Immediate<DataValue>
@@ -259,10 +415,7 @@ public:
         {
             if constexpr (withLRU)
             {
-                if (lock.upgrade_to_writer())
-                {
-                    updateLRUAndCheck(bucket, it);
-                }
+                it->clockState.refer();
             }
             return it->value;
         }
@@ -345,6 +498,10 @@ public:
                 {
                     updatedCapacity = -(getSize(it->key) + getSize(it->value));
                 }
+                if constexpr (withLRU)
+                {
+                    bucket.beforeErase(it);
+                }
                 it = bucket.container.erase(it);
             }
         }
@@ -352,8 +509,9 @@ public:
         {
             if (!deleteOP || (withLogicalDeletion && !ignoreLogicalDeletion))
             {
-                it = bucket.container.emplace_hint(
-                    it, Data{.key = Key{std::move(key)}, .value = {std::move(value)}});
+                it = bucket.container.emplace_hint(it,
+                    Data{
+                        .key = Key{std::move(key)}, .value = {std::move(value)}, .clockState = {}});
                 if constexpr (withLRU)
                 {
                     updatedCapacity = getSize(it->key) + getSize(it->value);
@@ -361,10 +519,17 @@ public:
             }
         }
 
-        if constexpr (withLRU && !deleteOP)
+        if constexpr (withLRU)
         {
             bucket.capacity += updatedCapacity;
-            updateLRUAndCheck(bucket, it);
+            if constexpr (!deleteOP)
+            {
+                updateLRUAndCheck(bucket, it, found);
+            }
+            else
+            {
+                evictLRU(bucket);
+            }
         }
         return !found;
     }
@@ -541,6 +706,8 @@ public:
         {
             Lock toLock(bucket.mutex, true);
             Lock fromLock(fromBucket.mutex, true);
+            bucket.resetClockHand();
+            fromBucket.resetClockHand();
 
             auto& toIndex = bucket.container.template get<0>();
             auto& fromIndex = fromBucket.container.template get<0>();
@@ -548,17 +715,43 @@ public:
             if (toIndex.empty())
             {
                 toIndex.swap(fromIndex);
+                if constexpr (withLRU)
+                {
+                    std::swap(bucket.capacity, fromBucket.capacity);
+                    evictLRU(bucket);
+                    evictLRU(fromBucket);
+                }
                 continue;
             }
             auto hintIt = toIndex.end();
             while (!fromIndex.empty())
             {
                 auto node = fromIndex.extract(fromIndex.begin());
+                int64_t itemSize = 0;
+                if constexpr (withLRU)
+                {
+                    itemSize = getSize(node.value().key) + getSize(node.value().value);
+                }
                 hintIt = toIndex.insert(hintIt, std::move(node));
                 if (!node.empty())
                 {
-                    hintIt = toIndex.insert(toIndex.erase(hintIt), std::move(node));
+                    if constexpr (withLRU)
+                    {
+                        bucket.capacity -= getSize(hintIt->key) + getSize(hintIt->value);
+                    }
+                    hintIt = toIndex.erase(hintIt);
+                    hintIt = toIndex.insert(hintIt, std::move(node));
                 }
+                if constexpr (withLRU)
+                {
+                    fromBucket.capacity -= itemSize;
+                    bucket.capacity += itemSize;
+                }
+            }
+            if constexpr (withLRU)
+            {
+                evictLRU(bucket);
+                evictLRU(fromBucket);
             }
         }
         return {};
@@ -661,7 +854,8 @@ public:
 
                 for (auto& [data, _] : chunk)
                 {
-                    auto&& [key, value] = *data;
+                    auto const& key = data->key;
+                    auto const& value = data->value;
                     // A copy, spelled as one. The source is const-bound (the transform
                     // lambda above takes Data const&), so innerValue deduces const and
                     // this line was ALREADY a copy when it read std::move(innerValue) —
